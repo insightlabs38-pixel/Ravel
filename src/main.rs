@@ -856,7 +856,7 @@ fn json_array_rule(
 
 #[derive(Args)]
 #[group(skip)]
-#[command(group(clap::ArgGroup::new("merge_action").args(["target","pending","proceed","abort","ours","theirs","base","resolve_file","resolve_json","resolve_pipeline"]).required(true).multiple(false)))]
+#[command(group(clap::ArgGroup::new("merge_action").args(["target","pending","proceed","abort","ours","theirs","base","resolve_file","resolve_json","resolve_pipeline","render"]).required(true).multiple(false)))]
 struct MergeArgs {
     target: Option<ravel::selector::Revision>,
     /// Inspect what would merge without creating a draft or publishing files.
@@ -892,6 +892,12 @@ struct MergeArgs {
     /// Record an edited regular-file resolution without altering the worktree.
     #[arg(long = "resolve-file", requires = "using", conflicts_with = "message")]
     resolve_file: Option<ravel::path::RepoPath>,
+    /// Render a pending text conflict without writing worktree files.
+    #[arg(long)]
+    render: Option<ravel::path::RepoPath>,
+    /// Deliberately allow conflict marker text in a supplied resolution.
+    #[arg(long, requires = "resolve_file")]
+    allow_markers: bool,
     /// Read the resolution bytes from this separate ordinary file.
     #[arg(long, requires = "resolve_file")]
     using: Option<PathBuf>,
@@ -3070,6 +3076,33 @@ fn merge_worktree(cli: &Cli, args: &MergeArgs, repo: &Repository) -> io::Result<
             writeln!(out, "no pending merge")
         };
     }
+    if let Some(path) = &args.render {
+        use std::io::IsTerminal as _;
+        let (bytes, blocks) = repo.render_merge_conflict(path)?;
+        let mut out = io::stdout().lock();
+        if cli.json {
+            let text = String::from_utf8(bytes).map_err(io::Error::other)?;
+            return writeln!(
+                out,
+                "{}",
+                json!({
+                    "schema":1, "path":path.as_str(), "conflict_blocks":blocks, "text":text
+                })
+            );
+        }
+        if out.is_terminal()
+            && std::str::from_utf8(&bytes).is_ok_and(|text| {
+                text.chars()
+                    .any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
+            })
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "conflict text contains terminal controls; redirect exact bytes to a file or use --json",
+            ));
+        }
+        return out.write_all(&bytes);
+    }
     if let Some(path) = &args.resolve_pipeline {
         use ravel::selector::Revision;
         let draft = draft
@@ -3133,6 +3166,12 @@ fn merge_worktree(cli: &Cli, args: &MergeArgs, repo: &Repository) -> io::Result<
             ));
         }
         let data = ravel::io::read_bounded(std::fs::File::open(source)?, 8 << 20)?;
+        if !args.allow_markers && ravel::merge::has_conflict_markers(&data) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "resolution still contains conflict markers; edit them out or pass --allow-markers",
+            ));
+        }
         repo.choose_merge_file(draft.operation, path, &data, args.executable)?;
         return merge_action(cli, draft.operation, "recorded file resolution for");
     }

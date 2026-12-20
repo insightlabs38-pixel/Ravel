@@ -169,3 +169,49 @@ fn disagreeing_merge_bases_leave_an_explicit_resolvable_conflict() {
     ok(at, &["verify"]);
     assert_eq!(ok(at, &["status"]).trim(), "working tree clean");
 }
+
+#[test]
+fn rendered_conflict_is_edited_outside_the_worktree_and_markers_are_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let at = tmp.path();
+    ok(at, &["init"]);
+    commit(at, &[("f", &numbered(&[]))], "base");
+    ok(at, &["branch", "side"]);
+    commit(at, &[("f", &numbered(&[(5, "X"), (6, "Z")]))], "ours");
+    ok(at, &["switch", "side"]);
+    commit(at, &[("f", &numbered(&[(5, "X")]))], "theirs");
+    ok(at, &["switch", "main"]);
+    assert_eq!(merge(at, "side", "m").status.code(), Some(3));
+    let before = fs::read(at.join("f")).unwrap();
+    let rendered = ok(at, &["merge", "--render", "f"]);
+    assert!(
+        rendered.contains("X\n<<<<<<< ours (main ")
+            && rendered.contains("=======\n6\n>>>>>>> theirs ("),
+        "{rendered}"
+    );
+    assert_eq!(
+        fs::read(at.join("f")).unwrap(),
+        before,
+        "render must not write the worktree"
+    );
+    let edit = at.join("edit");
+    fs::write(&edit, &rendered).unwrap();
+    let edit_arg = edit.to_str().unwrap();
+    let refused = ravel(at, &["merge", "--resolve-file", "f", "--using", edit_arg]);
+    assert_eq!(refused.status.code(), Some(2));
+    let pending = ok(at, &["--json", "merge", "--pending"]);
+    assert!(
+        pending.contains("\"choice\":null") && !pending.contains("custom"),
+        "{pending}"
+    );
+    fs::write(&edit, numbered(&[(5, "X"), (6, "Z6")])).unwrap();
+    ok(at, &["merge", "--resolve-file", "f", "--using", edit_arg]);
+    fs::remove_file(&edit).unwrap();
+    let mut args = vec!["merge", "--continue", "-m", "m"];
+    args.extend(WHO);
+    ok(at, &args);
+    assert_eq!(
+        fs::read_to_string(at.join("f")).unwrap(),
+        numbered(&[(5, "X"), (6, "Z6")])
+    );
+}

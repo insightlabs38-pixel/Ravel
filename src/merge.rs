@@ -1203,40 +1203,216 @@ fn longest_increasing(pairs: &[(usize, usize)]) -> Vec<(usize, usize)> {
     result
 }
 
+/// One maximal base span touched by either side. `None` means that side
+/// left the span exactly as in the base.
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) struct Region {
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    pub(crate) ours: Option<Vec<String>>,
+    pub(crate) theirs: Option<Vec<String>>,
+}
+
+/// Group both sides' hunks into maximal overlapping spans of the base, as in
+/// diff3. Hunks that touch or overlap are compared as whole spans, so the
+/// same edit split differently by each side's diff is still recognized.
+pub(crate) fn regions(base: &[&str], left: Vec<Hunk>, right: Vec<Hunk>) -> Option<Vec<Region>> {
+    let mut left = left.into_iter().peekable();
+    let mut right = right.into_iter().peekable();
+    let mut out = Vec::new();
+    loop {
+        let take_left = match (left.peek(), right.peek()) {
+            (None, None) => break,
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (Some(a), Some(b)) => (a.start, a.end) <= (b.start, b.end),
+        };
+        let first = if take_left {
+            left.next()?
+        } else {
+            right.next()?
+        };
+        let mut span = Hunk {
+            start: first.start,
+            end: first.end,
+            replacement: Vec::new(),
+        };
+        let (mut ours, mut theirs) = (Vec::new(), Vec::new());
+        if take_left {
+            ours.push(first);
+        } else {
+            theirs.push(first);
+        }
+        loop {
+            let overlaps =
+                |h: &Hunk, span: &Hunk| !strictly_before(h, span) && !strictly_before(span, h);
+            if let Some(h) = left.next_if(|h| overlaps(h, &span)) {
+                span.start = span.start.min(h.start);
+                span.end = span.end.max(h.end);
+                ours.push(h);
+            } else if let Some(h) = right.next_if(|h| overlaps(h, &span)) {
+                span.start = span.start.min(h.start);
+                span.end = span.end.max(h.end);
+                theirs.push(h);
+            } else {
+                break;
+            }
+        }
+        let apply = |side: Vec<Hunk>| -> Option<Option<Vec<String>>> {
+            if side.is_empty() {
+                return Some(None);
+            }
+            let mut text = Vec::new();
+            let mut cursor = span.start;
+            for hunk in side {
+                text.extend(base.get(cursor..hunk.start)?.iter().map(|l| l.to_string()));
+                text.extend(hunk.replacement);
+                cursor = hunk.end;
+            }
+            text.extend(base.get(cursor..span.end)?.iter().map(|l| l.to_string()));
+            Some(Some(text))
+        };
+        out.push(Region {
+            start: span.start,
+            end: span.end,
+            ours: apply(ours)?,
+            theirs: apply(theirs)?,
+        });
+    }
+    Some(out)
+}
+
+fn base_lines(base: &[u8]) -> Option<Vec<&str>> {
+    Some(
+        std::str::from_utf8(base)
+            .ok()?
+            .split_inclusive('\n')
+            .collect(),
+    )
+}
+
 pub(crate) fn combine_text(base: &[u8], ours: &[u8], theirs: &[u8]) -> Option<Vec<u8>> {
-    let mut left = merge_hunks(base, ours)?.into_iter().peekable();
-    let mut right = merge_hunks(base, theirs)?.into_iter().peekable();
-    let lines: Vec<_> = std::str::from_utf8(base)
-        .ok()?
-        .split_inclusive('\n')
-        .collect();
+    let left = merge_hunks(base, ours)?;
+    let right = merge_hunks(base, theirs)?;
+    let lines = base_lines(base)?;
     let mut out = Vec::new();
     let mut cursor = 0;
-    while left.peek().is_some() || right.peek().is_some() {
-        let hunk = match (left.peek(), right.peek()) {
-            (Some(a), Some(b)) if a == b => {
-                right.next();
-                left.next()?
-            }
-            (Some(a), Some(b)) if strictly_before(a, b) => left.next()?,
-            (Some(a), Some(b)) if strictly_before(b, a) => right.next()?,
-            (Some(_), Some(_)) => return None,
-            (Some(_), None) => left.next()?,
-            (None, Some(_)) => right.next()?,
-            (None, None) => break,
+    for region in regions(&lines, left, right)? {
+        let text = match (region.ours, region.theirs) {
+            (Some(a), Some(b)) if a != b => return None,
+            (Some(a), _) | (None, Some(a)) => a,
+            (None, None) => return None,
         };
-        for line in lines.get(cursor..hunk.start)? {
+        for line in lines.get(cursor..region.start)? {
             out.extend_from_slice(line.as_bytes());
         }
-        for line in &hunk.replacement {
+        for line in &text {
             out.extend_from_slice(line.as_bytes());
         }
-        cursor = hunk.end;
+        cursor = region.end;
     }
     for line in lines.get(cursor..)? {
         out.extend_from_slice(line.as_bytes());
     }
     Some(out)
+}
+
+/// Labels for a rendered conflict. A missing base label means there is no
+/// shared version (both added, or ambiguous merge bases).
+pub struct ConflictLabels<'a> {
+    pub ours: &'a str,
+    pub base: Option<&'a str>,
+    pub theirs: &'a str,
+}
+
+/// Render a text conflict for editing outside the worktree: agreed spans as
+/// plain text and each disagreement as a diff3 block. Lines both sides share
+/// at a block's edges are kept outside the markers. Returns the bytes and the
+/// number of conflict blocks, or `None` for binary or oversize content.
+pub fn render_conflict(
+    base: Option<&[u8]>,
+    ours: &[u8],
+    theirs: &[u8],
+    labels: &ConflictLabels<'_>,
+) -> Option<(Vec<u8>, usize)> {
+    let empty: &[u8] = b"";
+    let base_bytes = base.unwrap_or(empty);
+    let left = merge_hunks(base_bytes, ours)?;
+    let right = merge_hunks(base_bytes, theirs)?;
+    let lines = base_lines(base_bytes)?;
+    let mut out = Vec::new();
+    let mut blocks = 0;
+    let mut cursor = 0;
+    let push = |out: &mut Vec<u8>, text: &[String]| {
+        for line in text {
+            out.extend_from_slice(line.as_bytes());
+        }
+        if out.last().is_some_and(|&b| b != b'\n') {
+            out.push(b'\n');
+        }
+    };
+    for region in regions(&lines, left, right)? {
+        for line in lines.get(cursor..region.start)? {
+            out.extend_from_slice(line.as_bytes());
+        }
+        cursor = region.end;
+        let (a, b) = match (region.ours, region.theirs) {
+            (Some(a), Some(b)) if a != b => (a, b),
+            (Some(a), _) | (None, Some(a)) => {
+                a.iter().for_each(|l| out.extend_from_slice(l.as_bytes()));
+                continue;
+            }
+            (None, None) => return None,
+        };
+        let prefix = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+        let suffix = a[prefix..]
+            .iter()
+            .rev()
+            .zip(b[prefix..].iter().rev())
+            .take_while(|(x, y)| x == y)
+            .count();
+        blocks += 1;
+        a[..prefix]
+            .iter()
+            .for_each(|l| out.extend_from_slice(l.as_bytes()));
+        if out.last().is_some_and(|&b| b != b'\n') {
+            out.push(b'\n');
+        }
+        out.extend_from_slice(format!("<<<<<<< {}\n", labels.ours).as_bytes());
+        push(&mut out, &a[prefix..a.len() - suffix]);
+        if let Some(label) = labels.base {
+            out.extend_from_slice(format!("||||||| {label}\n").as_bytes());
+            let base_span: Vec<String> = lines
+                .get(region.start..region.end)?
+                .iter()
+                .map(|l| l.to_string())
+                .collect();
+            push(&mut out, &base_span);
+        }
+        out.extend_from_slice(b"=======\n");
+        push(&mut out, &b[prefix..b.len() - suffix]);
+        out.extend_from_slice(format!(">>>>>>> {}\n", labels.theirs).as_bytes());
+        a[a.len() - suffix..]
+            .iter()
+            .for_each(|l| out.extend_from_slice(l.as_bytes()));
+    }
+    for line in lines.get(cursor..)? {
+        out.extend_from_slice(line.as_bytes());
+    }
+    Some((out, blocks))
+}
+
+/// Whether bytes still hold an unresolved conflict block as rendered above.
+pub fn has_conflict_markers(data: &[u8]) -> bool {
+    let mut open = false;
+    for line in data.split(|&b| b == b'\n') {
+        if line.starts_with(b"<<<<<<< ") {
+            open = true;
+        } else if open && line.starts_with(b">>>>>>> ") {
+            return true;
+        }
+    }
+    false
 }
 
 fn strictly_before(a: &Hunk, b: &Hunk) -> bool {
@@ -1315,6 +1491,77 @@ mod tests {
         // Genuine overlap is still a conflict at any size.
         let clash = lines(&[(20_000, "OTHER")], 40_000);
         assert_eq!(combine_text(&base, &theirs, &clash), None);
+    }
+
+    #[test]
+    fn identical_edits_split_into_different_hunks_still_merge() {
+        // Both sides reach the same text for the touched span, but each
+        // side's diff segments it differently around the shared middle line.
+        let base = b"a\nb\nc\nd\ne\n";
+        let ours = b"a\nB\nc\nD\ne\n";
+        let theirs = b"a\nB\nc\nD\ne\n";
+        assert_eq!(combine_text(base, ours, theirs), Some(ours.to_vec()));
+        let lines = base_lines(base).unwrap();
+        let left = vec![
+            Hunk {
+                start: 1,
+                end: 2,
+                replacement: vec!["B\n".into()],
+            },
+            Hunk {
+                start: 3,
+                end: 4,
+                replacement: vec!["D\n".into()],
+            },
+        ];
+        let right = vec![Hunk {
+            start: 1,
+            end: 4,
+            replacement: vec!["B\n".into(), "c\n".into(), "D\n".into()],
+        }];
+        let merged = regions(&lines, left, right).unwrap();
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].ours, merged[0].theirs);
+    }
+
+    #[test]
+    fn rendered_conflicts_keep_agreement_outside_markers() {
+        let labels = ConflictLabels {
+            ours: "ours",
+            base: Some("base"),
+            theirs: "theirs",
+        };
+        let (text, blocks) = render_conflict(
+            Some(b"1\n2\n3\n4\n5\n"),
+            b"1\nX\nY\n4\n5\n",
+            b"1\nX\nZ\n4\nF\n",
+            &labels,
+        )
+        .unwrap();
+        assert_eq!(blocks, 1);
+        assert_eq!(
+            String::from_utf8(text.clone()).unwrap(),
+            "1\nX\n<<<<<<< ours\nY\n||||||| base\n2\n3\n=======\nZ\n>>>>>>> theirs\n4\nF\n"
+        );
+        assert!(has_conflict_markers(&text));
+        // No base, and a final line without a newline, still render cleanly.
+        let (text, blocks) = render_conflict(
+            None,
+            b"same\nleft",
+            b"same\nright",
+            &ConflictLabels {
+                base: None,
+                ..labels
+            },
+        )
+        .unwrap();
+        assert_eq!(blocks, 1);
+        assert_eq!(
+            String::from_utf8(text).unwrap(),
+            "same\n<<<<<<< ours\nleft\n=======\nright\n>>>>>>> theirs\n"
+        );
+        assert!(!has_conflict_markers(b"<<<<<<< only an opening line\n"));
+        assert!(render_conflict(Some(b"a\0"), b"b\0", b"c\0", &labels).is_none());
     }
 
     #[test]

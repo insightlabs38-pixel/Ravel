@@ -261,6 +261,56 @@ impl Repository {
         tx.commit().map_err(sql_error)
     }
 
+    /// Render one pending text conflict with diff3 markers for editing in a
+    /// separate file. Nothing is recorded and no working file is read or
+    /// written; the result is resolved with an edited `--resolve-file`.
+    pub fn render_merge_conflict(&self, path: &RepoPath) -> io::Result<(Vec<u8>, usize)> {
+        let draft = self
+            .pending_merge()?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no merge conflict draft"))?;
+        let row = draft
+            .conflicts
+            .iter()
+            .find(|row| &row.conflict.path == path)
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, "path is not in the merge draft")
+            })?;
+        let c = &row.conflict;
+        let (Some(ours), Some(theirs)) = (c.ours, c.theirs) else {
+            return Err(invalid(
+                "one side removed this path; choose --ours or --theirs",
+            ));
+        };
+        if c.kind == ConflictKind::FileType
+            || [c.base, Some(ours), Some(theirs)]
+                .into_iter()
+                .flatten()
+                .any(|(mode, _)| !matches!(mode, Mode::File | Mode::Executable))
+        {
+            return Err(invalid("only regular-file conflicts can be rendered"));
+        }
+        let text = |id: ObjectId| {
+            self.merge_content(id)?
+                .ok_or_else(|| invalid("conflict content is too large to render"))
+        };
+        let base = c.base.map(|(_, id)| text(id)).transpose()?;
+        let short = |id: ObjectId| id.to_string()[..12].to_owned();
+        let ours_label = format!("ours ({} {})", draft.branch.as_str(), short(draft.ours));
+        let theirs_label = format!("theirs ({})", short(draft.theirs));
+        let base_label = format!("base ({})", short(draft.base));
+        crate::merge::render_conflict(
+            base.as_deref(),
+            &text(ours.1)?,
+            &text(theirs.1)?,
+            &crate::merge::ConflictLabels {
+                ours: &ours_label,
+                base: c.base.is_some().then_some(base_label.as_str()),
+                theirs: &theirs_label,
+            },
+        )
+        .ok_or_else(|| invalid("conflict content is not mergeable text"))
+    }
+
     /// Record exact bytes for a regular-file conflict, without writing the worktree.
     pub fn choose_merge_file(
         &self,

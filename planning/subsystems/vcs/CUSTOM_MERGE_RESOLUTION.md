@@ -156,3 +156,9 @@ base or embedded conflict text becomes an accepted version. A pending
 draft is shown in both human and JSON status even if working files are
 unchanged. For long text, bounded matching between unique anchors can
 merge separated edits; a genuine overlap remains a conflict.
+
+Use `ravel merge --render PATH > resolution.txt` to inspect a pending text
+conflict without modifying tracked files. The rendered view keeps agreed
+text outside the conflict blocks. Edit the file before `--resolve-file`;
+paired conflict markers are refused unless `--allow-markers` is explicit.
+The JSON form returns the rendered text and exact conflict-block count.
