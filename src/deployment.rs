@@ -177,9 +177,15 @@ impl RunStore {
                 .map(|site| (id, Arc::new(site)))
         });
         let mut observed = None;
-        serve_supervised(wake, c, listener, requests, initial, |db, live| {
-            self.reconcile_site(db, &startup.name, live, &mut observed)
-        })
+        serve_supervised(
+            wake,
+            c,
+            listener,
+            requests,
+            initial,
+            |_| Ok(true),
+            |db, live| self.reconcile_site(db, &startup.name, live, &mut observed),
+        )
     }
 
     fn reconcile_site(
@@ -249,6 +255,7 @@ pub(crate) fn serve_supervised(
     listener: std::net::TcpListener,
     requests: Option<usize>,
     initial: Option<(Uuid, Arc<StaticSite>)>,
+    ready: impl Fn(&std::net::TcpListener) -> io::Result<bool>,
     mut reconcile: impl FnMut(&mut Connection, &Serving) -> io::Result<()> + Send,
 ) -> io::Result<()> {
     let stop = wake.stop_notifier()?;
@@ -276,7 +283,7 @@ pub(crate) fn serve_supervised(
                 }
             }
         });
-        let result = serve(listener, requests, &live);
+        let result = serve(listener, requests, &live, ready);
         stopped.store(true, Ordering::Release);
         stop();
         worker
@@ -290,9 +297,10 @@ fn serve(
     listener: std::net::TcpListener,
     requests: Option<usize>,
     live: &Serving,
+    ready: impl Fn(&std::net::TcpListener) -> io::Result<bool>,
 ) -> io::Result<()> {
     let mut count = 0;
-    while requests.is_none_or(|limit| count < limit) {
+    while requests.is_none_or(|limit| count < limit) && ready(&listener)? {
         match listener.accept() {
             Ok((mut connection, _)) => {
                 let site = live

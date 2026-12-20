@@ -9,6 +9,11 @@ use crate::{
 use serde::Serialize;
 use std::{
     io,
+    net::{Shutdown, TcpListener},
+    os::{
+        fd::{AsFd, BorrowedFd},
+        unix::net::UnixStream,
+    },
     sync::atomic::{AtomicBool, Ordering},
     thread,
 };
@@ -40,11 +45,22 @@ impl Project {
         spec: ProjectSession<'_>,
         emit: impl FnMut(SessionEvent) -> io::Result<()> + Send,
     ) -> io::Result<()> {
+        self.supervise_static_project_with_input(spec, None, emit)
+    }
+
+    pub fn supervise_static_project_with_input(
+        &self,
+        spec: ProjectSession<'_>,
+        input: Option<BorrowedFd<'_>>,
+        emit: impl FnMut(SessionEvent) -> io::Result<()> + Send,
+    ) -> io::Result<()> {
         let follow = self.active_session_rule(spec.rollout)?;
         let listener = self.bind_static_rollout(spec.rollout)?;
         let (name, requests) = (spec.rollout, spec.requests);
-        self.supervise_bound(spec, follow, emit, || {
-            self.serve_bound_static_rollout(name, requests, listener)
+        self.supervise_bound(spec, follow, input, emit, |drain| {
+            self.serve_bound_static_rollout(name, requests, listener, |socket| {
+                drain.listener_ready(socket)
+            })
         })
     }
 
@@ -56,11 +72,21 @@ impl Project {
         spec: ProjectSession<'_>,
         emit: impl FnMut(SessionEvent) -> io::Result<()> + Send,
     ) -> io::Result<()> {
+        self.supervise_backend_project_with_input(spec, None, emit)
+    }
+
+    #[cfg(feature = "backend")]
+    pub fn supervise_backend_project_with_input(
+        &self,
+        spec: ProjectSession<'_>,
+        input: Option<BorrowedFd<'_>>,
+        emit: impl FnMut(SessionEvent) -> io::Result<()> + Send,
+    ) -> io::Result<()> {
         let follow = self.active_session_rule(spec.rollout)?;
         let bound = self.bind_backend_rollout(spec.rollout)?;
         let requests = spec.requests;
-        self.supervise_bound(spec, follow, emit, || {
-            self.serve_bound_backend_rollout(bound, requests)
+        self.supervise_bound(spec, follow, input, emit, |drain| {
+            self.serve_bound_backend_rollout(bound, requests, Some(&drain.stopped))
         })
     }
 
@@ -84,8 +110,9 @@ impl Project {
         &self,
         spec: ProjectSession<'_>,
         follow: ProjectRolloutFollow,
+        input: Option<BorrowedFd<'_>>,
         mut emit: impl FnMut(SessionEvent) -> io::Result<()> + Send,
-        serve: impl FnOnce() -> io::Result<()>,
+        serve: impl FnOnce(&Drain) -> io::Result<()>,
     ) -> io::Result<()> {
         if spec.requests == Some(0) {
             return Ok(());
@@ -117,9 +144,19 @@ impl Project {
         )?;
         let wake = watch.listen_for_ref_updates()?;
         let notify_stop = wake.stop_notifier()?;
-        let stopped = AtomicBool::new(false);
+        let notify_control = input.map(|_| wake.stop_notifier()).transpose()?;
+        let drain = Drain::new(input.is_some())?;
         thread::scope(|scope| {
-            let stop = &stopped;
+            let control = input.zip(notify_control).map(|(input, notify)| {
+                let drain = &drain;
+                scope.spawn(move || {
+                    let result = drain.wait(&input).map(|_| ());
+                    drain.request();
+                    notify();
+                    result
+                })
+            });
+            let stop = &drain.stopped;
             let ci = scope.spawn(move || {
                 let follow = (|| {
                     while !stop.load(Ordering::Acquire) {
@@ -145,13 +182,74 @@ impl Project {
                 }
                 follow
             });
-            let serving = serve();
-            stopped.store(true, Ordering::Release);
+            let serving = serve(&drain);
+            drain.request();
             notify_stop();
             let ci = ci
                 .join()
                 .map_err(|_| io::Error::other("Project session CI watch panicked"))?;
-            serving.and(ci)
+            let control = control
+                .map(|thread| {
+                    thread
+                        .join()
+                        .map_err(|_| io::Error::other("Project session input monitor panicked"))?
+                })
+                .unwrap_or(Ok(()));
+            serving.and(ci).and(control)
         })
+    }
+}
+
+/// Process-local drain: the launcher owns stdin and never signals another
+/// process by PID. A readable input (including EOF) requests shutdown; we
+/// deliberately consume no bytes. The latch interrupts idle accept without
+/// polling, and also lets a bounded listener exit while stdin remains open.
+struct Drain {
+    stopped: AtomicBool,
+    latch: Option<(UnixStream, UnixStream)>,
+}
+
+impl Drain {
+    fn new(controlled: bool) -> io::Result<Self> {
+        Ok(Self {
+            stopped: AtomicBool::new(false),
+            latch: controlled.then(UnixStream::pair).transpose()?,
+        })
+    }
+
+    fn request(&self) {
+        self.stopped.store(true, Ordering::Release);
+        if let Some((_, writer)) = &self.latch {
+            let _ = writer.shutdown(Shutdown::Write);
+        }
+    }
+
+    fn listener_ready(&self, socket: &TcpListener) -> io::Result<bool> {
+        self.wait(socket)
+    }
+
+    fn wait(&self, candidate: &impl AsFd) -> io::Result<bool> {
+        use rustix::{
+            event::{PollFd, PollFlags, poll},
+            io::Errno,
+        };
+        if self.stopped.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        let Some((reader, _)) = &self.latch else {
+            return Ok(true);
+        };
+        let mut fds = [
+            PollFd::new(reader, PollFlags::IN),
+            PollFd::new(candidate, PollFlags::IN),
+        ];
+        loop {
+            match poll(&mut fds, None) {
+                Ok(_) => break,
+                Err(Errno::INTR) => (),
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(fds[0].revents().is_empty() && !self.stopped.load(Ordering::Acquire))
     }
 }

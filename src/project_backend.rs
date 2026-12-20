@@ -120,7 +120,7 @@ impl Project {
     }
 
     pub fn serve_backend_rollout(&self, name: &str, limit: Option<usize>) -> io::Result<()> {
-        self.serve_bound_backend_rollout(self.bind_backend_rollout(name)?, limit)
+        self.serve_bound_backend_rollout(self.bind_backend_rollout(name)?, limit, None)
     }
 
     /// Acquire the actual listener and exclusive local provider owner before
@@ -140,6 +140,7 @@ impl Project {
         &self,
         bound: BoundBackendRollout,
         limit: Option<usize>,
+        drain: Option<&AtomicBool>,
     ) -> io::Result<()> {
         let BoundBackendRollout {
             store,
@@ -160,7 +161,7 @@ impl Project {
         let stop = wake.stop_notifier()?;
         let outcome = thread::scope(|scope| {
             let proxy = scope.spawn(|| {
-                let result = serve(&host, initial.port, &route, &done, limit);
+                let result = serve(&host, initial.port, &route, &done, limit, drain);
                 done.store(true, Ordering::Release);
                 stop();
                 result
@@ -512,10 +513,16 @@ fn serve(
     route: &RwLock<Option<Live<'_>>>,
     done: &AtomicBool,
     limit: Option<usize>,
+    drain: Option<&AtomicBool>,
 ) -> io::Result<()> {
     let mut count = 0;
-    while !done.load(Ordering::Acquire) && limit.is_none_or(|max| count < max) {
+    let stopping =
+        || done.load(Ordering::Acquire) || drain.is_some_and(|flag| flag.load(Ordering::Acquire));
+    while !stopping() && limit.is_none_or(|max| count < max) {
         if let Some(request) = host.server()?.recv_timeout(Duration::from_millis(100))? {
+            if stopping() {
+                break;
+            }
             let active = route
                 .read()
                 .map_err(|_| io::Error::other("Project backend routes unavailable"))?

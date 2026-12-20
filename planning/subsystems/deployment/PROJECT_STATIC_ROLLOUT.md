@@ -78,9 +78,13 @@ Only exact successful watched Runs become eligible for the existing
 rollout policy. Failed Runs do not replace the last healthy bytes.
 `--requests N` is useful for foreground demonstrations: the listener
 stops after the requested count and drains the current CI step without
-starting another. For other interruption use the existing durable
-watch recovery behavior. Backend rollout and dev environment control
-retain their separate commands and policy.
+starting another. For programmatic launchers, `--drain-on-stdin` provides
+an explicit local control pipe. Keep its writable end open while active;
+write a byte or close the writer to stop accepting requests, finish
+already-admitted HTTP/CI work, and release the listening port. A request
+limit can end the session even when the launcher's pipe remains open.
+The option does not signal other processes or remove existing Runs or
+rollout records. Abrupt termination still relies on durable recovery.
 
 ## Why these bytes are recorded as serving
 

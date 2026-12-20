@@ -254,7 +254,7 @@ mod hosted {
                 }
                 assert!(
                     Instant::now() < deadline,
-                    "supervisor failed to stop at request limit"
+                    "supervisor did not finish draining"
                 );
                 thread::sleep(Duration::from_millis(50));
             }
@@ -922,7 +922,8 @@ requires=['api']
         assert!(store.recent(10).unwrap().is_empty());
         let mut proc = Supervisor {
             child: command()
-                .args(["--trusted-docker-backend", "--requests", "6"])
+                .args(["--trusted-docker-backend", "--drain-on-stdin"])
+                .stdin(Stdio::piped())
                 .stdout(Stdio::null())
                 .spawn()
                 .unwrap(),
@@ -977,6 +978,7 @@ requires=['api']
         wait_for(third, "failed");
         assert_eq!(body_at(fixed, "/api/"), "second");
         assert_eq!(body_at(fixed, "/site/"), "static:second");
+        drop(proc.child.stdin.take().expect("launcher owns drain pipe"));
         proc.finished();
         let remaining = Command::new("docker")
             .args([

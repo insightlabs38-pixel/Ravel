@@ -24,7 +24,7 @@ schema=1
 name='session-fixture'
 [[tasks]]
 name='build'
-argv=['/bin/sh','-c','test "$(cat app/page)" != failed && cp app/page index.html']
+argv=['/bin/sh','-c','test "$(cat app/page)" != failed && { test "$(cat app/page)" != slow || sleep 2; } && cp app/page index.html']
 outputs=['index.html']
 TOML
 cat >"$d/release.toml" <<'TOML'
@@ -122,3 +122,79 @@ wait "$pid"
 pid=''
 r project pipeline list --project | python3 -c 'import json,sys; r=json.load(sys.stdin)["runs"]; assert len(r)==3,r'
 printf 'One foreground session served two exact successful updates; a failed Run and restart retained the last healthy bytes without rerunning CI.\n'
+
+printf 'slow\n' >"$d/app/page"
+commit page
+fourth="$(r project project snapshot create --expect "$third" --pin app=@ | j snapshot.id)"
+python3 - "$ravel" "$d/project" "$port" "$fourth" <<'PY'
+import json, socket, subprocess, sys, time, urllib.request
+binary, project, port, snapshot = sys.argv[1:]
+port = int(port)
+prefix = [binary, "--json", "--at", project]
+session = prefix + [
+    "project", "rollout", "supervise", "local", "pipeline.toml",
+    "--component", "app", "--trusted-host", "--drain-on-stdin",
+]
+def runs():
+    return json.loads(subprocess.check_output(prefix + ["pipeline", "list", "--project"]))["runs"]
+def exact():
+    return next((r for r in runs() if r["history"] == snapshot), None)
+def wait_ready():
+    deadline = time.monotonic() + 4
+    while time.monotonic() < deadline:
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/site/index.html", timeout=0.5) as resp:
+                return resp.read()
+        except OSError:
+            time.sleep(0.03)
+    raise AssertionError("no serving response")
+def free_port():
+    with socket.socket() as listener:
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", port))
+
+proc = subprocess.Popen(session, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
+try:
+    deadline = time.monotonic() + 4
+    while (run := exact()) is None or run["state"] != "running":
+        assert proc.poll() is None and time.monotonic() < deadline, run
+        time.sleep(0.03)
+    proc.stdin.close()
+    assert proc.wait(timeout=6) == 0
+    assert exact()["state"] == "succeeded", exact()
+    free_port()
+finally:
+    if proc.poll() is None:
+        proc.kill()
+        proc.wait()
+
+# Retaining the parent pipe must not trap a request-limited session.
+proc = subprocess.Popen(session + ["--requests", "1"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
+try:
+    assert wait_ready() in (b"second\n", b"slow\n")
+    assert proc.wait(timeout=4) == 0
+    assert not proc.stdin.closed
+    free_port()
+finally:
+    if proc.poll() is None:
+        proc.kill()
+        proc.wait()
+    proc.stdin.close()
+
+# Idle drain exits without a timer or an additional HTTP request.
+proc = subprocess.Popen(session, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
+try:
+    assert wait_ready() in (b"second\n", b"slow\n")
+    started = time.monotonic()
+    proc.stdin.write(b"x")
+    proc.stdin.flush()
+    assert proc.wait(timeout=3) == 0
+    free_port()
+    assert len(runs()) == 4, runs()
+    print(f"Launcher drain: admitted Run finished, request limit with open pipe passed; idle byte-to-exit {time.monotonic()-started:.3f}s.")
+finally:
+    if proc.poll() is None:
+        proc.kill()
+        proc.wait()
+    proc.stdin.close()
+PY

@@ -358,7 +358,7 @@ impl Project {
 
     pub fn rollout_serve(&self, name: &str, limit: Option<usize>) -> io::Result<()> {
         let socket = self.bind_static_rollout(name)?;
-        self.serve_bound_static_rollout(name, limit, socket)
+        self.serve_bound_static_rollout(name, limit, socket, |_| Ok(true))
     }
 
     pub(crate) fn bind_static_rollout(&self, name: &str) -> io::Result<std::net::TcpListener> {
@@ -377,6 +377,7 @@ impl Project {
         name: &str,
         limit: Option<usize>,
         socket: std::net::TcpListener,
+        ready: impl Fn(&std::net::TcpListener) -> io::Result<bool>,
     ) -> io::Result<()> {
         let store = self.rollout_store(false)?;
         let c = store.connection()?;
@@ -398,7 +399,7 @@ impl Project {
         });
         let mut tried: Option<(Option<Uuid>, bool)> = None;
         let mut follow_error = None;
-        crate::deployment::serve_supervised(wake, c, socket, limit, live, |db, live| {
+        crate::deployment::serve_supervised(wake, c, socket, limit, live, ready, |db, live| {
             self.background_refresh_project_follow(&store, &initial.name, &mut follow_error);
             let current = status(db, &initial.name)?;
             let desired = current.desired;

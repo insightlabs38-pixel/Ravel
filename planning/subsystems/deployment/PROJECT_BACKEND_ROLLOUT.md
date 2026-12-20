@@ -45,6 +45,9 @@ recovery, not a heartbeat. Re-arm only the exact failed generation.
 
 After registering an exact follow rule, use
 `ravel project rollout supervise NAME pipeline.toml --component APP --docker --trusted-docker-backend`.
+A launcher may add `--drain-on-stdin` and write a byte or close its
+pipe to end admission, finish the current CI step, and run the same
+owned-container cleanup as request-limited exit.
 Here `--docker` selects the CI provider; the separate
 `--trusted-docker-backend` grants the configured service launch. Explicitly
 select `--trusted-host` instead of `--docker` for trusted host CI if desired.

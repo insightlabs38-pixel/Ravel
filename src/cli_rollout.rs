@@ -131,6 +131,9 @@ pub(super) enum RolloutCommand {
         /// Stop after this many HTTP requests and drain the current Run.
         #[arg(long)]
         requests: Option<usize>,
+        /// Drain on the first readable stdin byte or EOF; intended for a launcher-owned pipe.
+        #[arg(long)]
+        drain_on_stdin: bool,
     },
     /// Run all backends together behind one loopback listener.
     #[cfg(all(feature = "backend", unix))]
@@ -303,6 +306,7 @@ pub(super) fn run(cli: &crate::Cli, at: &Path, command: &RolloutCommand) -> io::
             #[cfg(feature = "backend")]
             trusted_docker_backend,
             requests,
+            drain_on_stdin,
         } => {
             drop(out);
             let spec = ravel::project_session::ProjectSession {
@@ -312,12 +316,15 @@ pub(super) fn run(cli: &crate::Cli, at: &Path, command: &RolloutCommand) -> io::
                 docker: *docker,
                 requests: *requests,
             };
+            use std::os::fd::AsFd;
+            let stdin = io::stdin();
+            let input = drain_on_stdin.then(|| stdin.as_fd());
             let emit = |event| print_project_session(cli, event);
             #[cfg(feature = "backend")]
             if *trusted_docker_backend {
-                return project.supervise_backend_project(spec, emit);
+                return project.supervise_backend_project_with_input(spec, input, emit);
             }
-            project.supervise_static_project(spec, emit)
+            project.supervise_static_project_with_input(spec, input, emit)
         }
         RolloutCommand::Serve { name, requests } => {
             drop(out);
