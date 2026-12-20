@@ -939,6 +939,6 @@ A real RustFS clone reused eight parts (58,720,293 bytes) from a
 read-only incomplete seed, fetched one missing 8 MiB part, and
 deep-verified the cloned Commit with the native sender offline. Every
 seed file and its name stayed unchanged. The Windows GNU all-target
-cross-check passed; the dedicated native Windows test covers the local
+cross-check passed, and the [native Windows seed lane](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50682503913/job/156391077836) passed the local
 seed contract, not provider networking.
 [Exact provider receipt](../../research/exchange/S3_READ_ONLY_SEED_RUSTFS.json).

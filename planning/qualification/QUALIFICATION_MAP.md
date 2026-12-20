@@ -3,8 +3,8 @@
 `bash scripts/qualify-local.sh` runs the locked default suite and protected
 local workflow. Use `--full` for all optional features and local tests.
 On Windows, `python scripts/qualify-windows.py` runs the native
-portability and trusted-host lanes with Rustup 1.85.1 and recent Git for
-Windows already installed. This is not a Docker, RustFS, or sandbox
+portability, read-only S3 seed and trusted-host lanes with Rustup 1.85.1
+and recent Git for Windows already installed. This is not a Docker, RustFS, or sandbox
 qualification. `--plan` prints the commands without claiming execution.
 
 Docker and RustFS use separate real provider lanes. A green earlier
@@ -12,6 +12,9 @@ checkpoint does not substitute for an exact later build.
 
 | Current evidence | Supported scope |
 | --- | --- |
+| Exact `c117053` private full Linux | 767 tests, zero failures, 94 dedicated ignores; 1 MiB CLI, protected workflows, and independently unpacked offline 32-owner packed-pool recovery. The binary needs glibc 2.39 or later. |
+| Exact `fe06d24` [native Windows 2022](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50684482639/job/156397299826) | Native Windows Job scheduling consumed provider-local timing hints and preserved the exact artifacts and coverage. Test controls dispatch order, not elapsed time. |
+| Exact `c8dc913` [native Windows S3 seed](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50682503913/job/156391077836) | Exact pinned read-only cache seed with no directory writes; not a Windows live-provider or writable-resume qualification. |
 | Exact `e3c0bd5` private full Linux | 659 tests, zero failures, 88 dedicated ignores; 1 MiB CLI, protected dogfood, independently unpacked offline QOI and last-healthy deployment. [Build checksum](LOCAL_PACKAGE.md). |
 | Exact `a654a9f` [native Windows 2022](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50642073181/job/156264275882) | Eight native pipeline tests passed, including overlapping independent Jobs, exact output handoff, non-authoritative isolated Project development, cancellation and abrupt-owner recovery. Protected preview also passed. No Windows timing, OCI, or cache claim. |
 | [Both QEMU and QOI on RustFS](../research/exchange/S3_PACKED_QEMU_QOI_WHOLE.json) | Whole packed restore verified 328,390 objects (6.73 GB decoded) with the original Project offline, both exact pins and all 13 QEMU Gitlinks. Allocated repository files used 2.14 GB. |
@@ -77,9 +80,9 @@ The latest ordinary Windows operations include journaled regular-file
 transitions, merge/replay/reversal and clean staged removal; provider
 execution and special worktree modes have separate boundaries. Sparse
 remote export is a verified fresh subset, not a lazy remote checkout.
-The pack catalog is additive and verifies retained roots; production
-loose retirement and garbage reclamation are not authorized by its
-advisory scans. Local services remain loopback by default. Public release,
+Advisory pack scans cannot authorize removal. Guarded maintenance can
+retire proven duplicate loose copies or quarantine wholly superseded
+packs; it does not delete unreachable objects. Local services remain loopback by default. Public release,
 tagging, final submission and broader distribution remain owner-controlled.
 
 ## Historical checkpoints

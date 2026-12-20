@@ -13,10 +13,15 @@ RUN_ID --project`. Use --retry-of RUN_ID with the same exact Snapshot,
 configuration and pipeline to start a fresh retry of a failed, cancelled
 or interrupted Windows Project development Run. The original Run is unchanged
 and the retry remains ineligible for protected validation or release.
-Proposal execution is not enabled.
+Proposal preview is also a non-authoritative development Run. It cannot
+approve protected validation.
 
-Both profiles support serial native tasks, not Docker, Project watches,
-cache reuse, isolated jobs, or sandboxed execution.
+The default is serial. Explicit isolated jobs use independent task
+worktrees and owned Windows Jobs for standalone Runs, Project development
+and proposal preview. They do not provide a filesystem, credential, or
+network sandbox. Windows host cache reuse, Docker and Project watches
+remain outside this provider. [Native scheduler proof](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50684482639/job/156397299826)
+checks dispatch order, equal outputs and coverage, not a speedup.
 
 Use a native `.exe` name from the fixed Windows system tool directories,
 an explicit absolute tool path, or an executable inside the captured task

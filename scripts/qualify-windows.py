@@ -20,15 +20,20 @@ PORTABILITY = (
     (*CARGO, "test", "--locked", "--features", "signing", "--lib",
      "portable_signed_capsule_restores_without_runtime_store"),
 )
+S3_SEED = (
+    (*CARGO, "test", "--locked", "--features", "s3", "--lib",
+     "s3_remote::resume::portable_seed_tests::"),
+)
 PIPELINE = (
     (*CARGO, "test", "--locked", "--features", "windows-host", "--test",
      "windows_pipeline", "--test", "project_proposal_preview", "--test", "build_info",
      "--test", "weighted_dag"),
 )
 LANES = {
-    "all": PORTABILITY + PIPELINE,
+    "all": PORTABILITY + S3_SEED + PIPELINE,
     "portability": PORTABILITY,
     "pipeline": PIPELINE,
+    "s3-seed": S3_SEED,
 }
 
 

@@ -59,5 +59,7 @@ nor the produced artifact IDs.
 The native regression warms an actual Windows Job-based DAG and then
 uses known stable costs to test order without a wall-clock assertion.
 It checks exact artifacts and coverage before and after. The Windows
-GNU all-target check and native test binary link passed; a link is not
-evidence of native scheduler execution or speedup.
+GNU all-target check and native test binary link passed independently.
+The [native Windows 2022 job at `fe06d24`](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50684482639/job/156397299826)
+also completed the actual scheduler test. This is not a Windows speedup
+measurement.
