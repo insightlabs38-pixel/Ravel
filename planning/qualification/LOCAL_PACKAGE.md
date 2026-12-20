@@ -18,6 +18,19 @@ script from that revision rather than expect an unstamped binary to qualify.
 
 ## Current private full build
 
+Linux x86-64, exact source `e3c0bd593fb26a21b9c0bb448822bde0777eb90e54678164ce86ed15a8a18cb4`.
+The archive has 11,646,958 bytes and SHA-256
+`951c5f7d665529c2db7ed1922fa0f54d9f5dd5bc927fae8042d7b95f83af15ae`.
+The exact full suite passed 659 tests, zero failures, 88 dedicated ignores,
+the 1 MiB CLI gate and the protected local workflows. A first parallel
+run hit the existing shared-pool observation timeout; all assertions passed
+with two test harness workers without changing the runtime limit or coverage.
+The unpacked build separately passed the moved QOI worktree's exact offline
+Git round-trip and the last-healthy and offline historical rollout exercise.
+This is a private Linux candidate, not a native Windows package or public release.
+
+## Earlier full build and self-hosting witness
+
 Linux x86-64, exact source `7482c0a81af9ffdf15b5d927186ce247681dda4617aa13b98d825887a193dbc1`.
 The archive has 11,586,268 bytes and SHA-256
 `13f26ad64caff41576161e3ef272789f9b5caaa88c602de86a4c10ef80e002ee`.
