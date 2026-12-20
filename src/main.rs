@@ -414,6 +414,23 @@ enum GitCommand {
         #[arg(long)]
         durable: bool,
     },
+    /// Preview or fetch a pinned local Git branch into an inactive native branch.
+    BridgeFetch {
+        source: PathBuf,
+        #[arg(long)]
+        branch: ravel::refs::BranchName,
+        #[arg(long)]
+        expect_git: String,
+        #[arg(long)]
+        into: ravel::refs::BranchName,
+        #[arg(long)]
+        expect_local: Option<ravel::object::ObjectId>,
+        #[arg(long)]
+        preserve_signed: bool,
+        /// Verify the proposed transfer in scratch without changing the receiver.
+        #[arg(long)]
+        plan: bool,
+    },
     /// Look up a full SHA-1 or SHA-256 Git object ID from import.
     Map { id: String },
 }
@@ -1596,6 +1613,46 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
                     out,
                     "Exported {} objects, {} branches and {} tags (HEAD {}).",
                     report.objects, report.branches, report.tags, report.head
+                )
+            }
+        }
+        GitCommand::BridgeFetch {
+            source,
+            branch,
+            expect_git,
+            into,
+            expect_local,
+            preserve_signed,
+            plan,
+        } => {
+            let result = git_exchange::fetch_bridge(
+                &repository_at(cli)?,
+                &git_exchange::GitBridgeRequest {
+                    source,
+                    upstream: branch,
+                    expected_git: expect_git,
+                    tracking: into,
+                    expected_local: *expect_local,
+                    preserve_signed: *preserve_signed,
+                    preview: *plan,
+                },
+            )?;
+            if cli.json {
+                writeln!(out, "{}", json!({"schema":1,"bridge":result}))
+            } else {
+                writeln!(
+                    out,
+                    "{} {} at {} ({})",
+                    result.action,
+                    result.tracking,
+                    result.native_tip,
+                    if *plan {
+                        "preview only"
+                    } else if result.published {
+                        "published"
+                    } else {
+                        "already current"
+                    }
                 )
             }
         }

@@ -1,0 +1,292 @@
+//! Explicit inbound bridge. Existing Git is always read-only; only one named
+//! inactive native branch is writable, with source and receiver pins.
+use super::*;
+use crate::refs::{install_branch, read_branch};
+use rusqlite::{Connection, OptionalExtension};
+
+pub struct GitBridgeRequest<'a> {
+    pub source: &'a Path,
+    pub upstream: &'a BranchName,
+    pub expected_git: &'a str,
+    pub tracking: &'a BranchName,
+    pub expected_local: Option<ObjectId>,
+    pub preserve_signed: bool,
+    pub preview: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct GitBridgeFetch {
+    pub algorithm: &'static str,
+    pub upstream: String,
+    pub tracking: String,
+    pub git_tip: String,
+    pub native_tip: String,
+    pub previous: Option<String>,
+    pub observed_objects: usize,
+    pub preserved_signed_commits: usize,
+    pub action: &'static str,
+    pub published: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Upstream {
+    directory: String,
+    branch: String,
+    signed: bool,
+    git_tip: String,
+    native_tip: Vec<u8>,
+    objects: usize,
+    signed_commits: usize,
+}
+
+pub fn fetch_bridge(
+    repo: &Repository,
+    request: &GitBridgeRequest<'_>,
+) -> io::Result<GitBridgeFetch> {
+    let expected = GitId::from_hex(request.expected_git.as_bytes()).map_err(git_err)?;
+    if expected.to_string() != request.expected_git {
+        return Err(invalid("an exact canonical Git object name is required"));
+    }
+    let _workspace = if request.preview {
+        None
+    } else {
+        Some(repo.lock_worktree(false)?)
+    };
+    let mut db = database(&repo.info().root.join(".ravel"), false)?;
+    let prior = {
+        let tx = db.transaction().map_err(sql_error)?;
+        local_expectation(&tx, request)?
+    };
+    let mut source = open_local(request.source)?;
+    source.object_cache_size(8 << 20);
+    let directory = fs::canonicalize(source.git_dir())?;
+    let directory = directory
+        .to_str()
+        .ok_or_else(|| invalid("Git bridge requires a portable absolute source path"))?
+        .to_owned();
+    if prior.as_ref().is_some_and(|row| {
+        row.directory != directory
+            || row.branch != request.upstream.as_str()
+            || row.signed != request.preserve_signed
+    }) {
+        return Err(stale(
+            "native bridge name belongs to another Git source, branch, or import mode",
+        ));
+    }
+    let frozen = read_selected_source_refs(&source, Some(request.upstream))?.0;
+    if frozen.branch[request.upstream.as_str()] != expected {
+        return Err(stale(
+            "Git branch does not match the exact expected object name",
+        ));
+    }
+
+    if let Some(old) = prior.as_ref() {
+        let old_git = GitId::from_hex(old.git_tip.as_bytes()).map_err(git_err)?;
+        if expected == old_git {
+            let tip = request
+                .expected_local
+                .ok_or_else(|| invalid("bridge ref has no exact native tip"))?;
+            repo.verify_commit_closure(tip)?;
+            if read_selected_source_refs(&source, Some(request.upstream))?.0 != frozen
+                || local_expectation(&db, request)? != prior
+            {
+                return Err(stale(
+                    "exact Git or native bridge ref changed during verification",
+                ));
+            }
+            return Ok(GitBridgeFetch {
+                algorithm: frozen.algorithm.name(),
+                upstream: request.upstream.as_str().into(),
+                tracking: request.tracking.as_str().into(),
+                git_tip: expected.to_string(),
+                native_tip: tip.to_string(),
+                previous: Some(tip.to_string()),
+                observed_objects: old.objects,
+                preserved_signed_commits: old.signed_commits,
+                action: "unchanged",
+                published: false,
+            });
+        }
+        if !extends_git(&source, expected, old_git)? {
+            return Err(stale(
+                "Git branch diverged or rewound; use another inactive branch to review",
+            ));
+        }
+    }
+
+    // Preview imports only into disposable storage and returns the same
+    // complete-closure result, without touching live refs or pools.
+    let scratch = request.preview.then(tempfile::tempdir).transpose()?;
+    let staged;
+    let target = if let Some(temp) = &scratch {
+        staged = Repository::initialize(temp.path())?;
+        &staged
+    } else {
+        repo
+    };
+    let mut population = target.pool().record_population();
+    let mut importer = ImportReader {
+        git: &source,
+        pool: &mut population,
+        map: HashMap::new(),
+        limits: ImportLimits {
+            preserve_signed: request.preserve_signed,
+            ..if request.preview {
+                DISPOSABLE_CHECK
+            } else {
+                NORMAL_IMPORT
+            }
+        },
+        bytes: 0,
+        preserved_signed_commits: 0,
+    };
+    let tip = importer.translate(expected, GitKind::Commit)?;
+    if let Some(old) = prior.as_ref() {
+        let last = GitId::from_hex(old.git_tip.as_bytes()).map_err(git_err)?;
+        if !importer.map.get(&last).is_some_and(|value| {
+            value.kind == Kind::Commit && value.id.0.as_slice() == old.native_tip
+        }) {
+            return Err(stale(
+                "Git branch diverged or rewound; use another inactive branch to review",
+            ));
+        }
+    }
+    target.verify_commit_closure(tip.id)?;
+    let (map, preserved_signed_commits) = (importer.map, importer.preserved_signed_commits);
+    if request.expected_local == Some(tip.id) {
+        return Err(invalid(
+            "different exact Git commits collapsed to one native identity",
+        ));
+    }
+    let action = if request.expected_local.is_some() {
+        "fast_forward"
+    } else {
+        "create"
+    };
+    if read_selected_source_refs(&source, Some(request.upstream))?.0 != frozen {
+        return Err(stale("Git source ref changed during bridge verification"));
+    }
+    if request.preview && local_expectation(&db, request)? != prior {
+        return Err(stale("native branch changed during the bridge preview"));
+    }
+    if !request.preview {
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_error)?;
+        if local_expectation(&tx, request)? != prior {
+            return Err(stale("native bridge receipt changed during verification"));
+        }
+        crate::journal::ensure_idle(&tx)?;
+        write_git_mappings(&tx, frozen.algorithm, &map)?;
+        crate::operations::ensure_schema(&tx)?;
+        install_branch(&tx, request.tracking, tip.id)?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS git_bridge_inbound(
+                    name TEXT PRIMARY KEY, directory TEXT NOT NULL, upstream TEXT NOT NULL,
+                    preserve_signed INTEGER NOT NULL CHECK(preserve_signed IN (0,1)),
+                    git_tip TEXT NOT NULL, native_tip BLOB NOT NULL CHECK(length(native_tip)=32),
+                    objects INTEGER NOT NULL CHECK(objects BETWEEN 1 AND 1000000),
+                    signed_commits INTEGER NOT NULL CHECK(signed_commits BETWEEN 0 AND objects)
+                 ) WITHOUT ROWID, STRICT;",
+        )
+        .map_err(sql_error)?;
+        tx.execute(
+                "INSERT INTO git_bridge_inbound(name,directory,upstream,preserve_signed,git_tip,native_tip,objects,signed_commits)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
+                 ON CONFLICT(name) DO UPDATE SET git_tip=excluded.git_tip,native_tip=excluded.native_tip,
+                 objects=excluded.objects,signed_commits=excluded.signed_commits",
+                params![request.tracking.as_str(),directory,request.upstream.as_str(),request.preserve_signed,
+                    expected.to_string(),&tip.id.0[..],map.len(),preserved_signed_commits],
+            ).map_err(sql_error)?;
+        record(
+            &tx,
+            Uuid::new_v4(),
+            Event {
+                kind: OperationKind::Branch,
+                subject: request.tracking.as_str(),
+                from_branch: None,
+                before: request.expected_local,
+                after: tip.id,
+                related: None,
+            },
+        )?;
+        tx.commit().map_err(sql_error)?;
+    }
+    Ok(GitBridgeFetch {
+        algorithm: frozen.algorithm.name(),
+        upstream: request.upstream.as_str().into(),
+        tracking: request.tracking.as_str().into(),
+        git_tip: expected.to_string(),
+        native_tip: tip.id.to_string(),
+        previous: request.expected_local.map(|id| id.to_string()),
+        observed_objects: map.len(),
+        preserved_signed_commits,
+        action,
+        published: !request.preview,
+    })
+}
+
+fn extends_git(source: &gix::Repository, tip: GitId, ancestor: GitId) -> io::Result<bool> {
+    let mut pending = std::collections::VecDeque::from([tip]);
+    let mut seen = HashSet::from([tip]);
+    while let Some(id) = pending.pop_front() {
+        if id == ancestor {
+            return Ok(true);
+        }
+        let raw = read_git_object(source, id, GitKind::Commit)?;
+        let commit = raw.try_into_commit().map_err(git_err)?;
+        for parent in commit.decode().map_err(git_err)?.parents() {
+            if seen.insert(parent) {
+                if seen.len() > MAX_OBJECTS {
+                    return Err(invalid("Git bridge ancestry exceeds its graph budget"));
+                }
+                pending.push_back(parent);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn local_expectation(
+    db: &Connection,
+    request: &GitBridgeRequest<'_>,
+) -> io::Result<Option<Upstream>> {
+    if crate::workspace::active_branch(db)? == *request.tracking {
+        return Err(stale("Git bridge requires an inactive native branch"));
+    }
+    let branch = read_branch(db, request.tracking)?;
+    if branch != request.expected_local {
+        return Err(stale(
+            "native bridge branch differs from its exact expectation",
+        ));
+    }
+    let present = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='git_bridge_inbound' AND type='table')",
+        [], |r| r.get::<_,bool>(0),
+    ).map_err(sql_error)?;
+    let receipt = if present {
+        db.query_row(
+            "SELECT directory,upstream,preserve_signed,git_tip,native_tip,objects,signed_commits FROM git_bridge_inbound WHERE name=?1",
+            [request.tracking.as_str()], |row| Ok(Upstream {
+                directory: row.get(0)?, branch: row.get(1)?, signed: row.get(2)?,
+                git_tip: row.get(3)?,native_tip: row.get(4)?,objects: row.get(5)?,signed_commits: row.get(6)?
+            }),
+        ).optional().map_err(sql_error)?
+    } else {
+        None
+    };
+    match (&receipt, branch) {
+        (None, None) => (),
+        (Some(row), Some(tip)) if row.native_tip.as_slice() == &tip.0[..] => (),
+        _ => {
+            return Err(stale(
+                "native branch is not owned by this bridge receipt; choose a fresh name",
+            ));
+        }
+    }
+    Ok(receipt)
+}
+
+fn stale(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::WouldBlock, message)
+}

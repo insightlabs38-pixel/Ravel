@@ -1252,3 +1252,113 @@ fn explicit_git_signature_preservation_keeps_exact_same_format_objects() {
         }
     }
 }
+
+#[test]
+fn pinned_git_bridge_previews_and_advances_only_its_inactive_native_ref() {
+    if !external_git() {
+        eprintln!("Git executable unavailable: pinned bridge was not exercised.");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let from = source(tmp.path(), "upstream");
+    let destination = tmp.path().join("destination");
+    fs::create_dir(&destination).unwrap();
+    let native = Repository::initialize(&destination).unwrap();
+    let main = "main".parse().unwrap();
+    let peer = "peer".parse().unwrap();
+    let first = git(&from, &["rev-parse", "HEAD"]);
+    let open = |git_branch, native_tip, preview| {
+        ravel::git_exchange::fetch_bridge(
+            &native,
+            &ravel::git_exchange::GitBridgeRequest {
+                source: &from,
+                upstream: &main,
+                expected_git: git_branch,
+                tracking: &peer,
+                expected_local: native_tip,
+                preserve_signed: false,
+                preview,
+            },
+        )
+    };
+    fs::write(destination.join("local"), b"staged local").unwrap();
+    native.stage_files(vec!["local".parse().unwrap()]).unwrap();
+    fs::write(destination.join("local"), b"dirty local").unwrap();
+    let status = serde_json::to_value(native.status(&main, true).unwrap()).unwrap();
+    let records = native.verify(true).unwrap().objects;
+
+    let wrong_git = "a".repeat(40);
+    assert!(open(&wrong_git, None, true).is_err());
+    let preview = open(&first, None, true).unwrap();
+    assert_eq!(preview.action, "create");
+    assert!(!preview.published);
+    assert_eq!(native.read_branch(&peer).unwrap(), None);
+    assert_eq!(native.verify(true).unwrap().objects.blobs, records.blobs);
+    assert!(
+        ravel::git_exchange::mapped_object(&native, &first)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        ravel::git_exchange::fetch_bridge(
+            &native,
+            &ravel::git_exchange::GitBridgeRequest {
+                source: &from,
+                upstream: &main,
+                expected_git: &first,
+                tracking: &main,
+                expected_local: None,
+                preserve_signed: false,
+                preview: false,
+            }
+        )
+        .is_err()
+    );
+
+    let first_fetch = open(&first, None, false).unwrap();
+    assert!(first_fetch.published);
+    assert_eq!(first_fetch.native_tip, preview.native_tip);
+    let native_first = first_fetch.native_tip.parse().unwrap();
+    assert_eq!(native.read_branch(&peer).unwrap(), Some(native_first));
+    assert_eq!(
+        ravel::git_exchange::mapped_object(&native, &first)
+            .unwrap()
+            .unwrap()
+            .0,
+        native_first
+    );
+    let repeat = open(&first, Some(native_first), false).unwrap();
+    assert_eq!(repeat.action, "unchanged");
+    assert!(!repeat.published);
+
+    fs::write(from.join("next"), b"upstream only").unwrap();
+    git(&from, &["add", "next"]);
+    git(&from, &["commit", "-m", "fast forward"]);
+    let second = git(&from, &["rev-parse", "HEAD"]);
+    assert!(open(&first, Some(native_first), false).is_err());
+    let preview = open(&second, Some(native_first), true).unwrap();
+    assert_eq!(preview.action, "fast_forward");
+    assert_eq!(native.read_branch(&peer).unwrap(), Some(native_first));
+    let accepted = open(&second, Some(native_first), false).unwrap();
+    let native_second = accepted.native_tip.parse().unwrap();
+    assert_eq!(accepted.native_tip, preview.native_tip);
+    assert_eq!(native.read_branch(&peer).unwrap(), Some(native_second));
+
+    git(&from, &["reset", "--hard", &first]);
+    fs::write(from.join("other"), b"forked upstream").unwrap();
+    git(&from, &["add", "other"]);
+    git(&from, &["commit", "-m", "new conflicting line of history"]);
+    let diverged = git(&from, &["rev-parse", "HEAD"]);
+    for preview in [true, false] {
+        let refused = open(&diverged, Some(native_second), preview).unwrap_err();
+        assert!(refused.to_string().contains("diverged"));
+    }
+    assert_eq!(native.read_branch(&peer).unwrap(), Some(native_second));
+    assert_eq!(native.read_branch(&main).unwrap(), None);
+    assert_eq!(
+        serde_json::to_value(native.status(&main, true).unwrap()).unwrap(),
+        status
+    );
+    assert_eq!(fs::read(destination.join("local")).unwrap(), b"dirty local");
+    native.verify(true).unwrap();
+}

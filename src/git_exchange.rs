@@ -26,7 +26,9 @@ use std::{
 };
 use uuid::Uuid;
 
+mod bridge;
 mod inspect;
+pub use bridge::{GitBridgeFetch, GitBridgeRequest, fetch_bridge};
 pub use inspect::{
     GitBlockerCensus, GitBlockerCount, GitInspection, GitInspectionResult, GitSourceBlocker,
     InspectedGitRef, inspect_source, inspect_source_blockers,
@@ -1017,40 +1019,7 @@ fn publish_fresh_import(
         ));
     }
     crate::operations::ensure_schema(&tx)?;
-    let algorithm = refs.algorithm;
-    let table = algorithm.map_table();
-    let name = algorithm.name();
-    let width = match algorithm {
-        GitAlgorithm::Sha1 => 20,
-        GitAlgorithm::Sha256 => 32,
-    };
-    tx.execute_batch(&format!(
-        "CREATE TABLE {table}(
-            algorithm TEXT NOT NULL CHECK(algorithm='{name}'),
-            git_id BLOB NOT NULL CHECK(length(git_id)={width}),
-            native_id BLOB NOT NULL CHECK(length(native_id)=32),
-            kind INTEGER NOT NULL CHECK(kind BETWEEN 1 AND 4),
-            PRIMARY KEY(algorithm,git_id)
-        ) WITHOUT ROWID, STRICT;"
-    ))
-    .map_err(sql_error)?;
-    {
-        let mut insert = tx
-            .prepare(&format!("INSERT INTO {table} VALUES(?1,?2,?3,?4)"))
-            .map_err(sql_error)?;
-        let mut entries: Vec<_> = map.iter().collect();
-        entries.sort_unstable_by_key(|(id, _)| **id);
-        for (git, value) in entries {
-            insert
-                .execute(params![
-                    name,
-                    git.as_slice(),
-                    &value.id.0[..],
-                    value.kind as u8
-                ])
-                .map_err(sql_error)?;
-        }
-    }
+    write_git_mappings(&tx, refs.algorithm, map)?;
     for (namespace, kind, references) in [
         ("branch", OperationKind::Branch, &refs.branch),
         ("tag", OperationKind::Tag, &refs.tag),
@@ -1087,6 +1056,66 @@ fn publish_fresh_import(
     )
     .map_err(sql_error)?;
     tx.commit().map_err(sql_error)
+}
+
+fn write_git_mappings(
+    tx: &rusqlite::Connection,
+    algorithm: GitAlgorithm,
+    map: &HashMap<GitId, Imported>,
+) -> io::Result<()> {
+    let table = algorithm.map_table();
+    let name = algorithm.name();
+    let width = match algorithm {
+        GitAlgorithm::Sha1 => 20,
+        GitAlgorithm::Sha256 => 32,
+    };
+    tx.execute_batch(&format!(
+        "CREATE TABLE IF NOT EXISTS {table}(
+            algorithm TEXT NOT NULL CHECK(algorithm='{name}'),
+            git_id BLOB NOT NULL CHECK(length(git_id)={width}),
+            native_id BLOB NOT NULL CHECK(length(native_id)=32),
+            kind INTEGER NOT NULL CHECK(kind BETWEEN 1 AND 4),
+            PRIMARY KEY(algorithm,git_id)
+        ) WITHOUT ROWID, STRICT;"
+    ))
+    .map_err(sql_error)?;
+    let mut insert = tx
+        .prepare_cached(&format!(
+            "INSERT INTO {table}(algorithm,git_id,native_id,kind) VALUES(?1,?2,?3,?4)
+         ON CONFLICT(algorithm,git_id) DO NOTHING",
+        ))
+        .map_err(sql_error)?;
+    let mut read = tx
+        .prepare_cached(&format!(
+            "SELECT native_id,kind FROM {table} WHERE algorithm=?1 AND git_id=?2",
+        ))
+        .map_err(sql_error)?;
+    let mut entries: Vec<_> = map.iter().collect();
+    entries.sort_unstable_by_key(|(id, _)| **id);
+    for (git, value) in entries {
+        if insert
+            .execute(params![
+                name,
+                git.as_slice(),
+                &value.id.0[..],
+                value.kind as u8
+            ])
+            .map_err(sql_error)?
+            == 0
+        {
+            let old: (Vec<u8>, u8) = read
+                .query_row(params![name, git.as_slice()], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .map_err(sql_error)?;
+            if old.0.as_slice() != &value.id.0[..] || old.1 != value.kind as u8 {
+                return Err(invalid(
+                    "existing Git map differs from the exact imported object",
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn exact(raw: &[u8], value: &impl WriteTo) -> io::Result<()> {

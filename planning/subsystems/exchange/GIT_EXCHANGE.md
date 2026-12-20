@@ -208,3 +208,32 @@ These prove preservation, not trust in the ripgrep signing keys.
 
 Format references: [Git signature format](https://git-scm.com/docs/gitformat-signature)
 and [Git object-format transition](https://git-scm.com/docs/hash-function-transition).
+
+## Pinned inbound Git bridge
+
+Create an inactive branch with a preview, then repeat without `--plan`:
+
+```sh
+ravel --at NATIVE git bridge-fetch GIT_SOURCE --branch main \
+  --expect-git EXACT_GIT_ID --into git-upstream --plan
+ravel --at NATIVE git bridge-fetch GIT_SOURCE --branch main \
+  --expect-git EXACT_GIT_ID --into git-upstream
+```
+
+Advance it by adding `--expect-local CURRENT_NATIVE_ID` and using the new
+exact Git ID. The command remembers its local Git directory, upstream branch,
+import mode and native result. It rejects unrelated branch names, current
+working branches, stale pins, rewinds and divergent histories. A genuinely
+new or rewritten line can be reviewed under a fresh inactive native branch.
+An exact retry verifies the retained native closure without translating it
+again. Pass `--preserve-signed` consistently for signed Git history.
+
+Preview uses disposable scratch. The bridge never writes the Git repository,
+contacts a remote, switches a worktree or implicitly merges native changes.
+The result can be reviewed or integrated with normal native operations.
+
+The [real two-step fixture](../../../scripts/git-bridge-real-holdout.sh)
+previewed and created an inactive branch from 14,194 Git objects, then
+advanced seven commits to 14,262 objects and 982 signed commits. A repeat
+did not move the ref; staged and dirty native work was unchanged. An
+offline Git export preserved the exact upstream tip and passed Git fsck.
