@@ -312,6 +312,7 @@ impl Repository {
             },
             destination,
             compressed,
+            None,
         )?;
         drop(stage);
         drop(scratch);

@@ -778,6 +778,42 @@ fn read_record_inventory_with_admission<R: Read>(
     Ok(received)
 }
 
+/// Verify a strict Blob-only inventory in a streaming reader without
+/// allocating storage or changing either a destination pool or an index.
+pub(crate) fn verify_blob_records(
+    expected: &BTreeMap<ObjectId, Kind>,
+    reader: &mut impl Read,
+    total: &mut u64,
+    budget: Option<u64>,
+) -> io::Result<()> {
+    let received = read_record_inventory(
+        expected.len(),
+        reader,
+        total,
+        budget,
+        |input, id, kind, len| {
+            if kind != Kind::Blob || expected.get(&id) != Some(&kind) {
+                return Err(invalid("patch body is not one of the exact expected Blobs"));
+            }
+            let mut hasher = crate::object::blob_hasher(len);
+            let mut span = input.take(len);
+            hasher.update_reader(&mut span)?;
+            if span.limit() != 0 || hasher.finalize().as_bytes() != &id.0 {
+                return Err(invalid(
+                    "patch Blob is truncated or has a different identity",
+                ));
+            }
+            Ok(())
+        },
+    )?;
+    if received != *expected {
+        return Err(invalid(
+            "patch bodies differ from the expected Blob inventory",
+        ));
+    }
+    Ok(())
+}
+
 fn write_bundle_record(
     into: &mut RecordPopulation<'_>,
     reader: &mut impl Read,

@@ -79,3 +79,22 @@ staged one 426-byte patch with 1,048,576 unrelated paths. The normal check
 hit its complete-inventory bound; selected staging succeeded, committed
 the exact selected bytes, and retained a separately verified distant file.
 Reproduce with `cargo test --locked --test native_patch -- --ignored --nocapture`.
+
+### Admit exact replacement bytes separately from patch size
+
+`patch create` and `patch stage` accept `--payload-byte-budget BYTES`.
+The default remains 2 GiB. Set a lower budget for a constrained recipient
+or an explicitly larger budget for large native files. The number counts
+decoded replacement bodies, not compact framing, historical preimages, or
+working files. Raw and compact patches use the same exact logical ID.
+`--check` streams and verifies every body and the full patch footer without
+a temporary object pool, index writes, or publishing any replacement object.
+Read-only Project patch preflight also uses streaming verification.
+
+A [wide compact patch](../../research/vcs/FULL_STREAM_PATCH_ADMISSION.json)
+streamed 2,148,532,224 verified payload bytes from a 65,932-byte fixture.
+The default and one-byte-under limits refused it; the exact explicit
+budget passed. Reproduce with `cargo test --locked --lib
+streams_a_real_compact_patch_past_the_default_limit_without_scratch_objects
+-- --ignored`. The compact size is for this repetitive test, not a
+compression claim for arbitrary data.

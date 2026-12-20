@@ -140,6 +140,21 @@ pub struct StagedPatch {
     pub staged: bool,
 }
 
+#[derive(Default)]
+pub struct PatchWriteOptions<'a> {
+    pub paths: &'a [RepoPath],
+    pub compact: bool,
+    pub payload_byte_budget: Option<u64>,
+}
+
+#[derive(Default)]
+pub struct PatchStageOptions {
+    pub check_only: bool,
+    pub selected_only: bool,
+    pub expected_patch: Option<ObjectId>,
+    pub payload_byte_budget: Option<u64>,
+}
+
 impl Repository {
     /// Export only changed file paths and exact new Blob bodies, not ancestry.
     pub fn write_patch(
@@ -148,7 +163,7 @@ impl Repository {
         target: &Revision,
         into: &Path,
     ) -> io::Result<PatchReceipt> {
-        self.write_patch_wrapped(base, target, into, false, None)
+        self.write_patch_wrapped(base, target, into, false, None, None)
     }
 
     /// Wrap the unchanged logical patch in one bounded Zstd transport frame.
@@ -158,7 +173,7 @@ impl Repository {
         target: &Revision,
         into: &Path,
     ) -> io::Result<PatchReceipt> {
-        self.write_patch_wrapped(base, target, into, true, None)
+        self.write_patch_wrapped(base, target, into, true, None, None)
     }
 
     /// Export only exact file changes under the requested literal path roots.
@@ -172,7 +187,29 @@ impl Repository {
         compressed: bool,
     ) -> io::Result<PatchReceipt> {
         let scope = PathScope::new(paths, "patch needs 1–32 literal selected paths")?;
-        self.write_patch_wrapped(base, target, into, compressed, Some(&scope))
+        self.write_patch_wrapped(base, target, into, compressed, Some(&scope), None)
+    }
+
+    /// Write a patch with caller-selected payload bytes. Raw and compact
+    /// representations carry the same logical ID and charge the same bytes.
+    pub fn write_patch_with_options(
+        &self,
+        base: &Revision,
+        target: &Revision,
+        into: &Path,
+        options: PatchWriteOptions<'_>,
+    ) -> io::Result<PatchReceipt> {
+        let scope = (!options.paths.is_empty())
+            .then(|| PathScope::new(options.paths, "patch needs 1–32 literal selected paths"))
+            .transpose()?;
+        self.write_patch_wrapped(
+            base,
+            target,
+            into,
+            options.compact,
+            scope.as_ref(),
+            options.payload_byte_budget,
+        )
     }
 
     fn write_patch_wrapped(
@@ -182,6 +219,7 @@ impl Repository {
         into: &Path,
         compressed: bool,
         scope: Option<&PathScope>,
+        payload_budget: Option<u64>,
     ) -> io::Result<PatchReceipt> {
         require_new_patch(into)?;
         let (base, target) = (
@@ -217,7 +255,7 @@ impl Repository {
             to: target.to_string(),
             rows,
         };
-        self.publish_patch_header(header, into, compressed)
+        self.publish_patch_header(header, into, compressed, payload_budget)
     }
 
     fn publish_patch_header(
@@ -225,6 +263,7 @@ impl Repository {
         header: Header,
         into: &Path,
         compressed: bool,
+        payload_budget: Option<u64>,
     ) -> io::Result<PatchReceipt> {
         require_new_patch(into)?;
         let changes = header.changes()?;
@@ -239,12 +278,13 @@ impl Repository {
         let mut staged = tempfile::NamedTempFile::new_in(parent)?;
         let (total, checksum) = if compressed {
             let mut encoded = compact::start(staged.as_file_mut())?;
-            let total = write_stream(self, &bytes, &changes, &mut encoded)?;
+            let limits = wire_limits(payload_budget)?;
+            let total = write_stream(self, &bytes, &changes, &mut encoded, payload_budget)?;
             encoded.finish()?;
-            compact::check_stored(staged.as_file(), COMPACT_LIMITS)?;
+            compact::check_stored(staged.as_file(), limits)?;
             total
         } else {
-            write_stream(self, &bytes, &changes, staged.as_file_mut())?
+            write_stream(self, &bytes, &changes, staged.as_file_mut(), payload_budget)?
         };
         staged.as_file().sync_all()?;
         staged
@@ -254,57 +294,70 @@ impl Repository {
         Ok(receipt(header, &changes, total, checksum))
     }
 
-    /// Verify or stage a patch against an explicit active tip. Deliberately
-    /// keeps all current working bytes, and never publishes a commit or ref.
+    /// Verify or stage a patch against an explicit active tip.
     pub fn stage_patch(
         &self,
         input: &Path,
         expect: &Revision,
         check_only: bool,
     ) -> io::Result<StagedPatch> {
-        self.stage_patch_inner(
-            crate::io::open_regular_nofollow(input)?,
+        self.stage_patch_with_options(
+            input,
             expect,
-            check_only,
-            false,
-            None,
+            PatchStageOptions {
+                check_only,
+                ..PatchStageOptions::default()
+            },
         )
     }
 
-    /// Check only the immutable tree paths directly affected by this patch.
-    /// Unrelated pre-existing names and trees are not a worktree verification.
+    /// Check only affected tree paths, without a complete worktree traversal.
     pub fn stage_patch_selected(
         &self,
         input: &Path,
         expect: &Revision,
         check_only: bool,
     ) -> io::Result<StagedPatch> {
-        self.stage_patch_inner(
-            crate::io::open_regular_nofollow(input)?,
+        self.stage_patch_with_options(
+            input,
             expect,
-            check_only,
-            true,
-            None,
+            PatchStageOptions {
+                check_only,
+                selected_only: true,
+                ..PatchStageOptions::default()
+            },
         )
     }
 
-    /// Verify the caller's independent patch identity before any objects or
-    /// index rows are published. The expected active tip remains separate.
+    /// Bind the exact patch ID separately from its recipient active tip.
     pub fn stage_pinned_patch(
         &self,
         input: &Path,
         expect: &Revision,
         check_only: bool,
-        selected: bool,
+        selected_only: bool,
         expected_patch: ObjectId,
     ) -> io::Result<StagedPatch> {
-        self.stage_patch_inner(
-            crate::io::open_regular_nofollow(input)?,
+        self.stage_patch_with_options(
+            input,
             expect,
-            check_only,
-            selected,
-            Some(expected_patch),
+            PatchStageOptions {
+                check_only,
+                selected_only,
+                expected_patch: Some(expected_patch),
+                ..PatchStageOptions::default()
+            },
         )
+    }
+
+    /// Stage or check an explicitly admitted native patch.
+    pub fn stage_patch_with_options(
+        &self,
+        input: &Path,
+        expect: &Revision,
+        options: PatchStageOptions,
+    ) -> io::Result<StagedPatch> {
+        self.stage_patch_inner(crate::io::open_regular_nofollow(input)?, expect, options)
     }
 
     fn check_project_patch(
@@ -313,17 +366,13 @@ impl Repository {
         expect: ObjectId,
         expected_patch: ObjectId,
     ) -> io::Result<StagedPatch> {
-        let mut reader = native_input(input)?;
+        let mut reader = native_input(input, None)?;
         let header = read_header(&mut reader)?;
         let changes = header.changes()?;
         preimages::check(self, expect, &changes.edits)?;
         self.verify_patch_preimage_bodies(&changes)?;
-        let private = tempfile::tempdir()?;
-        let temporary = LoosePool::open(private.path())?;
-        let (total, checksum) = read_patch_bodies(&temporary, &changes, &mut reader)?;
-        if expected_patch.0 != *checksum.as_bytes() {
-            return invalid("patch does not match the independently expected logical ID");
-        }
+        let (total, checksum) = verify_patch_bodies(&changes, &mut reader, None)?;
+        check_patch_id(Some(expected_patch), checksum)?;
         Ok(StagedPatch {
             patch: receipt(header, &changes, total, checksum),
             destination: expect.to_string(),
@@ -347,11 +396,15 @@ impl Repository {
         &self,
         input: std::fs::File,
         expect: &Revision,
-        check_only: bool,
-        selected: bool,
-        expected_patch: Option<ObjectId>,
+        options: PatchStageOptions,
     ) -> io::Result<StagedPatch> {
-        let mut reader = native_input(input)?;
+        let PatchStageOptions {
+            check_only,
+            selected_only,
+            expected_patch,
+            payload_byte_budget: budget,
+        } = options;
+        let mut reader = native_input(input, budget)?;
         let header = read_header(&mut reader)?;
         let changes = header.changes()?;
         let mut db = database(&self.info().root.join(".ravel"), false)?;
@@ -367,30 +420,34 @@ impl Repository {
             return invalid("commit or unstage existing changes before staging a patch");
         }
         read.commit().map_err(sql_error)?;
-        if selected {
+        if selected_only {
             preimages::check(self, head, &changes.edits)?;
         } else {
             let files = self.tree_files(Some(head))?;
             validate_preimages(&files, &changes.edits)?;
         }
         self.verify_patch_preimage_bodies(&changes)?;
-        let private = tempfile::tempdir()?;
-        let temporary = LoosePool::open(private.path())?;
-        let (total, checksum) = read_patch_bodies(&temporary, &changes, &mut reader)?;
-        if expected_patch.is_some_and(|expected| expected.0 != *checksum.as_bytes()) {
-            return invalid("patch does not match the independently expected logical ID");
-        }
-        let result = StagedPatch {
-            patch: receipt(header, &changes, total, checksum),
-            destination: head.to_string(),
-            staged: !check_only,
-        };
         if check_only {
+            let (total, checksum) = verify_patch_bodies(&changes, &mut reader, budget)?;
+            check_patch_id(expected_patch, checksum)?;
             let check = db.transaction().map_err(sql_error)?;
             validate_destination(&check, &branch, head, generation)?;
             check.commit().map_err(sql_error)?;
-            return Ok(result);
+            return Ok(StagedPatch {
+                patch: receipt(header, &changes, total, checksum),
+                destination: head.to_string(),
+                staged: false,
+            });
         }
+        let private = tempfile::tempdir()?;
+        let temporary = LoosePool::open(private.path())?;
+        let (total, checksum) = read_patch_bodies(&temporary, &changes, &mut reader, budget)?;
+        check_patch_id(expected_patch, checksum)?;
+        let result = StagedPatch {
+            patch: receipt(header, &changes, total, checksum),
+            destination: head.to_string(),
+            staged: true,
+        };
         let mut population = self.pool().record_population();
         for &id in changes.bodies.keys() {
             population.copy_exact_blob(&temporary, id, |_| Ok(()))?;
@@ -444,6 +501,7 @@ fn write_stream(
     header: &[u8],
     changes: &Changes,
     output: &mut impl Write,
+    payload_budget: Option<u64>,
 ) -> io::Result<(u64, blake3::Hash)> {
     let mut raw = BufWriter::new(output);
     let mut total = 0;
@@ -452,7 +510,13 @@ fn write_stream(
         writer.write_all(MAGIC)?;
         writer.write_all(&(header.len() as u32).to_le_bytes())?;
         writer.write_all(header)?;
-        bundle::write_records(repo, &changes.bodies, &mut writer, &mut total)?;
+        bundle::write_records_with_budget(
+            repo,
+            &changes.bodies,
+            &mut writer,
+            &mut total,
+            payload_budget,
+        )?;
         writer.hash.finalize()
     };
     raw.write_all(checksum.as_bytes())?;
@@ -462,10 +526,17 @@ fn write_stream(
 
 type NativePatchInput = HashReader<BufReader<compact::Input>>;
 
-fn native_input(file: std::fs::File) -> io::Result<NativePatchInput> {
+fn wire_limits(budget: Option<u64>) -> io::Result<compact::Limits> {
+    match budget {
+        Some(bytes) => compact::Limits::with_header_budget(MAX_HEADER, bytes),
+        None => Ok(COMPACT_LIMITS),
+    }
+}
+
+fn native_input(file: std::fs::File, budget: Option<u64>) -> io::Result<NativePatchInput> {
     Ok(HashReader::new(BufReader::new(compact::Input::open(
         file,
-        COMPACT_LIMITS,
+        wire_limits(budget)?,
     )?)))
 }
 
@@ -473,21 +544,50 @@ fn read_patch_bodies(
     scratch: &LoosePool,
     changes: &Changes,
     reader: &mut NativePatchInput,
+    budget: Option<u64>,
 ) -> io::Result<(u64, blake3::Hash)> {
     let mut total = 0;
     if !changes.bodies.is_empty()
-        && bundle::read_private_records(scratch, changes.bodies.len(), reader, &mut total)?
-            != changes.bodies
+        && bundle::read_private_records_with_budget(
+            scratch,
+            changes.bodies.len(),
+            reader,
+            &mut total,
+            budget,
+        )? != changes.bodies
     {
         return invalid("native patch bodies differ from the exact selected replacement IDs");
     }
+    Ok((total, read_footer(reader)?))
+}
+
+fn verify_patch_bodies(
+    changes: &Changes,
+    reader: &mut NativePatchInput,
+    budget: Option<u64>,
+) -> io::Result<(u64, blake3::Hash)> {
+    let mut total = 0;
+    if !changes.bodies.is_empty() {
+        bundle::verify_blob_records(&changes.bodies, reader, &mut total, budget)?;
+    }
+    Ok((total, read_footer(reader)?))
+}
+
+fn read_footer(reader: &mut NativePatchInput) -> io::Result<blake3::Hash> {
     let mut recorded = [0u8; 32];
     reader.source.read_exact(&mut recorded)?;
     let checksum = reader.hash.finalize();
     if checksum.as_bytes() != &recorded || reader.source.read(&mut [0])? != 0 {
         return invalid("native patch checksum differs or archive has trailing bytes");
     }
-    Ok((total, checksum))
+    Ok(checksum)
+}
+
+fn check_patch_id(expect: Option<ObjectId>, checksum: blake3::Hash) -> io::Result<()> {
+    if expect.is_some_and(|id| id.0 != *checksum.as_bytes()) {
+        return invalid("patch does not match the independently expected logical ID");
+    }
+    Ok(())
 }
 
 fn validate_destination(
@@ -657,5 +757,110 @@ mod tests {
             after
         );
         receiver.verify(true).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod wide_budget_tests {
+    use super::*;
+    use crate::format::Identity;
+    use tempfile::tempdir;
+
+    #[test]
+    #[ignore = "streams more than 2 GiB of verified patch payload"]
+    fn streams_a_real_compact_patch_past_the_default_limit_without_scratch_objects() {
+        let root = tempdir().unwrap();
+        let work = root.path().join("repo");
+        std::fs::create_dir(&work).unwrap();
+        let repo = Repository::initialize(&work).unwrap();
+        std::fs::write(work.join("file"), b"small independent retained file").unwrap();
+        repo.stage_files(vec!["file".parse().unwrap()]).unwrap();
+        let who = Identity {
+            name: b"Fixture".to_vec(),
+            email: b"fixture@example.test".to_vec(),
+            seconds: 2026,
+            offset_minutes: 0,
+        };
+        let base = repo
+            .commit_staged(&"main".parse().unwrap(), who, b"base".to_vec())
+            .unwrap();
+        let block = vec![0x44u8; 1 << 20];
+        let len = bundle::MAX_BYTES + block.len() as u64;
+        let mut blob_hasher = crate::object::blob_hasher(len);
+        for _ in 0..(len / block.len() as u64) {
+            blob_hasher.update(&block);
+        }
+        let id = ObjectId(*blob_hasher.finalize().as_bytes());
+        let header = Header {
+            from: base.to_string(),
+            to: crate::object::blob_id(b"test immutable target identity").to_string(),
+            rows: vec![Row {
+                path: "huge".into(),
+                before: None,
+                after: Some(NodeRecord::new((Mode::File, id))),
+            }],
+        };
+        let bytes = serde_json::to_vec(&header).unwrap();
+        let path = root.path().join("wide.rvp");
+        let mut file = std::fs::File::create(&path).unwrap();
+        let mut compressed = compact::start(&mut file).unwrap();
+        let checksum = {
+            let mut logical = HashWriter::new(&mut compressed);
+            logical.write_all(MAGIC).unwrap();
+            logical
+                .write_all(&(bytes.len() as u32).to_le_bytes())
+                .unwrap();
+            logical.write_all(&bytes).unwrap();
+            logical.write_all(&id.0).unwrap();
+            logical.write_all(&[Kind::Blob as u8]).unwrap();
+            logical.write_all(&len.to_le_bytes()).unwrap();
+            for _ in 0..(len / block.len() as u64) {
+                logical.write_all(&block).unwrap();
+            }
+            logical.hash.finalize()
+        };
+        compressed.write_all(checksum.as_bytes()).unwrap();
+        compressed.finish().unwrap();
+        drop(file);
+        assert!(
+            repo.stage_patch(&path, &Revision::Commit(base), true)
+                .unwrap_err()
+                .to_string()
+                .contains("2 GiB")
+        );
+        assert!(
+            repo.stage_patch_with_options(
+                &path,
+                &Revision::Commit(base),
+                PatchStageOptions {
+                    check_only: true,
+                    payload_byte_budget: Some(len - 1),
+                    ..Default::default()
+                }
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("decoded byte budget")
+        );
+        let check = repo
+            .stage_patch_with_options(
+                &path,
+                &Revision::Commit(base),
+                PatchStageOptions {
+                    check_only: true,
+                    selected_only: true,
+                    expected_patch: Some(ObjectId(*checksum.as_bytes())),
+                    payload_byte_budget: Some(len),
+                },
+            )
+            .unwrap();
+        assert_eq!(check.patch.payload_bytes, len);
+        assert_eq!(check.patch.id, checksum.to_hex().to_string());
+        assert!(repo.staged_entries().unwrap().is_empty());
+        assert!(repo.pool().verify_blob(id).is_err());
+        eprintln!(
+            "verified {len} exact payload bytes from {} stored bytes, no staged or inserted Blob",
+            std::fs::metadata(path).unwrap().len()
+        );
     }
 }

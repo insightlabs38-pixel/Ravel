@@ -1,0 +1,8 @@
+{
+  "logical_payload_bytes": 2148532224,
+  "compact_file_bytes": 65932,
+  "default_rejected": true,
+  "one_byte_under_rejected": true,
+  "exact_explicit_budget_accepted": true,
+  "checked_without_insert_or_stage": true
+}

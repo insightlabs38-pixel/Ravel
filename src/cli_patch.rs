@@ -19,6 +19,9 @@ pub(super) enum PatchCommand {
         /// Limit the patch to a literal file or directory; repeat for more paths.
         #[arg(long = "path")]
         paths: Vec<ravel::path::RepoPath>,
+        /// Maximum decoded replacement Blob bytes; defaults to 2 GiB.
+        #[arg(long)]
+        payload_byte_budget: Option<u64>,
         /// Wrap the same verified patch in one bounded compressed frame.
         #[arg(long)]
         compact: bool,
@@ -97,6 +100,9 @@ pub(super) enum PatchCommand {
         /// Require this independently received logical patch identity.
         #[arg(long)]
         expect_patch: Option<ravel::object::ObjectId>,
+        /// Maximum decoded replacement Blob bytes; defaults to 2 GiB.
+        #[arg(long)]
+        payload_byte_budget: Option<u64>,
     },
 }
 
@@ -122,15 +128,19 @@ pub(super) fn run(cli: &crate::Cli, command: &PatchCommand) -> io::Result<()> {
             into,
             compact,
             paths,
+            payload_byte_budget,
         } => {
             let repo = crate::repository_at(cli)?;
-            let result = if !paths.is_empty() {
-                repo.write_patch_under(from, to, into, paths, *compact)?
-            } else if *compact {
-                repo.write_compact_patch(from, to, into)?
-            } else {
-                repo.write_patch(from, to, into)?
-            };
+            let result = repo.write_patch_with_options(
+                from,
+                to,
+                into,
+                ravel::patch::PatchWriteOptions {
+                    paths,
+                    compact: *compact,
+                    payload_byte_budget: *payload_byte_budget,
+                },
+            )?;
             if cli.json {
                 writeln!(out, "{}", json!({"schema":1,"patch":result}))
             } else {
@@ -275,15 +285,19 @@ pub(super) fn run(cli: &crate::Cli, command: &PatchCommand) -> io::Result<()> {
             check,
             selected_only,
             expect_patch,
+            payload_byte_budget,
         } => {
             let repo = crate::repository_at(cli)?;
-            let result = if let Some(id) = expect_patch {
-                repo.stage_pinned_patch(file, expect, *check, *selected_only, *id)?
-            } else if *selected_only {
-                repo.stage_patch_selected(file, expect, *check)?
-            } else {
-                repo.stage_patch(file, expect, *check)?
-            };
+            let result = repo.stage_patch_with_options(
+                file,
+                expect,
+                ravel::patch::PatchStageOptions {
+                    check_only: *check,
+                    selected_only: *selected_only,
+                    expected_patch: *expect_patch,
+                    payload_byte_budget: *payload_byte_budget,
+                },
+            )?;
             if cli.json {
                 writeln!(out, "{}", json!({"schema":1,"result":result}))
             } else if *check {

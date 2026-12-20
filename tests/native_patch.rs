@@ -993,3 +993,150 @@ fn selected_patch_stages_above_the_complete_worktree_inventory_budget() {
         })
     );
 }
+
+#[test]
+fn large_patch_checks_verify_every_byte_without_a_temporary_pool() {
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
+    let (sender, source, base) = ready(root, "source");
+    let (receiver, target, same) = ready(root, "receiver");
+    assert_eq!(base, same);
+    let mut data = Vec::with_capacity(8 << 20);
+    for row in 0..(1u32 << 21) {
+        data.extend_from_slice(&row.rotate_left(11).wrapping_mul(3676471237).to_le_bytes());
+    }
+    fs::write(sender.join("replace"), &data).unwrap();
+    source
+        .stage_files(vec!["replace".parse().unwrap()])
+        .unwrap();
+    let tip = source
+        .commit_staged(
+            &"main".parse().unwrap(),
+            who(),
+            b"wide standalone patch".to_vec(),
+        )
+        .unwrap();
+    let blocked = root.join("not-a-temp-directory");
+    fs::write(&blocked, b"not writable as directory").unwrap();
+    for compact in [false, true] {
+        let path = root.join(format!("wire-{compact}.rvp"));
+        let emit = if compact {
+            Repository::write_compact_patch
+        } else {
+            Repository::write_patch
+        };
+        let receipt = emit(
+            &source,
+            &Revision::Commit(base),
+            &Revision::Commit(tip),
+            &path,
+        )
+        .unwrap();
+        let run = |pin: &str| {
+            Command::new(env!("CARGO_BIN_EXE_ravel"))
+                .arg("--at")
+                .arg(&receiver)
+                .arg("--json")
+                .env("TMPDIR", &blocked)
+                .env("TEMP", &blocked)
+                .env("TMP", &blocked)
+                .args([
+                    "patch",
+                    "stage",
+                    path.to_str().unwrap(),
+                    "--expect",
+                    &base.to_string(),
+                    "--expect-patch",
+                    pin,
+                    "--check",
+                    "--selected-only",
+                ])
+                .output()
+                .unwrap()
+        };
+        let exact = json(run(&receipt.id));
+        assert_eq!(exact["result"]["patch"]["payload_bytes"], data.len());
+        assert_eq!(exact["result"]["patch"]["id"], receipt.id);
+        assert!(!run(&"0".repeat(64)).status.success());
+        let mut change = fs::read(&path).unwrap();
+        let offset = change.len() - 5;
+        change[offset] ^= 1;
+        fs::write(&path, change).unwrap();
+        assert!(!run(&receipt.id).status.success());
+        assert!(target.staged_entries().unwrap().is_empty());
+        assert!(target.pool().verify_blob(blob_id(&data)).is_err());
+    }
+}
+
+#[test]
+fn native_patch_payload_admission_is_exact_for_create_check_and_stage() {
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
+    let (folder, source, old) = ready(root, "budget-source");
+    let (receiver, target, same) = ready(root, "budget-target");
+    assert_eq!(old, same);
+    let data = b"only count the verified replacement body";
+    fs::write(folder.join("replace"), data).unwrap();
+    source
+        .stage_files(vec!["replace".parse().unwrap()])
+        .unwrap();
+    let end = source
+        .commit_staged(&"main".parse().unwrap(), who(), b"new".to_vec())
+        .unwrap();
+    let old = old.to_string();
+    let end = end.to_string();
+    let exact = data.len().to_string();
+    let low = (data.len() - 1).to_string();
+    let patch = root.join("budget.rvp");
+    let create = |budget: &str| {
+        cli(
+            &folder,
+            &[
+                "patch",
+                "create",
+                "--from",
+                &old,
+                "--to",
+                &end,
+                "--into",
+                patch.to_str().unwrap(),
+                "--compact",
+                "--payload-byte-budget",
+                budget,
+            ],
+        )
+    };
+    assert!(!create(&low).status.success() && !patch.exists());
+    let report = json(create(&exact));
+    assert_eq!(report["patch"]["payload_bytes"], data.len());
+    let check = |budget: &str, dry: bool| {
+        let mut cmd = vec![
+            "patch",
+            "stage",
+            patch.to_str().unwrap(),
+            "--expect",
+            &old,
+            "--payload-byte-budget",
+            budget,
+            "--selected-only",
+        ];
+        if dry {
+            cmd.push("--check");
+        }
+        cli(&receiver, &cmd)
+    };
+    assert!(!check(&low, true).status.success());
+    assert!(!check(&low, false).status.success());
+    assert!(target.staged_entries().unwrap().is_empty());
+    assert!(target.pool().verify_blob(blob_id(data)).is_err());
+    assert_eq!(
+        json(check(&exact, true))["result"]["patch"],
+        report["patch"]
+    );
+    assert!(target.pool().verify_blob(blob_id(data)).is_err());
+    assert_eq!(
+        json(check(&exact, false))["result"]["patch"],
+        report["patch"]
+    );
+    assert_eq!(target.staged_entries().unwrap().len(), 1);
+}
