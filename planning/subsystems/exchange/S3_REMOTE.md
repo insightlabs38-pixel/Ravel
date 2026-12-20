@@ -793,3 +793,11 @@ The same [ref-free Garage fixture with compact pages](../../research/exchange/S3
 also recovered the entire Project and the packed QOI component. This
 tiny bank's selected receipt used 3,618 catalog bytes rather than the
 plain layout's 3,557; compact framing is not a universal size win.
+
+The real [QEMU and QOI recovery](../../research/exchange/S3_QEMU_QOI_REAL_RECOVERY.json)
+published 328,390 objects (6.73 GB decoded) into an independent RustFS bank.
+Three QEMU paths used 1.53 MB of the 46.74 MB catalog; two composed paths
+used 1.17 MB. With the source Project offline, the full QEMU component
+recovered all 327,462 native objects and matched its exact tip, all 13
+current Gitlink pins and the original VERSION file. This did not restore
+the entire two-component Project. [Reproducer](../../../scripts/s3-project-real-history-path-holdout.sh).

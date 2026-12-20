@@ -1,0 +1,43 @@
+{
+  "qemu_git_tip": "1ab5eb4efb91a3d4569b0df6e824cc08ab4bd8ec",
+  "qemu_native_tip": "e230295895208751e57c8870f001734ee72f0ad86ec8a63695f2dc714bd02316",
+  "qoi_git_pin": "97bacc86a9c4abf5a2d452102dc26546c4c670b9",
+  "snapshot": "485e5aab5f18a5013bfb5a84bcdb2338543576c0e0cdce612a269c4868241558",
+  "catalog_bytes": 46737379,
+  "native_objects": 328390,
+  "logical_bytes": 6725233344,
+  "selected_qemu_catalog_bytes": 1528549,
+  "selected_qoi_catalog_bytes": 606558,
+  "composed_catalog_bytes": 1165049,
+  "exact_composed_paths": 2,
+  "selected_qemu_bytes": 421834,
+  "selected_qoi_bytes": 19878,
+  "original_project_offline": true,
+  "independent_s3_only_consumer": true,
+  "exact_git_paths": 4,
+  "full_catalog_described": true,
+  "full_project_clone": false,
+  "full_qemu_component_verified": true,
+  "verified_component": {
+    "deep": true,
+    "active_branch": "main",
+    "branches": 1,
+    "tags": 0,
+    "staged": 0,
+    "pending_worktree": null,
+    "pending_merge": null,
+    "retained_roots": 0,
+    "project_pins": 0,
+    "change_revisions": 0,
+    "objects": {
+      "commits": 55397,
+      "trees": 140426,
+      "blobs": 131639,
+      "tags": 0
+    }
+  },
+  "historical_gitlinks_matching_tip": 13,
+  "verified_component_bytes": 6722267804,
+  "rustfs_version": "1.1.0",
+  "candidate_sha256": "c96227b46ee54b5d0e1ac8a220111c60efed5907bfb524e31093780e0ed97745"
+}
