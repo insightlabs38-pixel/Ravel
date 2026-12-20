@@ -2,6 +2,11 @@
 
 `bash scripts/qualify-local.sh` runs the locked default suite and protected
 local workflow. Use `--full` for all optional features and local tests.
+On Windows, `python scripts/qualify-windows.py` runs the native
+portability and trusted-host lanes with Rustup 1.85.1 and recent Git for
+Windows already installed. This is not a Docker, RustFS, or sandbox
+qualification. `--plan` prints the commands without claiming execution.
+
 Docker and RustFS use separate real provider lanes. A green earlier
 checkpoint does not substitute for an exact later build.
 

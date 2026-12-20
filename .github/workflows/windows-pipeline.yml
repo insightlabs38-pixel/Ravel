@@ -4,6 +4,7 @@ on:
     branches: [develop, main]
     paths:
       - '.github/workflows/windows-pipeline.yml'
+      - 'scripts/qualify-windows.py'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'src/windows_pipeline.rs'
@@ -40,4 +41,4 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install 1.85.1 --profile minimal
       - name: Check exact tasks, artifacts, logs and owner recovery
-        run: cargo +1.85.1 test --locked --features windows-host --test windows_pipeline --test project_proposal_preview --test build_info
+        run: python scripts/qualify-windows.py --lane pipeline
