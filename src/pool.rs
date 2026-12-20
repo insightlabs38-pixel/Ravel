@@ -534,10 +534,22 @@ impl LoosePool {
         kind: Kind,
         decoder: &mut MetadataWalkDecoder,
     ) -> io::Result<MetadataObject> {
+        self.get_walk_metadata_sized(id, kind, decoder)
+            .map(|(object, _)| object)
+    }
+
+    pub(crate) fn get_walk_metadata_sized(
+        &self,
+        id: ObjectId,
+        kind: Kind,
+        decoder: &mut MetadataWalkDecoder,
+    ) -> io::Result<(MetadataObject, u64)> {
         if let Some(pack) = self.metadata_pack.get().filter(|p| p.kind(id).is_some()) {
-            return pack.get(id, kind, Some(decoder));
+            return pack.get_sized(id, kind, Some(decoder));
         }
-        read_metadata_impl(&mut self.open_object(id)?, id, kind, Some(decoder))
+        let mut file = self.open_object(id)?;
+        let wire = file.metadata()?.len();
+        read_metadata_range(&mut file, wire, id, kind, Some(decoder))
     }
 
     pub(crate) fn get_tag_or_commit(&self, id: ObjectId) -> io::Result<MetadataObject> {
@@ -879,7 +891,7 @@ fn read_metadata_impl(
     walk: Option<&mut MetadataWalkDecoder>,
 ) -> io::Result<MetadataObject> {
     let wire = file.metadata()?.len();
-    read_metadata_range(file, wire, id, kind, walk)
+    read_metadata_range(file, wire, id, kind, walk).map(|(object, _)| object)
 }
 
 fn read_metadata_range(
@@ -888,7 +900,7 @@ fn read_metadata_range(
     id: ObjectId,
     kind: Kind,
     walk: Option<&mut MetadataWalkDecoder>,
-) -> io::Result<MetadataObject> {
+) -> io::Result<(MetadataObject, u64)> {
     if kind == Kind::Blob {
         return invalid("use the streaming Blob reader for blob content");
     }
@@ -918,7 +930,8 @@ fn read_metadata_range(
     if payload.len() as u64 != decoded || payload_id(kind, &payload) != id {
         return invalid("metadata bytes do not match their object identity");
     }
-    MetadataObject::decode(kind, &payload).map_err(format_error)
+    let object = MetadataObject::decode(kind, &payload).map_err(format_error)?;
+    Ok((object, decoded))
 }
 
 fn format_error(error: crate::format::FormatError) -> io::Error {

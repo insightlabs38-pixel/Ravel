@@ -225,3 +225,17 @@ independent older reader opened the ordinary recovery and refused the
 compact one at the pool marker. The user-visible scope does not include
 retirement, live replacement, or changing the default layout.
 [Paired receipts](../../research/storage/COMPACT_LIVE_POOL_HOLDOUT.json).
+
+### Checkpoint inventory readback
+
+Checkpoint verification accounts from the typed decoder's own validated
+length and streams each retained Blob once. It still verifies metadata,
+every payload identity, and external Gitlink shape; logical budget and on
+disk formats are unchanged. On Ravel and QOI histories (8,263 objects,
+72,650,681 decoded bytes), eight paired release runs gave median full
+verify times of **215.7→127.3 ms** loose and **250.4→166.0 ms** packed.
+Seven pairs improved in each layout, with exactly equal receipts and one
+slow candidate observation in each. Small-control runs remain dominated
+by startup. [Raw paired data](../../research/storage/RETAINED_INVENTORY_PAIRED.jsonl);
+[fixture builder](../../../scripts/build-retained-inventory-fixtures.py) and
+[paired verifier](../../../scripts/benchmark-retained-inventory.py).

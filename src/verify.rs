@@ -477,6 +477,36 @@ fn walk_in_pool_checked(
     )
 }
 
+/// Inventory a checkpoint through the same typed verifier, charging bytes
+/// from each validated envelope rather than reopening records for size.
+pub(crate) fn walk_in_pool_measured(
+    pool: &crate::pool::LoosePool,
+    roots: Vec<(Kind, ObjectId)>,
+    visit: impl FnMut(Kind, ObjectId) -> io::Result<()>,
+    deep: bool,
+    charge: impl Fn(u64) -> io::Result<()>,
+) -> io::Result<VerifiedObjects> {
+    let mut decoder = crate::pool::MetadataWalkDecoder::default();
+    walk_from_metadata_typed(
+        roots,
+        visit,
+        |id| {
+            if deep {
+                pool.copy_framed_blob(id, &mut io::sink(), |length, _| charge(length))
+            } else {
+                charge(pool.blob_length(id)?)
+            }
+        },
+        |_, _| Ok(()),
+        |id, kind| {
+            let (object, size) = pool.get_walk_metadata_sized(id, kind, &mut decoder)?;
+            charge(size)?;
+            Ok(object)
+        },
+        |id| crate::git_exchange::verify_gitlink_blob(pool, id),
+    )
+}
+
 /// Reuse the exact graph checks for an operation that owns a verified
 /// metadata source. Every returned metadata item must match its typed ID.
 /// This is inventory-only: the receiver must run the in-pool walk before

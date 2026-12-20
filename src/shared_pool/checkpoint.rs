@@ -120,32 +120,23 @@ fn inventory(
     deep: bool,
 ) -> io::Result<(Inventory, u64)> {
     let mut inventory = BTreeMap::new();
-    let mut bytes = 0;
-    verify::walk_in_pool(
+    let bytes = std::cell::Cell::new(0);
+    verify::walk_in_pool_measured(
         pool,
         roots.to_vec(),
         |kind, id| {
-            let size = match kind {
-                Kind::Blob => pool.blob_length(id)?,
-                _ => pool
-                    .get_metadata(id, kind)?
-                    .canonical()
-                    .map_err(io::Error::other)?
-                    .len() as u64,
-            };
-            bundle::add_budget(&mut bytes, size)?;
             inventory.insert(id, kind);
             Ok(())
         },
-        |id| {
-            if deep {
-                pool.verify_blob(id)
-            } else {
-                pool.blob_envelope(id)
-            }
+        deep,
+        |size| {
+            let mut total = bytes.get();
+            bundle::add_budget(&mut total, size)?;
+            bytes.set(total);
+            Ok(())
         },
     )?;
-    Ok((inventory, bytes))
+    Ok((inventory, bytes.get()))
 }
 
 fn destination(path: &Path) -> io::Result<PathBuf> {
@@ -806,5 +797,46 @@ mod tests {
             audit.packed.unwrap().distinct_retained_objects_observed,
             checkpoint.objects
         );
+    }
+}
+
+#[cfg(test)]
+mod metered_inventory_tests {
+    use super::*;
+    use crate::format::{MetadataObject, Mode, TreeEntry};
+
+    #[test]
+    fn measured_checkpoint_inventory_preserves_exact_lengths_and_typed_gitlinks() {
+        let temporary = tempfile::tempdir().unwrap();
+        let pool = LoosePool::open(temporary.path()).unwrap();
+        for (payload, valid) in [
+            (&[7u8; 20][..], true),
+            (&[0u8; 20][..], false),
+            (&[9u8; 21][..], false),
+        ] {
+            let blob = pool.put_blob(payload, payload.len() as u64).unwrap();
+            let tree = MetadataObject::Tree(vec![TreeEntry {
+                name: b"outside".to_vec(),
+                mode: Mode::Gitlink,
+                child: blob,
+            }]);
+            let id = pool.put_metadata(&tree).unwrap();
+            for deep in [false, true] {
+                let checked = inventory(&pool, &[(Kind::Tree, id)], deep);
+                if valid {
+                    let (objects, bytes) = checked.unwrap();
+                    assert_eq!(
+                        objects,
+                        BTreeMap::from([(id, Kind::Tree), (blob, Kind::Blob)])
+                    );
+                    assert_eq!(
+                        bytes,
+                        (tree.canonical().unwrap().len() + payload.len()) as u64
+                    );
+                } else {
+                    assert_eq!(checked.unwrap_err().kind(), io::ErrorKind::InvalidData);
+                }
+            }
+        }
     }
 }

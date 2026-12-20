@@ -148,6 +148,15 @@ impl MetadataPack {
         kind: Kind,
         decoder: Option<&mut MetadataWalkDecoder>,
     ) -> io::Result<MetadataObject> {
+        self.get_sized(id, kind, decoder).map(|(object, _)| object)
+    }
+
+    pub(super) fn get_sized(
+        &self,
+        id: ObjectId,
+        kind: Kind,
+        decoder: Option<&mut MetadataWalkDecoder>,
+    ) -> io::Result<(MetadataObject, u64)> {
         let entry = self
             .entry(id)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "metadata absent from pack"))?;
@@ -159,8 +168,7 @@ impl MetadataPack {
             at: entry.offset,
             left: u64::from(entry.wire),
         };
-        let obj = read_metadata_range(&mut reader, u64::from(entry.wire), id, kind, decoder)?;
-        Ok(obj)
+        read_metadata_range(&mut reader, u64::from(entry.wire), id, kind, decoder)
     }
 
     fn exact_wire(&self, id: ObjectId, kind: Kind) -> io::Result<Vec<u8>> {
