@@ -1121,6 +1121,52 @@ fn spooled_project_policy_can_promote_and_recover_an_artifact_above_512_mib() {
     );
     #[cfg(feature = "signing")]
     project.rollout_statement("wide", generation.id).unwrap();
+    let flat = temp.path().join("wide-flat");
+    assert!(
+        project
+            .export_static_generation_with_artifact_budget(
+                "wide",
+                generation.id,
+                &flat,
+                Some(total - 1),
+            )
+            .is_err()
+    );
+    assert!(!flat.exists());
+    let flat_receipt = project
+        .export_static_generation_with_artifact_budget("wide", generation.id, &flat, Some(total))
+        .unwrap();
+    assert_eq!(flat_receipt.logical_artifact_bytes, Some(total));
+    assert!(!flat_receipt.body_bank);
+    let restored_flat = temp.path().join("restored-wide-flat");
+    let exact = flat_receipt.id.parse().unwrap();
+    assert!(
+        verify_static_generation_archive_with_artifact_budget(
+            &flat,
+            Some(exact),
+            Some(&restored_flat),
+            Some(total - 1),
+        )
+        .is_err()
+    );
+    assert!(!restored_flat.exists());
+    assert_eq!(
+        verify_static_generation_archive_with_artifact_budget(
+            &flat,
+            Some(exact),
+            Some(&restored_flat),
+            Some(total),
+        )
+        .unwrap()
+        .id,
+        flat_receipt.id
+    );
+    let verified_project = Project::open_read_only(&restored_flat).unwrap();
+    assert_eq!(
+        verified_project.resolve_snapshot(&selector).unwrap().id,
+        published.id
+    );
+    fs::remove_dir_all(&flat).unwrap();
     let archive = temp.path().join("release");
     let receipt = project
         .export_static_generation_profile(

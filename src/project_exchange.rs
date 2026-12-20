@@ -505,6 +505,7 @@ fn restore_delta_with(
             }
             Ok(())
         },
+        |_, _| Ok(()),
         before_ready,
     )
 }
@@ -1518,6 +1519,34 @@ pub(crate) fn restore_bound_snapshot_file(
             }
             Ok(())
         },
+        |_, _| Ok(()),
+        || {},
+    )
+}
+
+/// Decode a sealed archive into one private destination, checking its exact
+/// identities and application-specific members before publishing it.
+pub(crate) fn restore_verified_snapshot_input(
+    input: impl Read,
+    into: &Path,
+    reference: &BranchName,
+    project: Uuid,
+    snapshot: ObjectId,
+    check_members: impl FnOnce(&Snapshot, &BTreeMap<Uuid, Repository>) -> io::Result<()>,
+) -> io::Result<ProjectExchangeReceipt> {
+    restore_from(
+        bundle::compact::Input::from_stream(input, COMPACT_LIMITS)?,
+        into,
+        Some(reference),
+        |actual, head| {
+            if (actual, head) != (project, snapshot) {
+                return Err(invalid(
+                    "source archive does not match the expected Project Snapshot",
+                ));
+            }
+            Ok(())
+        },
+        check_members,
         || {},
     )
 }
@@ -1542,6 +1571,7 @@ fn restore_with(
             }
             Ok(())
         },
+        |_, _| Ok(()),
         before_ready,
     )
 }
@@ -1551,6 +1581,7 @@ fn restore_from(
     into: &Path,
     reference: Option<&BranchName>,
     check_identity: impl FnOnce(Uuid, ObjectId) -> io::Result<()>,
+    check_members: impl FnOnce(&Snapshot, &BTreeMap<Uuid, Repository>) -> io::Result<()>,
     before_ready: impl FnOnce(),
 ) -> io::Result<ProjectExchangeReceipt> {
     let mut reader = HashReader::new(source);
@@ -1618,6 +1649,7 @@ fn restore_from(
                 "Project bundle checksum mismatch or trailing bytes",
             ));
         }
+        check_members(head, &target.repositories)?;
         target.finish(final_root, &input, reference, before_ready)
     })
 }

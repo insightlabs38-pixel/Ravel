@@ -121,6 +121,20 @@ The optional restore creates a separately owned source Project with no CI
 or deployment authority. This restores neither the external machine state
 nor a serving route. The output files are already available in the archive.
 
+Full source recovery reads the encoded capsule once and stages a single
+native Project beside the destination. The encoded seal, original Project
+and Snapshot, configuration, and every native object's identity are checked
+before the destination becomes visible. No second recovered Project or
+copy of the encoded capsule is kept. The verify-only command uses a disposable
+native Project and leaves no recovered source behind.
+
+The [two-repository holdout](../../../scripts/release-source-restore-holdout.sh)
+used exact Ravel and QOI source plus an existing 11 MiB package. Across
+three interleaved runs per arm, median local restore fell from 199 to
+102 ms and the extra 11,913,660-byte capsule copy disappeared. All six
+restored trees and receipts matched. These are fixture results on one
+host, not universal throughput or disk claims.
+
 ## Preview an exact historical release offline
 
 `ravel project preview-release-archive ARCHIVE --expect ARCHIVE_ID

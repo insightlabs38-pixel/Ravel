@@ -5,7 +5,7 @@ use crate::{
     object::{ObjectId, blob_hasher},
     pipeline::Pipeline,
     project::{METADATA, Project},
-    project_exchange::restore_snapshot_bundle,
+    project_exchange::restore_verified_snapshot_input,
     project_release::{Migration, ReleaseEvidence},
     project_rollout::{generation, status},
     repository::sql_error,
@@ -357,12 +357,14 @@ impl Project {
                 } else {
                     let target = stage.join(OUTPUT_TREES);
                     fs::create_dir(&target)?;
-                    for (id, expected) in ids.into_iter().zip(&manifest.artifacts) {
-                        if store.materialize_artifact(id, &target.join(id.to_string()))?
-                            != *expected
-                        {
-                            return invalid("release artifact manifest changed during archival");
-                        }
+                    let pool =
+                        crate::pool::LoosePool::open_existing(&store.root().join("artifact-pool"))?;
+                    for expected in &manifest.artifacts {
+                        crate::artifacts::materialize_from_exact_bodies(
+                            expected.clone(),
+                            &target.join(&expected.id),
+                            |id, bytes, output| pool.copy_blob_sized(id, bytes, output),
+                        )?;
                     }
                 }
                 publish_new(&stage.join(MANIFEST), &raw)?;
@@ -479,60 +481,131 @@ fn verify_archive_source(
     restore: Option<&Path>,
 ) -> io::Result<ReleaseArchiveReceipt> {
     let reference = "main".parse().map_err(io::Error::other)?;
-    let scratch = tempfile::Builder::new()
-        .prefix(".ravel-verify-release-")
-        .tempdir()?;
-    let source_bytes = scratch.path().join(SOURCE);
-    let mut output = fs::File::create_new(&source_bytes)?;
-    let mut source = ordinary_file(cap, SOURCE)?;
+    let ephemeral = if restore.is_none() {
+        Some(
+            tempfile::Builder::new()
+                .prefix(".ravel-verify-release-")
+                .tempdir()?,
+        )
+    } else {
+        None
+    };
+    let destination = ephemeral.as_ref().map(|root| root.path().join("verified"));
+    let destination = restore
+        .or(destination.as_deref())
+        .ok_or_else(|| io::Error::other("missing private release verification directory"))?;
+    let source = ordinary_file(cap, SOURCE)?;
     if source.metadata()?.len() != manifest.source_bytes {
         return invalid("release archive source file length differs");
     }
-    let (bytes, digest) = hash_stream(&mut source, &mut output)?;
-    if bytes != manifest.source_bytes || digest != manifest.source_digest {
-        return invalid("release archive source body does not match its recorded seal");
-    }
-    drop(output);
-    let verified = scratch.path().join("verified");
-    let restored = restore_snapshot_bundle(&source_bytes, &verified, &reference)?;
-    if restored.project != receipt.project || restored.snapshot != receipt.snapshot {
-        return invalid("release archive restored a different Project Snapshot");
-    }
-    let checked = Project::open_read_only(&verified)?;
+    let mut source = SealedReleaseSource {
+        reader: source,
+        remaining: manifest.source_bytes,
+        expected: &manifest.source_digest,
+        hash: source_hasher(),
+    };
     let id = receipt.snapshot.parse().map_err(io::Error::other)?;
-    let snapshot = checked
-        .snapshot(id)?
-        .ok_or_else(|| io::Error::other("restore did not retain the exact Snapshot"))?;
-    if snapshot.content.to_string() != receipt.content {
-        return invalid("release archive effective source identity differs");
-    }
     let config = manifest.evidence.config.parse().map_err(io::Error::other)?;
-    let mut exact_config = false;
-    let members = crate::project::bindings(&checked.connection()?)?;
-    for pin in &snapshot.pins {
-        let repo = crate::snapshots::bound_repository(&members, pin.component, pin.repository)?;
-        match repo.content(config) {
-            Ok(Some(body)) => {
-                let body = std::str::from_utf8(&body).map_err(io::Error::other)?;
-                exact_config = Pipeline::parse(body)? == manifest.pipeline;
-                if exact_config {
-                    break;
+    restore_verified_snapshot_input(
+        &mut source,
+        destination,
+        &reference,
+        receipt.project,
+        id,
+        |snapshot, repositories| {
+            if snapshot.content.to_string() != receipt.content {
+                return invalid("release archive effective source identity differs");
+            }
+            for pin in &snapshot.pins {
+                let repo = repositories.get(&pin.repository).ok_or_else(|| {
+                    io::Error::other("missing verified release source repository")
+                })?;
+                match repo.content(config) {
+                    Ok(Some(body)) => {
+                        let body = std::str::from_utf8(&body).map_err(io::Error::other)?;
+                        if Pipeline::parse(body)? == manifest.pipeline {
+                            return Ok(());
+                        }
+                    }
+                    Ok(None) => continue,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(error),
                 }
             }
-            Ok(None) => continue,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error),
-        }
-    }
-    if !exact_config {
-        return invalid("release archive does not retain the recorded pipeline configuration");
-    }
-    if let Some(into) = restore {
-        // The immutable verified byte source is private here, not the
-        // caller-supplied directory. Use the same no-replace native restore.
-        restore_snapshot_bundle(&source_bytes, into, &reference)?;
-    }
+            invalid("release archive does not retain the recorded pipeline configuration")
+        },
+    )?;
     Ok(receipt)
+}
+
+fn source_hasher() -> blake3::Hasher {
+    blake3::Hasher::new_derive_key("ravel static release source archive v1")
+}
+
+struct SealedReleaseSource<'a, R> {
+    reader: R,
+    remaining: u64,
+    expected: &'a str,
+    hash: blake3::Hasher,
+}
+
+impl<R: Read> Read for SealedReleaseSource<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.remaining == 0 {
+            if self.reader.read(&mut [0])? != 0
+                || self.hash.finalize().to_hex().as_str() != self.expected
+            {
+                return invalid("release archive source body does not match its recorded seal");
+            }
+            return Ok(0);
+        }
+        let take = self.remaining.min(buf.len() as u64) as usize;
+        let n = self.reader.read(&mut buf[..take])?;
+        if n == 0 {
+            return invalid("release archive source file ended before its recorded length");
+        }
+        self.hash.update(&buf[..n]);
+        self.remaining -= n as u64;
+        if self.remaining == 0 && self.hash.finalize().to_hex().as_str() != self.expected {
+            return invalid("release archive source body does not match its recorded seal");
+        }
+        Ok(n)
+    }
+}
+
+#[cfg(test)]
+mod seal_tests {
+    use super::*;
+
+    #[test]
+    fn streaming_source_seal_rejects_wrong_short_and_trailing_bytes() {
+        let original = b"complete project source";
+        let mut h = source_hasher();
+        h.update(original);
+        let expected = h.finalize().to_hex().to_string();
+        let decode = |input: &[u8]| {
+            let mut verified = Vec::new();
+            SealedReleaseSource {
+                reader: input,
+                remaining: original.len() as u64,
+                expected: &expected,
+                hash: source_hasher(),
+            }
+            .read_to_end(&mut verified)
+            .map(|_| verified)
+        };
+        assert_eq!(decode(original).unwrap(), original);
+        assert!(decode(&original[..original.len() - 1]).is_err());
+        let mut wrong = original.to_vec();
+        wrong[0] = b'C';
+        assert!(decode(&wrong).is_err());
+        wrong[0] = original[0];
+        wrong.push(b'!');
+        assert!(decode(&wrong).is_err());
+    }
 }
 
 fn ordinary_file(cap: &Dir, name: &str) -> io::Result<std::fs::File> {
@@ -551,7 +624,7 @@ fn hash_file(cap: &Dir, name: &str) -> io::Result<(u64, String)> {
     hash_stream(&mut ordinary_file(cap, name)?, &mut io::sink())
 }
 fn hash_stream(source: &mut impl Read, output: &mut impl io::Write) -> io::Result<(u64, String)> {
-    let mut hash = blake3::Hasher::new_derive_key("ravel static release source archive v1");
+    let mut hash = source_hasher();
     let mut buffer = [0; 64 << 10];
     let mut size = 0;
     loop {

@@ -3,7 +3,7 @@
 use super::{MAGIC, MAX_BYTES, MAX_COUNT, invalid};
 use std::{
     fs::File,
-    io::{self, BufRead, BufReader, Read, Seek, Write},
+    io::{self, BufRead, BufReader, Chain, Cursor, Read, Seek, Write},
 };
 
 const PACKED: &[u8; MAGIC.len()] = b"RAVEL-BUNDLZ\x01";
@@ -44,12 +44,14 @@ pub(crate) fn check_stored(file: &File, limits: Limits) -> io::Result<()> {
     Ok(())
 }
 
-pub(crate) enum Input {
-    Raw(File),
-    Compact(Box<PackedInput>),
+type Prefixed<R> = Chain<Cursor<[u8; MAGIC.len()]>, R>;
+
+pub(crate) enum Input<R = File> {
+    Raw(R),
+    Compact(Box<PackedInput<R>>),
 }
 
-impl Input {
+impl Input<File> {
     pub(crate) fn open(mut file: File, limits: Limits) -> io::Result<Self> {
         let mut marker = [0; MAGIC.len()];
         file.read_exact(&mut marker)?;
@@ -58,8 +60,28 @@ impl Input {
             return Ok(Self::Raw(file));
         }
         check_stored(&file, limits)?;
+        Self::compressed(file, limits)
+    }
+
+    pub(crate) fn from_stream<R: Read>(
+        mut input: R,
+        limits: Limits,
+    ) -> io::Result<Input<Prefixed<R>>> {
+        let mut marker = [0; MAGIC.len()];
+        input.read_exact(&mut marker)?;
+        let mut prefix = Cursor::new(marker);
+        if &marker != PACKED {
+            return Ok(Input::Raw(prefix.chain(input)));
+        }
+        prefix.set_position(MAGIC.len() as u64);
+        Input::compressed(prefix.chain(input), limits)
+    }
+}
+
+impl<R: Read> Input<R> {
+    fn compressed(input: R, limits: Limits) -> io::Result<Self> {
         let limited = EncodedFile {
-            file,
+            file: input,
             remaining: limits.encoded,
         };
         let mut decoder = zstd::stream::read::Decoder::new(limited)?.single_frame();
@@ -71,7 +93,7 @@ impl Input {
     }
 }
 
-impl Read for Input {
+impl<R: Read> Read for Input<R> {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         match self {
             Self::Raw(file) => file.read(out),
@@ -80,12 +102,12 @@ impl Read for Input {
     }
 }
 
-pub(crate) struct PackedInput {
-    decoder: Option<zstd::stream::read::Decoder<'static, BufReader<EncodedFile>>>,
+pub(crate) struct PackedInput<R> {
+    decoder: Option<zstd::stream::read::Decoder<'static, BufReader<EncodedFile<R>>>>,
     remaining: u64,
 }
 
-impl Read for PackedInput {
+impl<R: Read> Read for PackedInput<R> {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         if out.is_empty() || self.decoder.is_none() {
             return Ok(0);
@@ -113,12 +135,12 @@ impl Read for PackedInput {
     }
 }
 
-struct EncodedFile {
-    file: File,
+struct EncodedFile<R> {
+    file: R,
     remaining: u64,
 }
 
-impl Read for EncodedFile {
+impl<R: Read> Read for EncodedFile<R> {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         if out.is_empty() {
             return Ok(0);
@@ -139,6 +161,38 @@ impl Read for EncodedFile {
 #[cfg(test)]
 mod limit_tests {
     use super::*;
+
+    #[test]
+    fn streaming_input_preserves_raw_prefix_and_rejects_extra_compact_data() {
+        let body = [MAGIC, b"exact body"].concat();
+        let mut result = Vec::new();
+        Input::from_stream(body.as_slice(), REVISION)
+            .unwrap()
+            .read_to_end(&mut result)
+            .unwrap();
+        assert_eq!(result, body);
+
+        let mut file = tempfile::tempfile().unwrap();
+        let mut encoder = start(&mut file).unwrap();
+        encoder.write_all(&body).unwrap();
+        encoder.finish().unwrap();
+        file.rewind().unwrap();
+        let mut encoded = Vec::new();
+        file.read_to_end(&mut encoded).unwrap();
+        result.clear();
+        Input::from_stream(encoded.as_slice(), REVISION)
+            .unwrap()
+            .read_to_end(&mut result)
+            .unwrap();
+        assert_eq!(result, body);
+        encoded.push(0);
+        assert!(
+            Input::from_stream(encoded.as_slice(), REVISION)
+                .unwrap()
+                .read_to_end(&mut Vec::new())
+                .is_err()
+        );
+    }
 
     #[test]
     fn input_caps_refuse_excess_bytes_instead_of_inventing_eof() {

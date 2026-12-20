@@ -570,7 +570,6 @@ pub(crate) fn materialize_from_pool(
 
 /// Stream one verified copy of each immutable body directly into an
 /// unpublished output tree. No second local pool holds the full download.
-#[cfg(feature = "s3")]
 pub(crate) fn materialize_from_exact_bodies(
     value: Artifact,
     into: &Path,
@@ -668,14 +667,12 @@ pub(crate) fn materialize_from_exact_bodies(
     Ok(value)
 }
 
-#[cfg(feature = "s3")]
 struct CheckedBodyWriter<'a> {
     output: &'a mut fs::File,
     hash: blake3::Hasher,
     remaining: u64,
 }
 
-#[cfg(feature = "s3")]
 impl io::Write for CheckedBodyWriter<'_> {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
         if data.len() as u64 > self.remaining {
