@@ -6,6 +6,7 @@ use crate::{
     preview::StaticSite,
     project::{METADATA, Project},
     project_release::{ReleaseEvidence, ReleaseSpec},
+    project_rollout::ProjectRolloutStatus,
     run_store::RunStore,
     snapshots::SnapshotSelector,
 };
@@ -119,8 +120,33 @@ impl Project {
     }
 
     pub fn serve_backend_rollout(&self, name: &str, limit: Option<usize>) -> io::Result<()> {
+        self.serve_bound_backend_rollout(self.bind_backend_rollout(name)?, limit)
+    }
+
+    /// Acquire the actual listener and exclusive local provider owner before
+    /// a combined session can admit any new CI work.
+    pub(crate) fn bind_backend_rollout(&self, name: &str) -> io::Result<BoundBackendRollout> {
         let (store, initial, owner) = self.runtime_rollout(name)?;
         let host = RuntimeHost::open(&store.root().join("backend-runtime"), owner, initial.port)?;
+        Ok(BoundBackendRollout {
+            store,
+            initial,
+            owner,
+            host,
+        })
+    }
+
+    pub(crate) fn serve_bound_backend_rollout(
+        &self,
+        bound: BoundBackendRollout,
+        limit: Option<usize>,
+    ) -> io::Result<()> {
+        let BoundBackendRollout {
+            store,
+            initial,
+            owner,
+            host,
+        } = bound;
         let supervisor = Supervisor {
             project: self,
             store: &store,
@@ -132,7 +158,7 @@ impl Project {
         let done = AtomicBool::new(false);
         let mut wake = Wake::register_project(&store, &initial.name)?;
         let stop = wake.stop_notifier()?;
-        thread::scope(|scope| {
+        let outcome = thread::scope(|scope| {
             let proxy = scope.spawn(|| {
                 let result = serve(&host, initial.port, &route, &done, limit);
                 done.store(true, Ordering::Release);
@@ -145,8 +171,18 @@ impl Project {
                 .join()
                 .map_err(|_| io::Error::other("Project backend proxy stopped"))?;
             result.and(served)
-        })
+        });
+        drop(route); // Release the last route guards while the owner is still locked.
+        let cleaned = host.confirm_cleanup();
+        outcome.and(cleaned)
     }
+}
+
+pub(crate) struct BoundBackendRollout {
+    store: RunStore,
+    initial: ProjectRolloutStatus,
+    owner: Uuid,
+    host: RuntimeHost,
 }
 
 struct Supervisor<'a> {

@@ -1,8 +1,9 @@
 //! Foreground, same-process coordination of an exact trusted Project watch
-//! and an existing static rollout. Neither a daemon nor a deployment authority.
+//! and an existing rollout. Neither a daemon nor a deployment authority.
 use crate::{
     path::RepoPath,
     project::Project,
+    project_follow::ProjectRolloutFollow,
     project_watch::{ProjectWatch, WatchEvent, WatchSpec},
 };
 use serde::Serialize;
@@ -19,7 +20,7 @@ pub enum SessionEvent {
     WatchStopped { reason: String },
 }
 
-pub struct StaticProjectSession<'a> {
+pub struct ProjectSession<'a> {
     pub rollout: &'a str,
     pub pipeline_path: RepoPath,
     pub component: String,
@@ -27,16 +28,44 @@ pub struct StaticProjectSession<'a> {
     pub requests: Option<usize>,
 }
 
+/// Compatibility name for callers using the static-only entry point.
+pub type StaticProjectSession<'a> = ProjectSession<'a>;
+
 impl Project {
     /// Run one already-configured static rollout and its matching CI watch
     /// under one foreground owner. A failed watcher does not discard an
     /// already serving healthy generation.
     pub fn supervise_static_project(
         &self,
-        spec: StaticProjectSession<'_>,
-        mut emit: impl FnMut(SessionEvent) -> io::Result<()> + Send,
+        spec: ProjectSession<'_>,
+        emit: impl FnMut(SessionEvent) -> io::Result<()> + Send,
     ) -> io::Result<()> {
-        let follow = self.rollout_follow_status(spec.rollout)?.ok_or_else(|| {
+        let follow = self.active_session_rule(spec.rollout)?;
+        let listener = self.bind_static_rollout(spec.rollout)?;
+        let (name, requests) = (spec.rollout, spec.requests);
+        self.supervise_bound(spec, follow, emit, || {
+            self.serve_bound_static_rollout(name, requests, listener)
+        })
+    }
+
+    /// Run one already-configured local OCI rollout with its matching CI watch.
+    /// The CLI separately requires trust for the backend and for the CI provider.
+    #[cfg(feature = "backend")]
+    pub fn supervise_backend_project(
+        &self,
+        spec: ProjectSession<'_>,
+        emit: impl FnMut(SessionEvent) -> io::Result<()> + Send,
+    ) -> io::Result<()> {
+        let follow = self.active_session_rule(spec.rollout)?;
+        let bound = self.bind_backend_rollout(spec.rollout)?;
+        let requests = spec.requests;
+        self.supervise_bound(spec, follow, emit, || {
+            self.serve_bound_backend_rollout(bound, requests)
+        })
+    }
+
+    fn active_session_rule(&self, name: &str) -> io::Result<ProjectRolloutFollow> {
+        let follow = self.rollout_follow_status(name)?.ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NotFound,
                 "register an exact Project rollout follow rule first",
@@ -48,9 +77,16 @@ impl Project {
                 "Project rollout follow is paused; inspect its exact generation first",
             ));
         }
-        // Reserve the port before admitting a single CI Run. Existing
-        // independent supervisors retain their usual ownership boundaries.
-        let listener = self.bind_static_rollout(spec.rollout)?;
+        Ok(follow)
+    }
+
+    fn supervise_bound(
+        &self,
+        spec: ProjectSession<'_>,
+        follow: ProjectRolloutFollow,
+        mut emit: impl FnMut(SessionEvent) -> io::Result<()> + Send,
+        serve: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
         if spec.requests == Some(0) {
             return Ok(());
         }
@@ -109,7 +145,7 @@ impl Project {
                 }
                 follow
             });
-            let serving = self.serve_bound_static_rollout(spec.rollout, spec.requests, listener);
+            let serving = serve();
             stopped.store(true, Ordering::Release);
             notify_stop();
             let ci = ci

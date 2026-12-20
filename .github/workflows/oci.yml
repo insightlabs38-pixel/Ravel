@@ -10,6 +10,7 @@ on:
       - 'src/isolated_tasks.rs'
       - 'src/project_bisect.rs'
       - 'src/project_watch.rs'
+      - 'src/project_session.rs'
       - 'src/oci_cache.rs'
       - 'src/project_projection.rs'
       - 'src/materialize.rs'

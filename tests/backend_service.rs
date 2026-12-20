@@ -794,6 +794,209 @@ mod hosted {
         assert_eq!(retry.desired, Some(mixed_rollback.id));
         assert!(retry.problem.is_none());
     }
+    #[test]
+    #[ignore = "requires preloaded real Docker; explicitly exercised in OCI qualification"]
+    fn foreground_project_backend_runs_ci_and_preserves_healthy_mixed_routes() {
+        use ravel::{
+            object::ObjectId,
+            project::{ComponentSpec, Project},
+            snapshots::SnapshotSelector,
+        };
+        use std::collections::BTreeMap;
+
+        let temp = tempfile::tempdir().unwrap();
+        let app = temp.path().join("app");
+        let root = temp.path().join("project");
+        fs::create_dir(&app).unwrap();
+        fs::create_dir(&root).unwrap();
+        let repo = Repository::initialize(&app).unwrap();
+        let project = Project::initialize(&root, "foreground").unwrap();
+        project
+            .add_component(
+                &repo,
+                ComponentSpec {
+                    name: "app".into(),
+                    mount: "app".into(),
+                    role: "source".into(),
+                    requires: vec![],
+                },
+            )
+            .unwrap();
+        let main = "main".parse().unwrap();
+        let pipeline_path = "pipeline.toml".parse().unwrap();
+        fs::write(
+            app.join("pipeline.toml"),
+            r#"schema=1
+name='foreground'
+[[tasks]]
+name='api'
+argv=['/bin/sh','-c','test "$(cat app/page)" != rejected && cp app/page index.html']
+outputs=['index.html']
+[[tasks]]
+name='site'
+needs=['api']
+argv=['/bin/sh','-c','printf static: > index.html; cat app/page >> index.html']
+outputs=['index.html']
+"#,
+        )
+        .unwrap();
+        repo.stage_files(vec!["pipeline.toml".parse().unwrap()])
+            .unwrap();
+        let capture = |previous: Option<ObjectId>, body: &str| {
+            fs::write(app.join("page"), body).unwrap();
+            repo.stage_files(vec!["page".parse().unwrap()]).unwrap();
+            let pin = repo
+                .commit_staged(
+                    &main,
+                    Identity {
+                        name: b"Fixture".to_vec(),
+                        email: b"fixture@example.test".to_vec(),
+                        seconds: 1,
+                        offset_minutes: 0,
+                    },
+                    body.as_bytes().to_vec(),
+                )
+                .unwrap();
+            let intent = project
+                .prepare_snapshot(
+                    &main,
+                    previous,
+                    &BTreeMap::from([("app".to_owned(), Revision::Commit(pin))]),
+                )
+                .unwrap();
+            project.resume_snapshot(intent.operation).unwrap().id
+        };
+        let first = capture(None, "first");
+        let pipeline = project
+            .pipeline_plan(&SnapshotSelector::Id(first), "app", &pipeline_path)
+            .unwrap()
+            .pipeline;
+        let fixed = port();
+        project.rollout_init_backend("group", fixed).unwrap();
+        let image = std::env::var("RAVEL_OCI_TEST_IMAGE").expect("preloaded pinned provider");
+        let release = format!(
+            r#"schema=1
+migration='none'
+[[services]]
+name='api'
+task='api'
+[services.backend]
+schema=1
+image='{image}'
+container_port=8080
+health='/'
+argv=['/bin/httpd','-f','-p','8080','-h','/artifact']
+[[services]]
+name='site'
+task='site'
+requires=['api']
+"#
+        );
+        project
+            .follow_rollout("group", &main, pipeline, &release, None)
+            .unwrap();
+        let store = RunStore::open(&root.join(".ravel-project"), false).unwrap();
+        let owner: String = rusqlite::Connection::open(store.root().join("state.sqlite"))
+            .unwrap()
+            .query_row(
+                "SELECT owner FROM project_runtime_rollouts WHERE name='group'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let command = || {
+            let mut c = Command::new(env!("CARGO_BIN_EXE_ravel"));
+            c.arg("--at").arg(&root).args([
+                "project",
+                "rollout",
+                "supervise",
+                "group",
+                "pipeline.toml",
+                "--component",
+                "app",
+                "--trusted-host",
+            ]);
+            c
+        };
+        assert!(!command().output().unwrap().status.success());
+        assert!(store.recent(10).unwrap().is_empty());
+        let mut proc = Supervisor {
+            child: command()
+                .args(["--trusted-docker-backend", "--requests", "6"])
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap(),
+            owner: owner.parse().unwrap(),
+        };
+        let wait_for = |snapshot: ObjectId, state: &str| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                if let Some(run) = store
+                    .recent(10)
+                    .unwrap()
+                    .into_iter()
+                    .find(|run| run.history == snapshot.to_string() && run.state == state)
+                {
+                    if state != "succeeded" {
+                        return run.id;
+                    }
+                    let state = project.rollout_status("group").unwrap();
+                    let follow = project.rollout_follow_status("group").unwrap().unwrap();
+                    if follow.last_run == Some(run.id)
+                        && state.serving.is_some()
+                        && state.serving == state.desired
+                    {
+                        return run.id;
+                    }
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "Project did not serve exact {snapshot}"
+                );
+                thread::sleep(Duration::from_millis(50));
+            }
+        };
+        wait_for(first, "succeeded");
+        assert_eq!(body_at(fixed, "/api/"), "first");
+        assert_eq!(body_at(fixed, "/site/"), "static:first");
+        assert!(
+            !command()
+                .args(["--trusted-docker-backend", "--requests", "1"])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+
+        let second = capture(Some(first), "second");
+        wait_for(second, "succeeded");
+        assert_eq!(body_at(fixed, "/api/"), "second");
+        assert_eq!(body_at(fixed, "/site/"), "static:second");
+        let healthy = project.rollout_status("group").unwrap().serving;
+        let third = capture(Some(second), "rejected");
+        wait_for(third, "failed");
+        assert_eq!(body_at(fixed, "/api/"), "second");
+        assert_eq!(body_at(fixed, "/site/"), "static:second");
+        proc.finished();
+        let remaining = Command::new("docker")
+            .args([
+                "container",
+                "ls",
+                "-aq",
+                "--filter",
+                &format!("label=org.ravel.backend={owner}"),
+            ])
+            .output()
+            .unwrap();
+        assert!(remaining.status.success(), "{remaining:?}");
+        assert!(
+            remaining.stdout.is_empty(),
+            "finished session retained Docker containers"
+        );
+        assert_eq!(store.recent(10).unwrap().len(), 3);
+        assert_eq!(project.rollout_status("group").unwrap().serving, healthy);
+    }
+
     fn assert_head(port: u16, size: usize) {
         assert_head_at(port, "/", size);
     }

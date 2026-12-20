@@ -40,3 +40,17 @@ service by name as well as the cause. The supervisor withdraws the
 complete group; a mixed static route does not keep serving half of a
 withdrawn generation. The serving field is the last observation for
 recovery, not a heartbeat. Re-arm only the exact failed generation.
+
+### One local CI and rollout process
+
+After registering an exact follow rule, use
+`ravel project rollout supervise NAME pipeline.toml --component APP --docker --trusted-docker-backend`.
+Here `--docker` selects the CI provider; the separate
+`--trusted-docker-backend` grants the configured service launch. Explicitly
+select `--trusted-host` instead of `--docker` for trusted host CI if desired.
+The backend owner lock, local port, and Docker validation are acquired before
+a new CI Run can start. A duplicate fails before admitting work. The same
+durable CI-watch and coherent backend supervisor keep their own state, so a
+failed build cannot replace a healthy generation. An optional request limit
+drains the in-progress Run before exit. This is a foreground local workflow,
+not a deployment service or distributed coordinator.

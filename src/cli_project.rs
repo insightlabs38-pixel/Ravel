@@ -313,7 +313,7 @@ pub(super) enum RolloutCommand {
         #[arg(long)]
         requests: Option<usize>,
     },
-    /// Run a followed static rollout and its exact trusted CI watch together.
+    /// Run a followed rollout and its exact trusted CI watch together.
     #[cfg(unix)]
     Supervise {
         name: String,
@@ -324,6 +324,10 @@ pub(super) enum RolloutCommand {
         trusted_host: bool,
         #[arg(long)]
         docker: bool,
+        /// Use the configured digest-pinned OCI backend; never auto-detect trusted execution.
+        #[cfg(feature = "backend")]
+        #[arg(long)]
+        trusted_docker_backend: bool,
         /// Stop after this many HTTP requests and drain the current Run.
         #[arg(long)]
         requests: Option<usize>,
@@ -879,33 +883,24 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
                 component,
                 trusted_host: _,
                 docker,
+                #[cfg(feature = "backend")]
+                trusted_docker_backend,
                 requests,
             } => {
                 drop(out);
-                project.supervise_static_project(
-                    ravel::project_session::StaticProjectSession {
-                        rollout:name,pipeline_path:path.clone(),component:component.clone(),
-                        docker:*docker,requests:*requests,
-                    }, |event| {
-                        let mut out=io::stdout().lock();
-                        if cli.json {
-                            writeln!(out,"{}",json!({"schema":1,"session":event}))?;
-                        } else {
-                            use ravel::project_session::SessionEvent;
-                            use ravel::project_watch::WatchEvent;
-                            match event {
-                                SessionEvent::Watch {event} => match *event {
-                                    WatchEvent::Observed{receipt,..} => writeln!(out,"Run {}: {}",receipt.id,receipt.state)?,
-                                    WatchEvent::Recovered{receipt} => writeln!(out,"Recovered Run {}.",receipt.id)?,
-                                    WatchEvent::Blocked{snapshot,reason} => writeln!(out,"Blocked Snapshot {snapshot}: {reason}")?,
-                                    WatchEvent::Waiting => writeln!(out,"Waiting for the followed Project ref.")?,
-                                },
-                                SessionEvent::WatchStopped {reason} => writeln!(out,"CI watch stopped: {reason}. Static serving has not been changed.")?,
-                            }
-                        }
-                        out.flush()
-                    },
-                )
+                let spec = ravel::project_session::ProjectSession {
+                    rollout: name,
+                    pipeline_path: path.clone(),
+                    component: component.clone(),
+                    docker: *docker,
+                    requests: *requests,
+                };
+                let emit = |event| print_project_session(cli, event);
+                #[cfg(feature = "backend")]
+                if *trusted_docker_backend {
+                    return project.supervise_backend_project(spec, emit);
+                }
+                project.supervise_static_project(spec, emit)
             }
             RolloutCommand::Serve { name, requests } => {
                 drop(out);
@@ -1146,6 +1141,40 @@ fn print_exchange(
             r.snapshot, r.snapshots, r.repositories, r.objects
         )
     }
+}
+
+#[cfg(unix)]
+fn print_project_session(
+    cli: &crate::Cli,
+    event: ravel::project_session::SessionEvent,
+) -> io::Result<()> {
+    use ravel::project_session::SessionEvent;
+    use ravel::project_watch::WatchEvent;
+    let mut out = io::stdout().lock();
+    if cli.json {
+        writeln!(out, "{}", json!({"schema":1,"session":event}))?;
+    } else {
+        match event {
+            SessionEvent::Watch { event } => match *event {
+                WatchEvent::Observed { receipt, .. } => {
+                    writeln!(out, "Run {}: {}", receipt.id, receipt.state)?
+                }
+                WatchEvent::Recovered { receipt } => {
+                    writeln!(out, "Recovered Run {}.", receipt.id)?
+                }
+                WatchEvent::Blocked { snapshot, reason } => {
+                    writeln!(out, "Blocked Snapshot {snapshot}: {reason}")?
+                }
+                WatchEvent::Waiting => writeln!(out, "Waiting for the followed Project ref.")?,
+            },
+            SessionEvent::WatchStopped { reason } => writeln!(
+                out,
+                "CI watch stopped: {}. Serving remains independent.",
+                reason.escape_debug()
+            )?,
+        }
+    }
+    out.flush()
 }
 
 fn print_rollout(
