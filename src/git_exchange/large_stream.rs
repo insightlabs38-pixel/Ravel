@@ -2,7 +2,6 @@
 //! uses the existing native decoder and its separate, smaller bound.
 use super::*;
 use std::{
-    ffi::OsString,
     io::Read,
     process::{Child, ChildStdout, Command, Stdio},
 };
@@ -32,16 +31,44 @@ impl Drop for GitBody {
     }
 }
 
+fn absolute_git_executable() -> io::Result<PathBuf> {
+    let path = std::env::var_os("PATH")
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "local Git is not on PATH"))?;
+    let name = if cfg!(windows) { "git.exe" } else { "git" };
+    for dir in std::env::split_paths(&path).filter(|path| path.is_absolute()) {
+        let executable = dir.join(name);
+        if let Ok(meta) = fs::metadata(&executable) {
+            if !meta.is_file() {
+                continue;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if meta.permissions().mode() & 0o111 == 0 {
+                    continue;
+                }
+            }
+            return Ok(executable);
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        "large Git Blob streaming requires an executable on an absolute PATH entry",
+    ))
+}
+
 pub(super) fn import_blob(
     source: &gix::Repository,
     pool: &mut crate::pool::RecordPopulation<'_>,
     id: GitId,
     length: u64,
 ) -> io::Result<ObjectId> {
-    let mut directory = OsString::from("--git-dir=");
-    directory.push(source.git_dir());
-    let mut command = Command::new("git");
-    command.env_clear();
+    // Set the validated directory using the OS, not a Git path argument.
+    // Windows canonical paths can be verbatim ("\\?\…"), which the Git
+    // for Windows command line and its Unix path conversions need not accept.
+    // Resolve the absolute executable first: never discover git in the donor.
+    let mut command = Command::new(absolute_git_executable()?);
+    command.current_dir(source.git_dir()).env_clear();
     for name in ["PATH", "SYSTEMROOT", "WINDIR"] {
         if let Some(value) = std::env::var_os(name) {
             command.env(name, value);
@@ -56,7 +83,7 @@ pub(super) fn import_blob(
         .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
         .arg("--no-replace-objects")
-        .arg(directory)
+        .arg("--git-dir=.")
         .args(["cat-file", "blob"])
         .arg(id.to_string())
         .stdin(Stdio::null())
@@ -81,11 +108,23 @@ pub(super) fn import_blob(
         check: Some(GitSeal { hash, expected: id }),
         ended: false,
     };
-    let native = pool.store_imported_blob(streaming, length)?;
-    if !body.child.wait()?.success() {
-        return Err(invalid("local Git could not finish the selected Blob"));
+    let native = pool.store_imported_blob(streaming, length);
+    if native
+        .as_ref()
+        .is_err_and(|error| error.kind() != io::ErrorKind::UnexpectedEof)
+    {
+        // The reader may still be running on integrity or storage failures.
+        // The Drop guard stops it without waiting for an undrained pipe.
+        return native;
     }
-    Ok(native)
+    let status = body.child.wait()?;
+    if !status.success() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("local Git could not stream the exact selected Blob ({status})"),
+        ));
+    }
+    native
 }
 
 pub(super) fn export_blob(

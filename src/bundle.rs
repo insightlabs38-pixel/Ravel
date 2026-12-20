@@ -10,12 +10,15 @@ use crate::{
 use serde::Serialize;
 use std::{
     collections::BTreeMap,
-    fs::{self, File},
+    fs,
     io::{self, Read, Write},
     path::Path,
     sync::atomic::{AtomicU64, Ordering},
 };
 use uuid::Uuid;
+
+#[cfg(any(unix, test))]
+use std::fs::File;
 
 pub(crate) mod compact;
 mod packed_restore;

@@ -1,5 +1,6 @@
-//! Local-only Git exchange through Gitoxide. No hooks, filters, Git checkout,
-//! subprocesses, or implicit network access are used by the adapter.
+//! Local-only Git exchange through Gitoxide. The default adapter does not
+//! execute Git. Explicit oversized Blob imports stream raw content through a
+//! trusted local Git executable; no hooks, filters, checkout or network fetch.
 use crate::{
     format::{
         Commit, GitCommitWitness, GitSignatureHeader, Identity, Kind, MetadataObject, Mode, Tag,

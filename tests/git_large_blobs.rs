@@ -50,7 +50,7 @@ fn cli(at: &Path, args: &[&str], okay: bool) {
 fn packed_large_git_blob_round_trips_with_an_explicit_streaming_budget() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
-    let git_dir = root.join("source");
+    let git_dir = root.join("source with spaces");
     fs::create_dir(&git_dir).unwrap();
     git(
         &git_dir,
