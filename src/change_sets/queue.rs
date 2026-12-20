@@ -1,4 +1,6 @@
 //! Inspect ordered Change Set prefixes without preparing or publishing refs.
+#[cfg(unix)]
+mod triage;
 use super::{SetPhase, read, validate_member};
 use crate::{
     object::ObjectId,
@@ -14,6 +16,8 @@ use std::{
     fs, io,
     path::Path,
 };
+#[cfg(unix)]
+pub use triage::{QueueTriage, QueueTriageReport};
 use uuid::Uuid;
 
 #[derive(Debug, Serialize)]
@@ -128,6 +132,8 @@ pub struct QueueSelection {
 }
 
 struct FrozenQueue {
+    #[cfg(unix)]
+    base: Snapshot,
     report: ChangeQueuePlan,
     prefixes: Vec<Option<Snapshot>>,
 }
@@ -425,8 +431,8 @@ impl Project {
         base: &SnapshotSelector,
         requested: &[String],
     ) -> io::Result<FrozenQueue> {
-        if !(2..=16).contains(&requested.len()) {
-            return Err(invalid("queue requires two to sixteen named Change Sets"));
+        if !(1..=16).contains(&requested.len()) {
+            return Err(invalid("queue requires one to sixteen named Change Sets"));
         }
         let mut db = database_read_only(&self.info().root.join(METADATA))?;
         let tx = db.transaction().map_err(sql_error)?;
@@ -603,7 +609,12 @@ impl Project {
             manifest: base.manifest.to_string(),
             prefixes: report_rows,
         };
-        Ok(FrozenQueue { report, prefixes })
+        Ok(FrozenQueue {
+            #[cfg(unix)]
+            base,
+            report,
+            prefixes,
+        })
     }
 }
 

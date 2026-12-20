@@ -295,3 +295,38 @@ does not assume failures are monotone. It names the observed content and
 Runs, keeps exact Commit pins even when endpoint Trees match, and does not
 prepare, approve or publish a Snapshot. The saved ledger and its load
 protocol are unchanged.
+
+### Triage an exact release queue
+
+Use `project change-set queue-plan` to pin the ordered selections, then
+`queue-triage --expect PLAN --set NAME ... --pipeline PATH --component NAME
+--task NAME --trusted-host --evidence NEW_DIR` (or choose `--docker`).
+Triage first checks the exact baseline. It then tests order-preserving
+subsets without publishing, reordering or automatically preparing any
+Change Set. A structural conflict, different pipeline configuration,
+remote-provider failure or missing verdict is not a passing group.
+`--budget` counts candidate groups, including the baseline and blocked
+groups; `--verdict task` explicitly narrows the observation.
+
+The independent ledger records exact snapshots and Run identities.
+Reports label observed minimal failures, maximal passing groups and
+witnessed non-monotonicity. They do not infer results for untested
+subsets. A successful matching Run can feed `queue-preview`; protected
+publication still requires its own fresh evidence and an exact
+`queue-prepare` decision.
+
+[Delta debugging](https://www.st.cs.uni-saarland.de/publications/details/zeller-tse-2002/)
+motivates looking for smaller witnesses. Test-order selection ideas
+from [Probabilistic Delta Debugging](https://2021.esec-fse.org/details/fse-2021-papers/94/Probabilistic-Delta-Debugging)
+and recent [stochastic delta debugging](https://arxiv.org/abs/2607.25695)
+suggest useful follow-up experiments with repeated flaky controls. The
+current bounded schedule does not implement those algorithms and does
+not extrapolate a single observation to a deterministic failure.
+
+The [QOI C-compiler holdout](../../research/project/QUEUE_TRIAGE_QOI.json)
+checked all eight combinations of an application change, a compatible
+library change, and an independent tooling change. Each half of the ABI
+transition failed alone while the pair passed, and the full three-item
+queue passed. No Project Runtime or ref was changed. The native test
+also serves the exact passing triage Run's artifact through the normal
+queue-preview command without running another build.

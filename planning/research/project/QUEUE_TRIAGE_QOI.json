@@ -1,0 +1,111 @@
+{
+  "queue_triage": {
+    "all_combinations_checked": true,
+    "base": "2e1dff34ec69cdb83e6e8e12b5bc79e3ada57638a0df12bdbc6bc84d85266967",
+    "baseline_passed": true,
+    "budget": 8,
+    "combinations": 8,
+    "conclusive_for_all_compatible_candidates": true,
+    "configuration": "4d9350156b143176292f235e722d5e99ae16627cb56b12170e1b07e4f4bb912b",
+    "maximal_observed_passes": [
+      1
+    ],
+    "minimal_observed_failures": [
+      2,
+      3
+    ],
+    "observations": [
+      {
+        "content": "f7429fe361b7e5faaceba7f136f4a3c6384e706bb47d52f1098e90e5255200d1",
+        "plan": null,
+        "run": "6898e056-9df8-44e8-b000-ae8545165aeb",
+        "sets": [],
+        "snapshot": "2e1dff34ec69cdb83e6e8e12b5bc79e3ada57638a0df12bdbc6bc84d85266967",
+        "status": "passed"
+      },
+      {
+        "content": "ba1c7c13cd61779d2b243135e8e6f5521a9912dedef4a2507be5308ba40533c8",
+        "plan": "94cb71e24f285b1086e6b960688bdf55282df130e91720612c963a00584a2fe9",
+        "run": "8fbbfa77-e523-49e3-bc9f-09094c3423c2",
+        "sets": [
+          "app-set",
+          "lib-set",
+          "tools-set"
+        ],
+        "snapshot": "6c0defdefb202bf2b4c79e315b1eb126313cdf7c6e8f1010149a09b80d5ddbc1",
+        "status": "passed"
+      },
+      {
+        "content": "988d9ad43135924d381bc59f69094b033fb6ad216df717eac84b31b38cb270c1",
+        "plan": "70b8d2e7606f844bfbf18f25f4c17846c23306a75b6894be878606d043eda250",
+        "run": "eb9ecb8b-20ee-4853-b653-2f9e53726479",
+        "sets": [
+          "app-set"
+        ],
+        "snapshot": "9d24d53742b5ac40bb167bf8837efcb447d4f9406120c2674d0b036705c50fbb",
+        "status": "failed"
+      },
+      {
+        "content": "023d2a5d4e2c959d010dc6fcb9a9b3af86c84144c55d59db1a4c4bde6293e441",
+        "plan": "bcbd4785b8c96c55f5e6a19caf3a43695a921f218687e067323702b6d2d63966",
+        "run": "bfedea85-7d14-4da2-9b42-e5410aa4b60e",
+        "sets": [
+          "lib-set"
+        ],
+        "snapshot": "9ebab1f128d3921358699ea9a91015933b05879ce7bfaca055c45bf84d7e93ee",
+        "status": "failed"
+      },
+      {
+        "content": "c1c2ae19ca3c09aef76eea28f28cd964ae3b38c644831eb654b9f7050e413eeb",
+        "plan": "4221d91b3fb8138aad664579912e9b1154a75add4d1d24068f4c2ac2c30ff055",
+        "run": "acfd4a7b-2199-4013-be53-3d5f40f89191",
+        "sets": [
+          "tools-set"
+        ],
+        "snapshot": "dac34f5c482e4bc3ce9c961dd6f2a3ea45c73e0ea7d6bcf0b00f428b775ec62e",
+        "status": "passed"
+      },
+      {
+        "content": "18973b654ea5cc6ab3fec45891bea41c20c679a22cd62287c406d48074e20452",
+        "plan": "161e4fbaed9dca6d9b88b762f4eeec123be3cb0b67f63b2dd1e9336ca346d446",
+        "run": "e834a821-b3da-4f72-9636-b1f6916bf475",
+        "sets": [
+          "lib-set",
+          "tools-set"
+        ],
+        "snapshot": "a5a160c133f5423c55d7faf5de4faa66b8e38a2829a08cd92c1ec0a457ace1a5",
+        "status": "failed"
+      },
+      {
+        "content": "3c85ad5b4a8a17fff8336d51ccacb9ecf2a2ca99c7a2bbb421c38b8885c4069d",
+        "plan": "8c1030513a5bcc883a4829a7c57237f5a494f59dff372c7cfc91560da89d543b",
+        "run": "fe069c77-3a21-4045-bdfb-40eab903d8a5",
+        "sets": [
+          "app-set",
+          "tools-set"
+        ],
+        "snapshot": "b99603200b9ab2743ca9fbaf3c2c8608f42e31d748ab829c6b651e0ea04f2857",
+        "status": "failed"
+      },
+      {
+        "content": "51ef3a4be2b6d274425a522b8e47a38b81c76c796d036f72a3a572d90bab4cb4",
+        "plan": "56ecf342e8a9f42cfaa03e2f74900a6a9da6acbd8eb2ac5197b6a7bbc838c2e9",
+        "run": "d056ff46-f812-47ea-83b6-6068026e6618",
+        "sets": [
+          "app-set",
+          "lib-set"
+        ],
+        "snapshot": "5490cd0950dd17ab8623f31c72b3835d273609fc4dafcf532d6d9699534c7728",
+        "status": "passed"
+      }
+    ],
+    "observed_non_monotone": true,
+    "queue": "94cb71e24f285b1086e6b960688bdf55282df130e91720612c963a00584a2fe9",
+    "task": "compatibility",
+    "verdict": "run"
+  },
+  "schema": 1,
+  "qoi_source": "ffb2d2cb74a1de60819b21b939f7209aa53e91c1",
+  "compiler": "cc (Debian 14.2.0-19) 14.2.0",
+  "project_runtime_created": false
+}

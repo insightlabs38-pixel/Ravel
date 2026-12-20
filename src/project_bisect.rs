@@ -762,7 +762,7 @@ fn read_evidence(
     })
 }
 
-fn classify_fresh(
+pub(crate) fn classify_fresh(
     run: &crate::run_store::RunReceipt,
     task: &str,
     id: Uuid,

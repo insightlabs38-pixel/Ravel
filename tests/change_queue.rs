@@ -41,7 +41,7 @@ fn queue_fixture(image: Option<String>) {
 name='review-queue'
 [[tasks]]
 name='compatibility'
-argv=['/bin/sh','-c','test "$(cat app/version)" = "app update" && test "$(cat lib/version)" = "lib update" && cat app/version lib/version > index.html']
+argv=['/bin/sh','-c','pair="$(cat app/version):$(cat lib/version)"; { test "$pair" = "base app:base lib" || test "$pair" = "app update:lib update"; } && cat app/version lib/version > index.html']
 outputs=['index.html']
 "#,
             );
@@ -172,6 +172,44 @@ outputs=['index.html']
         assert_eq!(full_trial.run.state, "succeeded");
         assert!(!first_trial.run.full_coverage && !full_trial.run.full_coverage);
         assert!(!root.join(".ravel-project/runtime").exists());
+        let triage_dir = d.path().join("triage");
+        let report = project
+            .triage_change_queue(ravel::change_sets::QueueTriage {
+                base: &label,
+                sets: &queue,
+                expected,
+                pipeline: &pipeline,
+                component: "app",
+                task: "compatibility",
+                docker: image.is_some(),
+                verdict: ravel::project_bisect::VerdictScope::Run,
+                budget: 4,
+                evidence: &triage_dir,
+            })
+            .unwrap();
+        assert!(
+            report.baseline_passed
+                && report.observed_non_monotone
+                && report.all_combinations_checked
+        );
+        assert_eq!(report.minimal_observed_failures, vec![2, 3]);
+        assert_eq!(report.maximal_observed_passes, vec![1]);
+        assert_eq!(report.observations[1].sets, queue);
+        assert_eq!(report.observations[1].plan, Some(plan.id.clone()));
+        let startup = ravel::run_store::RunStore::open_read_only(&triage_dir).unwrap();
+        let results = startup.recent(10).unwrap();
+        assert_eq!(results.len(), 4);
+        assert!(results.iter().all(|run| !run.full_coverage));
+        assert!(triage_dir.join("REPORT.json").is_file());
+        let triaged = &report.observations[report.maximal_observed_passes[0]];
+        let triaged_trial = ravel::change_sets::QueueTrial {
+            plan: triaged.plan.clone().unwrap(),
+            ordinal: triaged.sets.len(),
+            snapshot: triaged.snapshot.clone().unwrap(),
+            run: startup.receipt(triaged.run.unwrap()).unwrap(),
+        };
+        assert_eq!(project.snapshot_ref(&main).unwrap(), Some(base));
+        assert!(!root.join(".ravel-project/runtime").exists());
 
         use std::{
             io::{BufRead, BufReader, Read, Write},
@@ -241,7 +279,7 @@ outputs=['index.html']
             }
         }
         let mut serving = PreviewProcess(
-            preview("2", &full_trial, "trial-two", "100")
+            preview("2", &triaged_trial, "triage", "100")
                 .stdout(Stdio::piped())
                 .spawn()
                 .unwrap(),
@@ -254,7 +292,7 @@ outputs=['index.html']
         let ready = &announced["queue_preview"];
         assert_eq!(ready["serve_for_seconds"], 30);
         assert_eq!(ready["snapshot"], full_trial.snapshot);
-        assert_eq!(ready["run"], full_trial.run.id.to_string());
+        assert_eq!(ready["run"], triaged_trial.run.id.to_string());
         assert_eq!(ready["full_coverage"], false);
         let address = ready["url"]
             .as_str()

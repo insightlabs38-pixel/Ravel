@@ -159,6 +159,10 @@ pub(super) enum QueueCommand {
         #[arg(long)]
         evidence: std::path::PathBuf,
     },
+    /// Find observed failing and passing Change Set groups without publishing or assuming monotonicity.
+    #[cfg(unix)]
+    #[command(name = "queue-triage")]
+    Triage(QueueTriageArgs),
     /// Serve a verified, previously tested prefix without rerunning its tasks.
     #[cfg(unix)]
     #[command(name = "queue-preview")]
@@ -204,6 +208,34 @@ pub(super) enum QueueCommand {
     /// Read the fixed ordered selections retained with a prepared queue intent.
     #[command(name = "queue-status")]
     Status { operation: uuid::Uuid },
+}
+
+#[cfg(unix)]
+#[derive(clap::Args)]
+pub(super) struct QueueTriageArgs {
+    #[arg(long, default_value = "main")]
+    base: SnapshotSelector,
+    #[arg(long = "set", required = true)]
+    sets: Vec<String>,
+    #[arg(long)]
+    expect: ravel::object::ObjectId,
+    #[arg(long)]
+    pipeline: RepoPath,
+    #[arg(long)]
+    component: String,
+    #[arg(long)]
+    task: String,
+    #[arg(long, conflicts_with = "docker", required_unless_present = "docker")]
+    trusted_host: bool,
+    #[arg(long)]
+    docker: bool,
+    #[arg(long, default_value = "run")]
+    verdict: ravel::project_bisect::VerdictScope,
+    /// Maximum candidates, including the baseline and structural conflicts.
+    #[arg(long, default_value_t = 32)]
+    budget: usize,
+    #[arg(long)]
+    evidence: std::path::PathBuf,
 }
 
 #[derive(Subcommand)]
@@ -253,6 +285,56 @@ pub(super) fn run(
     out: &mut impl Write,
 ) -> io::Result<()> {
     match command {
+        #[cfg(unix)]
+        ChangeSetCommand::Queue(QueueCommand::Triage(args)) => {
+            let report = p.triage_change_queue(ravel::change_sets::QueueTriage {
+                base: &args.base,
+                sets: &args.sets,
+                expected: args.expect,
+                pipeline: &args.pipeline,
+                component: &args.component,
+                task: &args.task,
+                docker: args.docker,
+                verdict: args.verdict,
+                budget: args.budget,
+                evidence: &args.evidence,
+            })?;
+            if cli.json {
+                writeln!(out, "{}", json!({"schema":1,"queue_triage":report}))
+            } else {
+                writeln!(
+                    out,
+                    "Queue {}: checked {} of {} candidate groups ({} verdict).",
+                    report.queue,
+                    report.observations.len(),
+                    report.combinations,
+                    report.verdict
+                )?;
+                if !report.baseline_passed {
+                    return writeln!(
+                        out,
+                        "The baseline did not establish a pass; no candidate judgment."
+                    );
+                }
+                for &i in &report.minimal_observed_failures {
+                    writeln!(
+                        out,
+                        "Observed failing group: {}",
+                        report.observations[i].sets.join(", ")
+                    )?;
+                }
+                for &i in &report.maximal_observed_passes {
+                    let result = &report.observations[i];
+                    writeln!(
+                        out,
+                        "Observed passing group: {} (plan {})",
+                        result.sets.join(", "),
+                        result.plan.as_deref().unwrap_or("base")
+                    )?;
+                }
+                writeln!(out, "These Runs do not qualify a protected publication.")
+            }
+        }
         #[cfg(unix)]
         ChangeSetCommand::Queue(QueueCommand::Test {
             base,
