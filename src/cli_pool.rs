@@ -127,8 +127,8 @@ pub(super) enum PoolCommand {
         /// Keep guarded Blob bodies in checked packs instead of rebuilding loose copies.
         #[arg(long, requires = "guarded_live")]
         pack_blobs: bool,
-        /// Use disjoint metadata groups when the retained history needs them.
-        #[arg(long, requires = "packed_live")]
+        /// Use grouped metadata for compact or guarded packed recovery when worthwhile.
+        #[arg(long)]
         group_metadata: bool,
         /// Copy a checked identical compact Blob pack instead of re-encoding it.
         #[arg(long, requires = "packed_live")]
@@ -390,13 +390,20 @@ pub(super) fn run(cli: &crate::Cli, command: &PoolCommand) -> io::Result<()> {
             reuse_image_blob_pack,
             byte_budget,
         } => Some(if *pack_blobs {
-            SharedPool::recover_retained_checkpoint_guarded_packed(
+            SharedPool::recover_retained_checkpoint_guarded_packed_with_metadata(
                 path,
                 into,
                 *expect_checkpoint,
                 *byte_budget,
+                *group_metadata,
             )?
         } else if *guarded_live {
+            if *group_metadata {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "grouped guarded recovery requires --pack-blobs",
+                ));
+            }
             SharedPool::recover_retained_checkpoint_guarded(
                 path,
                 into,

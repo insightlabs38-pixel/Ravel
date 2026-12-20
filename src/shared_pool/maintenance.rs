@@ -1,6 +1,6 @@
 //! A format-fenced compatibility lease. This neither enumerates roots nor
 //! grants permission to delete anything from a pool.
-use super::{READY_GUARDED, invalid, read_pool_id};
+use super::{READY_GUARDED, READY_GUARDED_METADATA, invalid, read_pool_id};
 use crate::io::{publish_new, read_bounded};
 use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::{
@@ -87,34 +87,39 @@ pub(super) fn shared(root: &Path) -> io::Result<Arc<SharedLease>> {
     Ok(Arc::new(lease))
 }
 
-pub(crate) fn requires_lease(root: &Path) -> io::Result<bool> {
+fn guarded_marker_version(root: &Path) -> io::Result<Option<u32>> {
     let path = root.join("READY");
     let entry = match std::fs::symlink_metadata(&path) {
         Ok(entry) => entry,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err),
     };
-    // Private repositories do not use a shared pool's marker. Leave all
-    // non-v4 behavior alone; the declared marker is exact fixed bytes.
+    // Private repositories do not use the fixed shared pool markers.
     if !entry.is_file() || entry.len() != READY_GUARDED.len() as u64 {
-        return Ok(false);
+        return Ok(None);
     }
-    Ok(read_bounded(File::open(path)?, READY_GUARDED.len() as u64)? == READY_GUARDED)
+    let marker = read_bounded(File::open(path)?, READY_GUARDED.len() as u64)?;
+    Ok(match marker.as_slice() {
+        READY_GUARDED => Some(4),
+        READY_GUARDED_METADATA => Some(5),
+        _ => None,
+    })
 }
 
-fn identity(root: &Path, expected: Uuid) -> io::Result<()> {
-    if !requires_lease(root)? {
-        return Err(invalid(
-            "maintenance checks require a format-4 guarded shared pool",
-        ));
-    }
+pub(crate) fn requires_lease(root: &Path) -> io::Result<bool> {
+    Ok(guarded_marker_version(root)?.is_some())
+}
+
+fn identity(root: &Path, expected: Uuid) -> io::Result<u32> {
+    let version = guarded_marker_version(root)?
+        .ok_or_else(|| invalid("maintenance checks require a guarded shared pool"))?;
     let observed = read_pool_id(root)?;
     if observed != expected {
         return Err(invalid(
             "guarded shared pool identity differs from the expected pool",
         ));
     }
-    Ok(())
+    Ok(version)
 }
 
 pub(super) fn check(root: &Path, expected: Uuid) -> io::Result<()> {
@@ -123,7 +128,7 @@ pub(super) fn check(root: &Path, expected: Uuid) -> io::Result<()> {
 
 pub(super) fn exclusive(root: &Path, expected: Uuid) -> io::Result<Arc<SharedLease>> {
     let root = std::fs::canonicalize(root)?;
-    identity(&root, expected)?;
+    let expected_version = identity(&root, expected)?;
     let physical_root = same_file::Handle::from_path(&root)?;
     let file = open(&root)?;
     fs2::FileExt::try_lock_exclusive(&file).map_err(busy)?;
@@ -132,7 +137,11 @@ pub(super) fn exclusive(root: &Path, expected: Uuid) -> io::Result<Arc<SharedLea
         root: physical_root,
         exclusive: true,
     };
-    identity(&root, expected)?;
+    if identity(&root, expected)? != expected_version {
+        return Err(invalid(
+            "guarded shared pool marker changed during lease acquisition",
+        ));
+    }
     let db = crate::repository::database_read_only(&root)?;
     let version: u32 = db
         .query_row("PRAGMA user_version", [], |row| row.get(0))
@@ -142,7 +151,7 @@ pub(super) fn exclusive(root: &Path, expected: Uuid) -> io::Result<Arc<SharedLea
             row.get(0)
         })
         .map_err(crate::repository::sql_error)?;
-    if version != 4 || uid != expected.to_string() || !guard.covers(&root)? {
+    if version != expected_version || uid != expected.to_string() || !guard.covers(&root)? {
         return Err(invalid("guarded shared pool registry and marker disagree"));
     }
     Ok(Arc::new(guard))

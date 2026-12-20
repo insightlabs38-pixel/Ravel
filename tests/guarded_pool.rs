@@ -636,4 +636,34 @@ fn guarded_packed_recovery_keeps_its_fence_above_the_automatic_metadata_group_th
             .distinct_retained_objects_observed,
         checked.objects
     );
+
+    // The explicit grouped guarded layout is a distinct reader floor, not
+    // the unguarded compact format that ordinary recovery would install.
+    let grouped = root.join("grouped-recovery");
+    let with_groups = SharedPool::recover_retained_checkpoint_guarded_packed_with_metadata(
+        &image, &grouped, expected, None, true,
+    )
+    .unwrap();
+    assert_eq!(with_groups.installed_pool_format, Some(5));
+    assert!(with_groups.reused_image_blob_pack);
+    assert!(grouped.join("objects/metadata-v1.pack").is_file());
+    SharedPool::check_maintenance_idle(&grouped, id).unwrap();
+    fs::rename(&recovered, root.join("format4-offline")).unwrap();
+    Repository::rebind_shared_pool(&work, &grouped, id).unwrap();
+    let repo = Repository::open(&work).unwrap();
+    assert_eq!(repo.read_branch(&branch).unwrap(), Some(tip));
+    assert_eq!(
+        SharedPool::inspect_guarded(&grouped, id, Some(roots), 0)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::WouldBlock,
+    );
+    repo.verify(true).unwrap();
+    drop(repo);
+    let proved = SharedPool::audit_guarded(&grouped, id, roots, 0).unwrap();
+    assert_eq!(
+        proved.packed.unwrap().distinct_retained_objects_observed,
+        checked.objects
+    );
+    assert!(proved.grouped_metadata.is_some());
 }

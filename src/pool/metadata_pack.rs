@@ -331,6 +331,7 @@ pub struct GroupedMetadataStorage {
     pub bytes: u64,
 }
 
+#[derive(Debug, Eq, PartialEq)]
 pub(crate) enum MetadataGroupLayout {
     Single(GroupedMetadataStorage),
     Multiple(Vec<GroupedMetadataStorage>),

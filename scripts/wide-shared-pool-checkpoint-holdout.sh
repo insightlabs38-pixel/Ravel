@@ -30,6 +30,9 @@ recover_flags=(--packed-live)
 if [[ "${RAVEL_WIDE_POOL_GUARDED:-0}" == 1 ]]; then
     init_flags=(--guarded)
     recover_flags=(--guarded-live --pack-blobs)
+    if [[ "${RAVEL_WIDE_POOL_GUARDED_GROUPED:-0}" == 1 ]]; then
+        recover_flags+=(--group-metadata)
+    fi
     test "${RAVEL_WIDE_POOL_COMPARE_PACK_REUSE:-0}" = 0
 fi
 pool_id=$(r . pool init "$root/pool" "${init_flags[@]}" |j .pool.id)
@@ -127,14 +130,36 @@ else
     r . pool recover-checkpoint "$root/checkpoint" --into "$root/recovered" \
         --expect-checkpoint "$receipt" "${recover_flags[@]}" --byte-budget "$budget" >"$root/recovered.json"
 fi
+older_refused=false
+format4_allocated=null
+installed_allocated=null
 if (( ${#init_flags[@]} )); then
-    jq -e '.checkpoint.installed_pool_format == 4 and
-           .checkpoint.reused_image_blob_pack == true' "$root/recovered.json" >/dev/null
-    # Check actual recovered storage: the receipt's grouped count describes
-    # the source image, not the newly installed loose metadata.
-    if compgen -G "$root/recovered/objects/metadata-*.pack" >/dev/null; then
-        printf '%s\n' 'Guarded recovery unexpectedly installed grouped metadata' >&2
-        exit 1
+    if [[ "${RAVEL_WIDE_POOL_GUARDED_GROUPED:-0}" == 1 ]]; then
+        jq -e '.checkpoint.installed_pool_format == 5 and
+               .checkpoint.reused_image_blob_pack == true' "$root/recovered.json" >/dev/null
+        compgen -G "$root/recovered/objects/metadata-*.pack" >/dev/null
+        r . pool recover-checkpoint "$root/checkpoint" --into "$root/format4-control" \
+            --expect-checkpoint "$receipt" --guarded-live --pack-blobs --byte-budget "$budget" >"$root/format4.json"
+        test "$(j .checkpoint.installed_pool_format <"$root/format4.json")" = 4
+        format4_allocated=$(du -s -B1 "$root/format4-control" |cut -f1)
+        installed_allocated=$(du -s -B1 "$root/recovered" |cut -f1)
+        if [[ -n "${RAVEL_WIDE_POOL_LEGACY_READER:-}" ]]; then
+            if "$RAVEL_WIDE_POOL_LEGACY_READER" pool status "$root/recovered" >"$root/old.out" 2>"$root/old.err"; then
+                printf '%s\n' 'Older reader unexpectedly accepted the guarded metadata floor' >&2
+                exit 1
+            fi
+            grep -Eq 'not a ready Ravel shared pool|unknown or mismatched shared pool format floor' "$root/old.err"
+            older_refused=true
+        fi
+    else
+        jq -e '.checkpoint.installed_pool_format == 4 and
+               .checkpoint.reused_image_blob_pack == true' "$root/recovered.json" >/dev/null
+        # The grouped count in the receipt describes the archive, not
+        # the newly installed loose metadata.
+        if compgen -G "$root/recovered/objects/metadata-*.pack" >/dev/null; then
+            printf '%s\n' 'Guarded recovery unexpectedly installed grouped metadata' >&2
+            exit 1
+        fi
     fi
     r . pool maintenance-check "$root/recovered" --expect "$pool_id" >/dev/null
 fi
@@ -146,8 +171,10 @@ done
 test "$(r app show @ |j .id)" = "$app_head"
 r app materialize --path retained-wide.bin --into "$root/out" >"$root/materialize.json"
 sha256sum "$root/out/retained-wide.bin" |cut -d' ' -f1 |cmp - "$root/wide.sha256"
-jq -cn --arg a "$pin_a" --arg b "$pin_b" --arg root_set "$roots" --argjson selected_bytes "$size"     --slurpfile image "$root/create.json" --slurpfile installed "$root/recovered.json"     --slurpfile a_verify "$root/app.verify" --slurpfile b_verify "$root/lib.verify"     '{source_git_pins:[$a,$b],root_set:$root_set,selected_bytes:$selected_bytes,
+jq -cn --arg a "$pin_a" --arg b "$pin_b" --arg root_set "$roots" --argjson selected_bytes "$size" --argjson older_refused "$older_refused" --argjson format4_allocated "$format4_allocated" --argjson installed_allocated "$installed_allocated"     --slurpfile image "$root/create.json" --slurpfile installed "$root/recovered.json"     --slurpfile a_verify "$root/app.verify" --slurpfile b_verify "$root/lib.verify"     '{source_git_pins:[$a,$b],root_set:$root_set,selected_bytes:$selected_bytes,
       image:$image[0].checkpoint,installed:$installed[0].checkpoint,
       independent_deep_checks:($a_verify[0].verification.deep and $b_verify[0].verification.deep),
       exact_materialized_payload:true,dependents_explicitly_rebound:true,
-      under_budget_left_no_publication:true,original_pool_offline:true}'
+      under_budget_left_no_publication:true,original_pool_offline:true,
+      older_guarded_format_refusal_verified:$older_refused,
+      format4_allocated_bytes:$format4_allocated,installed_allocated_bytes:$installed_allocated}'

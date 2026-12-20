@@ -675,13 +675,32 @@ impl SharedPool {
         expect: ObjectId,
         byte_budget: Option<u64>,
     ) -> io::Result<PoolCheckpoint> {
+        Self::recover_retained_checkpoint_guarded_packed_with_metadata(
+            path,
+            into,
+            expect,
+            byte_budget,
+            false,
+        )
+    }
+
+    /// Explicitly combine guarded coordination with grouped metadata when
+    /// large enough. The distinct format-5 marker fences older readers;
+    /// small inputs can still use ordinary format-4 guarded metadata.
+    pub fn recover_retained_checkpoint_guarded_packed_with_metadata(
+        path: &Path,
+        into: &Path,
+        expect: ObjectId,
+        byte_budget: Option<u64>,
+        group_metadata: bool,
+    ) -> io::Result<PoolCheckpoint> {
         Self::recover_retained_checkpoint_layout(
             path,
             into,
             expect,
             PoolRecoveryOptions {
                 packed_live: true,
-                group_metadata: false,
+                group_metadata,
                 byte_budget,
             },
             true,
@@ -702,10 +721,8 @@ impl SharedPool {
             group_metadata,
             byte_budget: budget,
         } = options;
-        if group_metadata && (!packed_live || guarded) {
-            return Err(invalid(
-                "grouped shared metadata requires non-guarded compact recovery",
-            ));
+        if group_metadata && !packed_live {
+            return Err(invalid("grouped shared metadata requires packed recovery"));
         }
         if reuse_image_blob_pack && !packed_live {
             return Err(invalid("image Blob pack reuse requires packed recovery"));
@@ -744,7 +761,7 @@ impl SharedPool {
                         &objects,
                         &mut written,
                         Some(manifest.payload_bytes),
-                        if guarded {
+                        if guarded && !group_metadata {
                             ImageMetadataLayout::Loose
                         } else {
                             ImageMetadataLayout::Automatic {
@@ -753,10 +770,13 @@ impl SharedPool {
                         },
                         reuse_image_blob_pack,
                     )?;
-                    if guarded && grouped.is_some() {
-                        return Err(invalid("guarded recovery cannot publish grouped metadata"));
+                    if guarded && !group_metadata && grouped.is_some() {
+                        return Err(invalid(
+                            "loose guarded recovery cannot publish grouped metadata",
+                        ));
                     }
                     let layout = match grouped {
+                        Some(metadata) if guarded => SharedStorage::GuardedMetadata(metadata),
                         Some(MetadataGroupLayout::Multiple(groups)) => {
                             SharedStorage::CompactGroups(groups)
                         }
@@ -791,6 +811,7 @@ impl SharedPool {
                 let installed_format = match &layout {
                     SharedStorage::Ordinary => None,
                     SharedStorage::GuardedLoose => Some(4),
+                    SharedStorage::GuardedMetadata(_) => Some(5),
                     SharedStorage::Compact(_) => Some(2),
                     SharedStorage::CompactGroups(_) => Some(3),
                 };

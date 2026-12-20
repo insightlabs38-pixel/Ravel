@@ -47,6 +47,7 @@ const READY: &[u8] = b"RAVEL-SHARED-POOL 1\n";
 const READY_COMPACT: &[u8] = b"RAVEL-SHARED-POOL 2\n";
 const READY_GROUPS: &[u8] = b"RAVEL-SHARED-POOL 3\n";
 const READY_GUARDED: &[u8] = b"RAVEL-SHARED-POOL 4\n";
+const READY_GUARDED_METADATA: &[u8] = b"RAVEL-SHARED-POOL 5\n";
 const BINDING: &str = "POOL_BINDING";
 const REGISTRY_MEMBER_LIMIT: usize = 4096;
 const FROZEN_TYPED_ROOT_LIMIT: usize = 1_000_000;
@@ -64,6 +65,7 @@ pub struct SharedPool {
 enum SharedStorage {
     Ordinary,
     GuardedLoose,
+    GuardedMetadata(crate::pool::MetadataGroupLayout),
     Compact(Option<GroupedMetadataStorage>),
     CompactGroups(Vec<GroupedMetadataStorage>),
 }
@@ -73,19 +75,31 @@ impl SharedStorage {
         match self {
             Self::Ordinary => READY,
             Self::GuardedLoose => READY_GUARDED,
+            Self::GuardedMetadata(_) => READY_GUARDED_METADATA,
             Self::Compact(_) => READY_COMPACT,
             Self::CompactGroups(_) => READY_GROUPS,
         }
     }
 
+    fn guarded(&self) -> bool {
+        matches!(self, Self::GuardedLoose | Self::GuardedMetadata(_))
+    }
+
     fn has_metadata(&self) -> bool {
-        matches!(self, Self::Compact(Some(_)) | Self::CompactGroups(_))
+        matches!(
+            self,
+            Self::GuardedMetadata(_) | Self::Compact(Some(_)) | Self::CompactGroups(_)
+        )
     }
 
     fn has_declared_metadata_file(&self, name: &OsStr) -> bool {
         match self {
-            Self::Compact(Some(_)) => name == "metadata-v1.pack",
-            Self::CompactGroups(groups) => {
+            Self::Compact(Some(_))
+            | Self::GuardedMetadata(crate::pool::MetadataGroupLayout::Single(_)) => {
+                name == "metadata-v1.pack"
+            }
+            Self::CompactGroups(groups)
+            | Self::GuardedMetadata(crate::pool::MetadataGroupLayout::Multiple(groups)) => {
                 (0..groups.len()).any(|ordinal| name == metadata_group_name(ordinal).as_str())
             }
             _ => false,
@@ -226,6 +240,33 @@ impl SharedPool {
                 tx.execute_batch("PRAGMA user_version=4;")
                     .map_err(sql_error)?;
             }
+            SharedStorage::GuardedMetadata(metadata) => {
+                use crate::pool::MetadataGroupLayout;
+                maintenance::create(&root)?;
+                let groups = match metadata {
+                    MetadataGroupLayout::Single(group) => std::slice::from_ref(group),
+                    MetadataGroupLayout::Multiple(groups) => {
+                        check_metadata_group_catalog(groups)?;
+                        groups
+                    }
+                };
+                tx.execute_batch(
+                    "CREATE TABLE guarded_metadata_groups(
+                        ordinal INTEGER PRIMARY KEY CHECK(ordinal>=0),
+                        records INTEGER NOT NULL CHECK(records>0),
+                        bytes INTEGER NOT NULL CHECK(bytes>0)
+                    ) STRICT;
+                    PRAGMA user_version=5;",
+                )
+                .map_err(sql_error)?;
+                for (ordinal, group) in groups.iter().enumerate() {
+                    tx.execute(
+                        "INSERT INTO guarded_metadata_groups VALUES(?1,?2,?3)",
+                        params![ordinal, group.records, group.bytes],
+                    )
+                    .map_err(sql_error)?;
+                }
+            }
             SharedStorage::Compact(grouped) => {
                 tx.execute_batch(
                 "CREATE TABLE compact_storage(
@@ -264,9 +305,10 @@ impl SharedPool {
             }
         }
         tx.commit().map_err(sql_error)?;
-        let lease = match layout {
-            SharedStorage::GuardedLoose => Some(maintenance::shared(&root)?),
-            _ => None,
+        let lease = if layout.guarded() {
+            Some(maintenance::shared(&root)?)
+        } else {
+            None
         };
         publish_new(&root.join("READY"), layout.ready())?;
         #[cfg(unix)]
@@ -367,10 +409,14 @@ impl SharedPool {
             && ready != READY_COMPACT
             && ready != READY_GROUPS
             && ready != READY_GUARDED
+            && ready != READY_GUARDED_METADATA
         {
             return Err(invalid("not a ready Ravel shared pool"));
         }
-        let lease = match (held, ready == READY_GUARDED) {
+        let lease = match (
+            held,
+            ready == READY_GUARDED || ready == READY_GUARDED_METADATA,
+        ) {
             (Some(lease), true) if lease.exclusive() && lease.covers(&root)? => Some(lease),
             (Some(_), _) => {
                 return Err(invalid("maintenance lease does not match the guarded pool"));
@@ -387,6 +433,34 @@ impl SharedPool {
         let layout = match (version, ready.as_slice()) {
             (1, READY) => SharedStorage::Ordinary,
             (4, READY_GUARDED) => SharedStorage::GuardedLoose,
+            (5, READY_GUARDED_METADATA) => {
+                use crate::pool::MetadataGroupLayout;
+                let mut query = c.prepare(
+                    "SELECT ordinal,records,bytes FROM guarded_metadata_groups ORDER BY ordinal LIMIT ?1",
+                ).map_err(sql_error)?;
+                let mut rows = query.query([MAX_METADATA_GROUPS + 1]).map_err(sql_error)?;
+                let mut groups = Vec::new();
+                while let Some(row) = rows.next().map_err(sql_error)? {
+                    let ordinal: usize = row.get(0).map_err(sql_error)?;
+                    if ordinal != groups.len() || ordinal >= MAX_METADATA_GROUPS {
+                        return Err(invalid("guarded metadata group ordinals are not canonical"));
+                    }
+                    groups.push(GroupedMetadataStorage {
+                        records: row.get(1).map_err(sql_error)?,
+                        bytes: row.get(2).map_err(sql_error)?,
+                    });
+                }
+                let metadata = if let [group] = groups.as_slice() {
+                    if group.records == 0 || group.bytes == 0 {
+                        return Err(invalid("invalid guarded metadata group declaration"));
+                    }
+                    MetadataGroupLayout::Single(*group)
+                } else {
+                    check_metadata_group_catalog(&groups)?;
+                    MetadataGroupLayout::Multiple(groups)
+                };
+                SharedStorage::GuardedMetadata(metadata)
+            }
             (2, READY_COMPACT) => {
                 let (records, bytes) = c
                     .query_row(
@@ -1013,8 +1087,14 @@ impl SharedPool {
             SharedStorage::Ordinary
             | SharedStorage::GuardedLoose
             | SharedStorage::Compact(None) => {}
-            SharedStorage::Compact(Some(group)) => pool.attach_declared_metadata_group(*group)?,
-            SharedStorage::CompactGroups(groups) => pool.attach_declared_metadata_groups(groups)?,
+            SharedStorage::Compact(Some(group))
+            | SharedStorage::GuardedMetadata(crate::pool::MetadataGroupLayout::Single(group)) => {
+                pool.attach_declared_metadata_group(*group)?;
+            }
+            SharedStorage::CompactGroups(groups)
+            | SharedStorage::GuardedMetadata(crate::pool::MetadataGroupLayout::Multiple(groups)) => {
+                pool.attach_declared_metadata_groups(groups)?;
+            }
         }
         Ok(pool)
     }
@@ -1655,6 +1735,47 @@ mod frozen_pending_tests {
 #[cfg(test)]
 mod metadata_registry_tests {
     use super::*;
+
+    #[test]
+    fn guarded_metadata_registry_binds_disjoint_groups_to_its_exclusive_fence() {
+        use crate::pool::MetadataGroupLayout;
+        let temp = tempfile::tempdir().unwrap();
+        let layout = SharedStorage::GuardedMetadata(MetadataGroupLayout::Multiple(vec![
+            GroupedMetadataStorage {
+                records: 2,
+                bytes: 160,
+            },
+            GroupedMetadataStorage {
+                records: 1,
+                bytes: 120,
+            },
+        ]));
+        let id = Uuid::new_v4();
+        let live = SharedPool::initialize_at(temp.path(), id, layout).unwrap();
+        assert!(SharedPool::check_maintenance_idle(temp.path(), id).is_err());
+        drop(live);
+        SharedPool::check_maintenance_idle(temp.path(), id).unwrap();
+        let opened = SharedPool::open(temp.path()).unwrap();
+        assert!(matches!(
+            opened.layout,
+            SharedStorage::GuardedMetadata(MetadataGroupLayout::Multiple(_))
+        ));
+        drop(opened);
+        // Direct fixture-only damage, not a supported marker or catalog change.
+        fs::write(temp.path().join("READY"), READY_GUARDED).unwrap();
+        assert!(SharedPool::check_maintenance_idle(temp.path(), id).is_err());
+        fs::write(temp.path().join("READY"), READY_GUARDED_METADATA).unwrap();
+        SharedPool::check_maintenance_idle(temp.path(), id).unwrap();
+        let database = database(temp.path(), false).unwrap();
+        database
+            .execute(
+                "UPDATE guarded_metadata_groups SET ordinal=2 WHERE ordinal=1",
+                [],
+            )
+            .unwrap();
+        drop(database);
+        assert!(SharedPool::open(temp.path()).is_err());
+    }
 
     #[test]
     fn wide_shared_registry_requires_both_its_reader_marker_and_canonical_groups() {

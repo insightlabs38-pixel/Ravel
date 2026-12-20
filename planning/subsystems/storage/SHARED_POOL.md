@@ -474,3 +474,21 @@ grouping the restored metadata could select the unguarded compact
 format. A dedicated threshold regression now checks the requested
 reader fence as well as exact content.
 [Real-histories receipt](../../research/storage/GUARDED_PACKED_RIPGREP_QOI.json).
+
+### Opt-in guarded grouped metadata
+
+Add `--group-metadata` to `pool recover-checkpoint --guarded-live
+--pack-blobs` when you also want grouped metadata. A populated metadata
+group uses the distinct format-5 reader fence, with the same shared and
+exclusive leases. An image below the grouping threshold still installs
+format 4. Requesting only `--guarded-live --pack-blobs` still uses loose
+metadata. Neither option converts an existing pool in place.
+
+Replaying the same real Ripgrep + QOI checkpoint into these two guarded
+layouts allocated 176,304,128 bytes with loose metadata versus
+141,733,888 bytes with grouped metadata. Both preserve the exact Blob
+pack; the grouped target deep-verified 15,199 objects and the exact
+96 MiB file after both rebindings. The earlier format-4-capable reader
+refused the new marker. This compares two installed pools, not backup
+size or a general performance claim.
+[Exact paired receipt](../../research/storage/GUARDED_GROUPED_RIPGREP_QOI.json).
