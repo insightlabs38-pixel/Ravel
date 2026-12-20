@@ -32,6 +32,10 @@ with tempfile.TemporaryDirectory(dir=scratch, prefix="ravel-exact-remote-head-")
     assert cli(root, "remote", "head", remote) == {"schema": 1, "branch": "main", "head": None}
     cli(native, "remote", "push", remote)
     assert cli(root, "remote", "head", remote)["head"] == old
+    pull_receiver = root / "in-place-receiver"
+    cli(root, "remote", "clone", remote, "--expect-head", old, "--into", pull_receiver)
+    assert cli(pull_receiver, "show", "@")["id"] == old
+    assert not (pull_receiver / "guarded-path.txt").exists()
 
     contents = b"an exact new file after the observed head\n"
     (native / "guarded-path.txt").write_bytes(contents)
@@ -61,7 +65,15 @@ with tempfile.TemporaryDirectory(dir=scratch, prefix="ravel-exact-remote-head-")
     absent = cli(root, "remote", "export-paths", remote, "--select", "guarded-path.txt",
                  "--expect-head", head, "--into", output, status=None)
     assert "expected" not in absent["message"] and not output.exists()
+    stale_pull = cli(pull_receiver, "remote", "pull", remote, "--expect-head", old, status=3)
+    assert old in stale_pull["message"] and head in stale_pull["message"]
+    assert cli(pull_receiver, "show", "@")["id"] == old
+    assert not (pull_receiver / "guarded-path.txt").exists()
     parked.rename(payload)
+    assert cli(pull_receiver, "remote", "pull", remote, "--expect-head", observed["head"])["commit"] == head
+    assert cli(pull_receiver, "show", "@")["id"] == head
+    assert (pull_receiver / "guarded-path.txt").read_bytes() == contents
+    assert cli(pull_receiver, "verify", "--deep")["verification"]["objects"]["commits"] == initial_history + 1
 
     expected_history = initial_history + 1
     for command, flags in legs:
@@ -76,6 +88,8 @@ with tempfile.TemporaryDirectory(dir=scratch, prefix="ravel-exact-remote-head-")
     print(json.dumps({"git_fixture": pin, "source_commits": initial_history,
                       "verified_clone_commits": expected_history, "exact_matched_legs": len(legs),
                       "named_head_read_with_missing_payload": observed["head"],
+                      "stale_pull_unchanged_with_payload_parked": True,
+                      "applied_exact_head_and_verified_worktree": True,
                       "absent_named_branch_returned_null": True,
                       "stale_ref_refused_before_missing_payload": True,
                       "stale_destinations_and_staging_unchanged": True}, sort_keys=True))

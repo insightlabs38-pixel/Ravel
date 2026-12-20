@@ -15,7 +15,9 @@ For an exact guard without a prefix listing, use the repository
 `head --branch NAME` subcommand (with global `--json` for automation).
 It validates the remote marker and the named ref, not the referenced
 Commit or its payloads. Missing branches return `head: null`. Discovery
-does not make the later transfer atomic: use `--expect-head` there.
+does not make the later transfer atomic: use `--expect-head` when
+fetching, cloning, exporting paths, or pulling. A guarded Unix pull still
+requires a verified fast-forward and a safe worktree.
 
 The standalone repository profile keeps existing raw records for Blobs up to 64 MiB and bounded canonical metadata. Larger Blobs up to 512 MiB use a versioned ordered descriptor and immutable parts of up to 8 MiB. An exact clone checks each part and streams it directly to the unpublished native pool object, where the full Blob identity is verified before publication. A present raw record is never bypassed. An older reader can still use raw-only histories but refuses to finish a clone/fetch of a history with segmented Blobs. The 2 GiB logical transfer and object count limits remain. Already confirmed objects and unchanged parts are not uploaded again; standalone push receipts count new native records and uploaded object-body bytes, excluding descriptor and control overhead. An interrupted upload can leave immutable unreferenced parts; retry verifies and reuses them. Neither profile uses the provider multipart API or implements remote garbage collection. Run `bash scripts/qualify-s3.sh` on Linux amd64 to launch a verified RustFS 1.1.0 loopback fixture and test real requests. The default test suite uses no server or credentials.
 

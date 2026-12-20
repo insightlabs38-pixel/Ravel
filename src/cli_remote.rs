@@ -184,6 +184,9 @@ pub(super) enum RemoteCommand {
         path: PathBuf,
         #[arg(long, default_value = "main")]
         branch: BranchName,
+        /// Refuse before fetching or changing the worktree if this ref advanced.
+        #[arg(long)]
+        expect_head: Option<ObjectId>,
     },
 }
 fn named_head(branch: &BranchName, head: Option<ObjectId>) -> serde_json::Value {
@@ -370,14 +373,18 @@ pub(super) fn run(cli: &crate::Cli, c: &RemoteCommand) -> io::Result<()> {
         } => {
             json!({"schema":1,"export":LocalRemote::open(path)?.export_paths_at(branch,paths,*expect_head,into)?})
         }
-        RemoteCommand::Pull { path, branch } => {
+        RemoteCommand::Pull {
+            path,
+            branch,
+            expect_head,
+        } => {
             #[cfg(unix)]
             {
-                json!({"schema":1,"commit":LocalRemote::open(path)?.pull_fast_forward(branch,&crate::repository_at(cli)?)?.to_string()})
+                json!({"schema":1,"commit":LocalRemote::open(path)?.pull_fast_forward_at(branch,&crate::repository_at(cli)?,*expect_head)?.to_string()})
             }
             #[cfg(not(unix))]
             {
-                let _ = (path, branch);
+                let _ = (path, branch, expect_head);
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,
                     "fast-forward worktree pull is not qualified on this platform",
@@ -661,6 +668,9 @@ enum S3Command {
     Pull {
         #[arg(long, default_value = "main")]
         branch: BranchName,
+        /// Refuse before fetching or changing the worktree if this ref advanced.
+        #[arg(long)]
+        expect_head: Option<ObjectId>,
     },
 }
 
@@ -853,14 +863,17 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
             let (export, bytes) = remote.export_paths_at(branch, paths, *expect_head, into)?;
             json!({"schema":1,"export":export,"native_bytes_read":bytes})
         }
-        S3Command::Pull { branch } => {
+        S3Command::Pull {
+            branch,
+            expect_head,
+        } => {
             #[cfg(unix)]
             {
-                json!({"schema":1, "commit":remote.pull_fast_forward(branch,&crate::repository_at(cli)?)?.to_string()})
+                json!({"schema":1, "commit":remote.pull_fast_forward_at(branch,&crate::repository_at(cli)?,*expect_head)?.to_string()})
             }
             #[cfg(not(unix))]
             {
-                let _ = branch;
+                let _ = (branch, expect_head);
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,
                     "S3 worktree pull is not qualified on this platform",

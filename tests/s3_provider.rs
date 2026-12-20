@@ -133,7 +133,41 @@ fn actual_endpoint_round_trips_and_proves_conditional_ref_updates() {
     assert_eq!(fs::read(local.join("data")).unwrap(), b"older");
     #[cfg(unix)]
     {
-        assert_eq!(remote.pull_fast_forward(&main, &clone).unwrap(), head);
+        let pull = |expect: String| {
+            std::process::Command::new(env!("CARGO_BIN_EXE_ravel"))
+                .args(["--json", "--at"])
+                .arg(&local)
+                .args([
+                    "remote",
+                    "s3",
+                    "--endpoint",
+                    &endpoint,
+                    "--bucket",
+                    &bucket,
+                    "--prefix",
+                    &prefix,
+                    "pull",
+                    "--expect-head",
+                    &expect,
+                ])
+                .output()
+                .unwrap()
+        };
+        let stale = pull(base.to_string());
+        assert_eq!(stale.status.code(), Some(3));
+        assert!(String::from_utf8_lossy(&stale.stderr).contains(&head.to_string()));
+        assert_eq!(clone.read_branch(&main).unwrap(), Some(base));
+        assert_eq!(fs::read(local.join("data")).unwrap(), b"older");
+        let exact = pull(head.to_string());
+        assert!(
+            exact.status.success(),
+            "{}",
+            String::from_utf8_lossy(&exact.stderr)
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&exact.stdout).unwrap()["commit"],
+            head.to_string()
+        );
         assert_eq!(fs::read(local.join("data")).unwrap(), b"newer");
     }
     assert!(clone.verify(true).is_ok());

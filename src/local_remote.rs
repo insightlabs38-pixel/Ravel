@@ -338,7 +338,18 @@ impl LocalRemote {
         branch: &BranchName,
         destination: &Repository,
     ) -> io::Result<ObjectId> {
+        self.pull_fast_forward_at(branch, destination, None)
+    }
+
+    #[cfg(unix)]
+    pub fn pull_fast_forward_at(
+        &self,
+        branch: &BranchName,
+        destination: &Repository,
+        expected: Option<ObjectId>,
+    ) -> io::Result<ObjectId> {
         let tip = self.tip(branch)?;
+        require_remote_commit(tip, expected)?;
         let active = destination.current_branch()?;
         let base = destination.read_branch(&active)?;
         if base == Some(tip) {

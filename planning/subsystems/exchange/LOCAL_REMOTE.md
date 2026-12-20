@@ -11,7 +11,10 @@ To discover the exact guard for a subsequent transfer, use
 repository ref, returns `head: null` for an unpublished name, and does
 not verify the Commit or its payload. Another publisher can still
 advance after this observation: pass the returned ID to
-`--expect-head` when fetching, cloning, or exporting paths.
+`--expect-head` when fetching, cloning, exporting paths, or pulling.
+An exact Unix pull applies only the verified Commit it observed, even if
+the upstream branch moves again during object transfer. Existing dirty
+worktree and competing local ref protection still apply.
 
 Direct local exchange uses the same native object types, exact payload identities, depth/record/byte bounds, and canonical accounting as the file bundle. It verifies transferred Blobs from one source handle into the destination's checked staging path and never relies on size or existence alone. It does not create a temporary full bundle. An interruption can retain verified immutable objects, but a ref is not advanced before the exact closure is available and the ref expectation is checked again.
 

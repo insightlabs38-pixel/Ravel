@@ -1222,7 +1222,18 @@ impl S3Remote {
         branch: &BranchName,
         repo: &Repository,
     ) -> io::Result<ObjectId> {
+        self.pull_fast_forward_at(branch, repo, None)
+    }
+
+    #[cfg(unix)]
+    pub fn pull_fast_forward_at(
+        &self,
+        branch: &BranchName,
+        repo: &Repository,
+        expected: Option<ObjectId>,
+    ) -> io::Result<ObjectId> {
         let tip = self.tip(branch)?;
+        crate::local_remote::require_remote_commit(tip.head, expected)?;
         let active = repo.current_branch()?;
         let base = repo.read_branch(&active)?;
         self.materialize_objects(&tip, repo, base, None)?;

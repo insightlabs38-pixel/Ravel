@@ -55,6 +55,21 @@ fn filesystem_remote_push_clone_fetch_and_safe_pull() {
     remote
         .push(&repo, &Revision::Current, &main, Some(first))
         .unwrap();
+    let pull = |expect: String| {
+        Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .args(["--json", "--at"])
+            .arg(&client)
+            .args(["remote", "pull"])
+            .arg(&path)
+            .args(["--expect-head", &expect])
+            .output()
+            .unwrap()
+    };
+    let stale_pull = pull(first.to_string());
+    assert_eq!(stale_pull.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&stale_pull.stderr).contains(&second.to_string()));
+    assert_eq!(fetched.read_branch(&main).unwrap(), Some(first));
+    assert!(fetched.inspect_revision(&Revision::Commit(second)).is_err());
     let track = "track".parse().unwrap();
     let stale = Command::new(env!("CARGO_BIN_EXE_ravel"))
         .arg("--at")
@@ -86,6 +101,15 @@ fn filesystem_remote_push_clone_fetch_and_safe_pull() {
     assert!(remote.pull_fast_forward(&main, &fetched).is_err());
     assert_eq!(fs::read(client.join("file")).unwrap(), b"keep local edit");
     fs::write(client.join("file"), b"first").unwrap();
-    assert_eq!(remote.pull_fast_forward(&main, &fetched).unwrap(), second);
+    let applied = pull(second.to_string());
+    assert!(
+        applied.status.success(),
+        "{}",
+        String::from_utf8_lossy(&applied.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&applied.stdout).unwrap()["commit"],
+        second.to_string()
+    );
     assert_eq!(fs::read(client.join("file")).unwrap(), b"second");
 }
