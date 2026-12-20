@@ -89,6 +89,20 @@ impl Repository {
             .map(|(_, rows)| rows)
     }
 
+    /// Inspect one coherent index/commit snapshot using a bounded UTF-8
+    /// manifest of literal root-relative paths (one per line).
+    pub fn status_path_manifest(
+        &self,
+        source: impl io::BufRead,
+        path_byte_budget: u64,
+        untracked: bool,
+        show_ignored: bool,
+    ) -> io::Result<Vec<PathStatus>> {
+        let scope = PathScope::from_manifest(source, path_byte_budget)?;
+        self.status_at(None, untracked, show_ignored, Some(&scope))
+            .map(|(_, rows)| rows)
+    }
+
     pub(crate) fn observe_workspace(
         &self,
         untracked: bool,

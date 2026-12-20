@@ -628,3 +628,86 @@ fn opted_in_gitignore_matches_git_for_nested_rules_and_recursive_staging() {
         expected
     );
 }
+
+#[test]
+fn path_manifest_projects_one_snapshot_across_many_literal_scopes() {
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let repo = ravel::repository::Repository::initialize(root).unwrap();
+    fs::create_dir(root.join("a")).unwrap();
+    fs::create_dir(root.join("a-else")).unwrap();
+    let mut selected = Vec::new();
+    for i in 0..80 {
+        let name = format!("pick-{i:03}");
+        fs::write(root.join(&name), b"original index bytes").unwrap();
+        selected.push(name);
+    }
+    repo.stage_files(selected.iter().map(|s| s.parse().unwrap()).collect())
+        .unwrap();
+    fs::write(root.join("a/extra"), b"selected untracked").unwrap();
+    fs::write(root.join("a-else/extra"), b"unselected untracked").unwrap();
+    fs::write(root.join("pick-001"), b"changed after stage").unwrap();
+    let mut manifest = selected.iter().rev().cloned().collect::<Vec<_>>();
+    manifest.extend([
+        "a".to_string(),
+        "a/extra".to_string(),
+        "pick-001".to_string(),
+    ]);
+    let bytes = manifest.join("\r\n");
+    let run = |args: &[&str], input: &[u8]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .arg("--at")
+            .arg(root)
+            .arg("--json")
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        cmd.stdin.take().unwrap().write_all(input).unwrap();
+        cmd.wait_with_output().unwrap()
+    };
+    let budget = bytes.len().to_string();
+    let good = run(
+        &[
+            "status",
+            "--paths-from",
+            "-",
+            "--paths-byte-budget",
+            &budget,
+        ],
+        bytes.as_bytes(),
+    );
+    assert!(
+        good.status.success(),
+        "{}",
+        String::from_utf8_lossy(&good.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&good.stdout).unwrap();
+    let rows = report["paths"].as_array().unwrap();
+    assert_eq!(rows.len(), 81);
+    assert!(rows.iter().any(|p| p["path"] == "a/extra"));
+    assert!(
+        rows.iter()
+            .any(|p| p["path"] == "pick-001" && !p["working"].is_null())
+    );
+    assert!(!rows.iter().any(|p| p["path"] == "a-else/extra"));
+
+    let short = (bytes.len() - 1).to_string();
+    for (args, input) in [
+        (
+            vec!["status", "--paths-from", "-", "--paths-byte-budget", &short],
+            bytes.as_bytes(),
+        ),
+        (vec!["status", "--paths-from", "-"], &b"a\n../outside"[..]),
+        (vec!["status", "--paths-from", "-"], &b""[..]),
+    ] {
+        let failed = run(&args, input);
+        assert!(!failed.status.success());
+        assert!(!failed.stdout.windows(7).any(|bytes| bytes == b"\"paths\""));
+    }
+}

@@ -1,4 +1,10 @@
-use std::{collections::BTreeSet, fmt, io, path::PathBuf, str::FromStr};
+use std::{
+    collections::BTreeSet,
+    fmt,
+    io::{self, BufRead, Read},
+    path::PathBuf,
+    str::FromStr,
+};
 
 /// Canonical portable path for a repository entry, not filesystem authorization.
 /// Callers must still prevent symlink traversal while opening or materializing entries.
@@ -108,15 +114,59 @@ impl PathScope {
         if !(1..=32).contains(&picks.len()) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, error));
         }
+        Ok(Self::normalize(picks.to_vec()))
+    }
+
+    pub(crate) fn from_manifest(mut reader: impl BufRead, limit: u64) -> io::Result<Self> {
+        let mut paths = Vec::new();
+        let mut charged = 0u64;
+        let mut line = Vec::with_capacity(256);
+        loop {
+            line.clear();
+            // At most 4096 path bytes plus CRLF. A full buffer without
+            // newline is overlong regardless of later input.
+            let n = (&mut reader).take(4098).read_until(b'\n', &mut line)?;
+            if n == 0 {
+                break;
+            }
+            charged = charged
+                .checked_add(n as u64)
+                .filter(|&v| v <= limit)
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "path manifest exceeds --paths-byte-budget",
+                    )
+                })?;
+            let bytes = line
+                .strip_suffix(b"\n")
+                .map_or(&line[..], |line| line.strip_suffix(b"\r").unwrap_or(line));
+            let path = std::str::from_utf8(bytes)
+                .map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidData, "path manifest must be UTF-8")
+                })?
+                .parse()
+                .map_err(io::Error::other)?;
+            paths.push(path);
+        }
+        if paths.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "path manifest is empty",
+            ));
+        }
+        Ok(Self::normalize(paths))
+    }
+
+    fn normalize(mut sorted: Vec<RepoPath>) -> Self {
         let mut selected = BTreeSet::new();
-        let mut sorted = picks.to_vec();
-        sorted.sort();
+        sorted.sort_unstable();
         for path in sorted {
             if !Self::covers(&selected, path.as_str()) {
                 selected.insert(path);
             }
         }
-        Ok(Self(selected))
+        Self(selected)
     }
 
     fn covers(selected: &BTreeSet<RepoPath>, path: &str) -> bool {
@@ -135,11 +185,14 @@ impl PathScope {
     }
 
     pub(crate) fn may_contain(&self, path: &str) -> bool {
-        self.0.iter().any(|pick| {
-            pick.as_str()
-                .strip_prefix(path)
-                .is_some_and(|suffix| suffix.starts_with('/'))
-        })
+        let prefix = format!("{path}/");
+        self.0
+            .range::<str, _>((
+                std::ops::Bound::Included(prefix.as_str()),
+                std::ops::Bound::Unbounded,
+            ))
+            .next()
+            .is_some_and(|pick| pick.as_str().starts_with(&prefix))
     }
 }
 

@@ -166,6 +166,12 @@ enum LocalCommand {
         /// Inspect only these exact paths or literal directory prefixes.
         #[arg(long = "path")]
         paths: Vec<ravel::path::RepoPath>,
+        /// Read a UTF-8 manifest of literal paths, one per line; "-" reads stdin.
+        #[arg(long, conflicts_with = "paths")]
+        paths_from: Option<PathBuf>,
+        /// Admit this many manifest bytes (default: 1048576).
+        #[arg(long, requires = "paths_from")]
+        paths_byte_budget: Option<u64>,
     },
     /// Compare working, staged, or committed files.
     Diff {
@@ -1091,7 +1097,16 @@ fn main() -> ExitCode {
             tracked_only,
             ignored,
             paths,
-        }) => status(&cli, *tracked_only, *ignored, paths),
+            paths_from,
+            paths_byte_budget,
+        }) => status(
+            &cli,
+            *tracked_only,
+            *ignored,
+            paths,
+            paths_from.as_deref(),
+            *paths_byte_budget,
+        ),
     };
     let code = match cli.command {
         Command::Local(LocalCommand::Root) => "ROOT_DISCOVERY",
@@ -3494,9 +3509,23 @@ fn status(
     tracked_only: bool,
     show_ignored: bool,
     paths: &[ravel::path::RepoPath],
+    paths_from: Option<&std::path::Path>,
+    paths_byte_budget: Option<u64>,
 ) -> io::Result<()> {
     let repo = repository_at(cli)?;
-    let status = if !paths.is_empty() {
+    let status = if let Some(source) = paths_from {
+        let source: Box<dyn io::BufRead> = if source == std::path::Path::new("-") {
+            Box::new(io::stdin().lock())
+        } else {
+            Box::new(io::BufReader::new(std::fs::File::open(source)?))
+        };
+        repo.status_path_manifest(
+            source,
+            paths_byte_budget.unwrap_or(1 << 20),
+            !tracked_only,
+            show_ignored,
+        )?
+    } else if !paths.is_empty() {
         if tracked_only {
             repo.tracked_status_under(paths)?
         } else {
@@ -3511,7 +3540,7 @@ fn status(
     if cli.json {
         writeln!(out, "{}", json!({"schema":1,"paths":status}))
     } else if status.is_empty() {
-        let summary = if !paths.is_empty() {
+        let summary = if paths_from.is_some() || !paths.is_empty() {
             if tracked_only {
                 "no tracked changes in selected paths"
             } else if show_ignored {

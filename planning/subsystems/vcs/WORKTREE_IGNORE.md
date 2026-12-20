@@ -102,3 +102,14 @@ entries. A budget refusal leaves the index unchanged. A
 [262,145-entry run](../../research/vcs/RECURSIVE_STAGE_DISCOVERY.json)
 refused the default, then staged just the one nonignored file at the exact
 entry budget. Reproduce with `python3 scripts/recursive-stage-wide-holdout.py RAVEL`.
+
+Use `ravel status --paths-from paths.txt` (or `--paths-from -` for standard
+input) to check larger lists in one index and Commit snapshot. Give one
+literal root-relative UTF-8 path or directory per line. LF and CRLF both
+work; empty lists and nonportable paths are rejected. The default manifest
+byte budget is 1 MiB; use `--paths-byte-budget` to change it. In the
+[ripgrep-derived checkout](../../research/vcs/STATUS_MANIFEST_RIPGREP.json),
+the 115 selected paths matched full status filtered to that same set.
+The source snapshot excluded the original symbolic link, which native
+working checkout still does not install. Reproduce with
+`python3 scripts/status-manifest-ripgrep-holdout.py BASE NEW RIPGREP_GIT`.
