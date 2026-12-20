@@ -16,7 +16,10 @@ jobs:
       CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
     steps:
       - uses: actions/checkout@v4
+        env:
+          GIT_DEFAULT_HASH: sha256
         with:
+          fetch-depth: 0
           persist-credentials: false
       - run: rustup toolchain install 1.85.1 --profile minimal
       - run: cargo +1.85.1 run --locked --manifest-path planning/research/vcs/windows-job-probe/Cargo.toml
