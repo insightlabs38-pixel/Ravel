@@ -650,7 +650,7 @@ fn print_generation(
     }
 }
 
-#[cfg(feature = "signing")]
+#[cfg(all(feature = "backend", unix))]
 fn invalid(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, msg)
 }
