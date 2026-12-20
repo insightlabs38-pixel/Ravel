@@ -43,6 +43,21 @@ pub(super) enum ChangeSetCommand {
         #[arg(long)]
         retained: bool,
     },
+    /// Find pending Change Sets whose exact candidate would contain the named Commit.
+    Exposure {
+        repository: uuid::Uuid,
+        #[arg(long)]
+        contains: ravel::object::ObjectId,
+        /// Also report ancestry of this named fix, without inferring behavior.
+        #[arg(long)]
+        fix: Option<ravel::object::ObjectId>,
+        #[arg(long)]
+        before: Option<uuid::Uuid>,
+        #[arg(long, default_value_t = 128)]
+        scan: usize,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
     /// Validate structure, source pins and object closure; does not run CI.
     Validate {
         change_set: String,
@@ -439,6 +454,58 @@ pub(super) fn run(
                 out,
                 &p.create_change_set(name, description, base, &choices)?,
             )
+        }
+        ChangeSetCommand::Exposure {
+            repository,
+            contains,
+            fix,
+            before,
+            scan,
+            limit,
+        } => {
+            let page = p.change_set_exposure(ravel::project_history::ChangeSetExposureQuery {
+                repository: *repository,
+                target: *contains,
+                fix: *fix,
+                before: *before,
+                scan: *scan,
+                limit: *limit,
+            })?;
+            if cli.json {
+                writeln!(out, "{}", json!({"schema":1,"change_set_exposure":page}))
+            } else {
+                for hit in page.matches {
+                    writeln!(
+                        out,
+                        "{} {:?}: {} matching pin(s)",
+                        ravel::io::terminal_text(&hit.name),
+                        hit.phase,
+                        hit.pins.len()
+                    )?;
+                    for pin in hit.pins {
+                        writeln!(
+                            out,
+                            "  {} ({}) at {}{}",
+                            pin.component,
+                            pin.source,
+                            pin.commit,
+                            match pin.contains_named_fix {
+                                Some(true) => " also contains the named fix",
+                                Some(false) => " does not contain the named fix",
+                                None => "",
+                            }
+                        )?;
+                    }
+                }
+                if let Some(next) = page.next_before {
+                    writeln!(out, "Continue with --before {next}.")?;
+                }
+                writeln!(
+                    out,
+                    "Scanned {} pending Change Sets. No refs or proposals changed.",
+                    page.scanned
+                )
+            }
         }
         ChangeSetCommand::Evidence {
             change_set,

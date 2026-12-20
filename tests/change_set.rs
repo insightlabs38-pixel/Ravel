@@ -755,3 +755,182 @@ outputs=['result']
     }
     assert_eq!(p.change_set("topic").unwrap().phase, SetPhase::Draft);
 }
+
+#[test]
+fn exposure_pages_prepared_candidates_and_inherited_draft_pins_without_mutation() {
+    use ravel::{change_sets::ChangeSelection, snapshots::SnapshotSelector};
+    let tmp = tempfile::tempdir().unwrap();
+    let main = "main".parse().unwrap();
+    let who = Identity {
+        name: b"A".to_vec(),
+        email: b"a@example.test".to_vec(),
+        seconds: 1,
+        offset_minutes: 0,
+    };
+    let make = |name| {
+        let root = tmp.path().join(name);
+        fs::create_dir(&root).unwrap();
+        let repo = Repository::initialize(&root).unwrap();
+        fs::write(root.join("file"), b"initial").unwrap();
+        repo.stage_files(vec!["file".parse().unwrap()]).unwrap();
+        repo.commit_staged(&main, who.clone(), b"initial".to_vec())
+            .unwrap();
+        repo
+    };
+    let app = make("app");
+    let dep = make("dep");
+    let root = tmp.path().join("project");
+    fs::create_dir(&root).unwrap();
+    let project = Project::initialize(&root, "exposure").unwrap();
+    for (name, repo) in [("app", &app), ("dep", &dep)] {
+        project
+            .add_component(
+                repo,
+                ComponentSpec {
+                    name: name.into(),
+                    mount: name.into(),
+                    role: "source".into(),
+                    requires: vec![],
+                },
+            )
+            .unwrap();
+    }
+    let initial = project
+        .prepare_snapshot(&main, None, &BTreeMap::new())
+        .unwrap();
+    let safe = project.resume_snapshot(initial.operation).unwrap().id;
+    let revise = |repo: &Repository, name: &str, bytes: &[u8]| {
+        let change = repo
+            .create_change(name, "selected change", &Revision::Current)
+            .unwrap();
+        fs::write(repo.info().root.join("file"), bytes).unwrap();
+        repo.revise_change(
+            name,
+            RevisionCapture {
+                expected: change.current.id,
+                include: vec!["file".parse().unwrap()],
+                remove: vec![],
+                author: who.clone(),
+                message: "proposal".into(),
+            },
+        )
+        .unwrap()
+    };
+    let dep_edit = revise(&dep, "edit", b"unrelated edit");
+    let set = |set_name: &str, base, component: &str, selector: &str, revision| {
+        project
+            .create_change_set(
+                set_name,
+                "exact selection",
+                &SnapshotSelector::Id(base),
+                &BTreeMap::from([(
+                    component.into(),
+                    ChangeSelection {
+                        change: selector.into(),
+                        revision: Some(revision),
+                    },
+                )]),
+            )
+            .unwrap()
+    };
+    let clean = set("clean-draft", safe, "dep", "edit", dep_edit.id);
+    fs::write(app.info().root.join("file"), b"fault").unwrap();
+    app.stage_files(vec!["file".parse().unwrap()]).unwrap();
+    let fault = app
+        .commit_staged(&main, who.clone(), b"fault".to_vec())
+        .unwrap();
+    let updated = project
+        .prepare_snapshot(
+            &main,
+            Some(safe),
+            &BTreeMap::from([("app".to_owned(), Revision::Commit(fault))]),
+        )
+        .unwrap();
+    let at_fault = project.resume_snapshot(updated.operation).unwrap().id;
+    let inherited = set("inherited-fault", at_fault, "dep", "edit", dep_edit.id);
+    let fix = revise(&app, "repair", b"fixed");
+    let repair = set("repair-proposal", at_fault, "app", "repair", fix.id);
+    let proposal = project
+        .prepare_change_set("repair-proposal", &main)
+        .unwrap();
+    let before_count = project.snapshot_intents(100).unwrap().len();
+    let request = |cursor: Option<&str>| {
+        let repo = app.info().id.to_string();
+        let fault = fault.to_string();
+        let fix = fix.proposed.to_string();
+        let mut args = vec![
+            "project",
+            "change-set",
+            "exposure",
+            &repo,
+            "--contains",
+            &fault,
+            "--fix",
+            &fix,
+            "--scan",
+            "1",
+            "--limit",
+            "1",
+        ];
+        if let Some(id) = cursor {
+            args.extend(["--before", id]);
+        }
+        cli(&root, &args, true)["change_set_exposure"].clone()
+    };
+    let p1 = request(None);
+    let repaired = &p1["matches"][0];
+    assert_eq!(repaired["id"], repair.id.to_string());
+    assert_eq!(
+        repaired["prepared_snapshot"],
+        proposal.snapshot.id.to_string()
+    );
+    assert_eq!(repaired["pins"][0]["commit"], fix.proposed.to_string());
+    assert_eq!(repaired["pins"][0]["source"], "prepared");
+    assert_eq!(repaired["pins"][0]["contains_named_fix"], true);
+    assert_eq!(p1["next_before"], repair.id.to_string());
+    let p2 = request(Some(p1["next_before"].as_str().unwrap()));
+    assert_eq!(p2["matches"][0]["id"], inherited.id.to_string());
+    assert_eq!(p2["matches"][0]["pins"][0]["commit"], fault.to_string());
+    assert_eq!(p2["matches"][0]["pins"][0]["contains_named_fix"], false);
+    assert_eq!(p2["matches"][0]["pins"][0]["source"], "draft_inherited");
+    assert_eq!(p2["next_before"], inherited.id.to_string());
+    let p3 = request(Some(p2["next_before"].as_str().unwrap()));
+    assert_eq!(p3["matches"], serde_json::json!([]));
+    assert_eq!(p3["scanned"], 1);
+    assert!(p3["next_before"].is_null());
+    assert_eq!(
+        project.change_set(&clean.id.to_string()).unwrap().phase,
+        ravel::change_sets::SetPhase::Draft
+    );
+    assert_eq!(project.snapshot_ref(&main).unwrap(), Some(at_fault));
+    let invalid_fix = "0".repeat(64);
+    cli(
+        &root,
+        &[
+            "project",
+            "change-set",
+            "exposure",
+            &app.info().id.to_string(),
+            "--contains",
+            &fault.to_string(),
+            "--fix",
+            &invalid_fix,
+        ],
+        false,
+    );
+    cli(
+        &root,
+        &[
+            "project",
+            "change-set",
+            "exposure",
+            &app.info().id.to_string(),
+            "--contains",
+            &fault.to_string(),
+            "--before",
+            &uuid::Uuid::new_v4().to_string(),
+        ],
+        false,
+    );
+    assert_eq!(project.snapshot_intents(100).unwrap().len(), before_count);
+}

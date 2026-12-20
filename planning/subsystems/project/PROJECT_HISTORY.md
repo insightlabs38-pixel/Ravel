@@ -194,3 +194,10 @@ all 4,203 Snapshots and included a real native ancestor rather than only the
 pinned tip. The release fixture found a later recorded rollout containing
 the earlier Commit, while exact-pin lookup continued to find only the
 earlier retained generation.
+
+`project change-set exposure REPOSITORY_UUID --contains COMMIT` pages pending
+Change Sets by exact native ancestry. Drafts include unchanged pins inherited
+from their base as well as selected revisions; prepared Sets use the exact
+Snapshot intent. Optional `--fix COMMIT` reports whether each matching pin
+contains the named fix, not whether the behavior is repaired. The Project and
+its published refs, proposals and runtime are unchanged.

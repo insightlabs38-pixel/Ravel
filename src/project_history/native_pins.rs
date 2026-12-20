@@ -63,31 +63,80 @@ impl<'a> PinAncestry<'a> {
         }
     }
 
+    pub(super) fn verify_bound_targets(
+        &mut self,
+        repository: Uuid,
+        target: ObjectId,
+        fix: Option<ObjectId>,
+    ) -> io::Result<()> {
+        let (&component, _) = self
+            .bindings
+            .iter()
+            .find(|(_, (bound, _))| *bound == repository)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "native repository is not bound in this Project",
+                )
+            })?;
+        let repo = match self.repos.entry((component, repository)) {
+            Entry::Occupied(repo) => repo.into_mut(),
+            Entry::Vacant(repo) => {
+                repo.insert(bound_repository(self.bindings, component, repository)?)
+            }
+        };
+        load_commit(repo, target)?;
+        if let Some(fix) = fix {
+            load_commit(repo, fix)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn contains(
         &mut self,
         pin: Pin,
         wanted: ObjectId,
         budget: usize,
     ) -> io::Result<(bool, usize)> {
-        let owner = (pin.component, pin.repository);
-        let repo = match self.repos.entry(owner) {
-            Entry::Occupied(repo) => repo.into_mut(),
-            Entry::Vacant(repo) => repo.insert(bound_repository(
-                self.bindings,
-                pin.component,
-                pin.repository,
-            )?),
-        };
-        let verified = self.proofs.entry((owner, wanted)).or_default();
-        let mut work = Work { left: budget };
-        let exact = search(repo, pin.commit, wanted, verified, &mut work)?;
-        if exact.tree != pin.tree {
+        let (resolved, contains, work) =
+            self.contains_commit(pin.component, pin.repository, pin.commit, wanted, budget)?;
+        if resolved.tree != pin.tree {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "native Commit Tree does not match the published component pin",
             ));
         }
-        Ok((exact.contains, budget - work.left))
+        Ok((contains, work))
+    }
+
+    pub(super) fn contains_commit(
+        &mut self,
+        component: Uuid,
+        repository: Uuid,
+        commit: ObjectId,
+        wanted: ObjectId,
+        budget: usize,
+    ) -> io::Result<(Pin, bool, usize)> {
+        let owner = (component, repository);
+        let repo = match self.repos.entry(owner) {
+            Entry::Occupied(repo) => repo.into_mut(),
+            Entry::Vacant(repo) => {
+                repo.insert(bound_repository(self.bindings, component, repository)?)
+            }
+        };
+        let verified = self.proofs.entry((owner, wanted)).or_default();
+        let mut work = Work { left: budget };
+        let exact = search(repo, commit, wanted, verified, &mut work)?;
+        Ok((
+            Pin {
+                component,
+                repository,
+                commit,
+                tree: exact.tree,
+            },
+            exact.contains,
+            budget - work.left,
+        ))
     }
 }
 

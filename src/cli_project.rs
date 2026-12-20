@@ -747,7 +747,9 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
         );
     }
     if let ProjectCommand::ChangeSet {
-        command: command @ crate::cli_change_set::ChangeSetCommand::Evidence { .. },
+        command:
+            command @ (crate::cli_change_set::ChangeSetCommand::Evidence { .. }
+            | crate::cli_change_set::ChangeSetCommand::Exposure { .. }),
     } = command
     {
         let root = Roots::discover_project(&at)?

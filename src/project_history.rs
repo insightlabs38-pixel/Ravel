@@ -10,6 +10,10 @@ pub use release_pins::{
     RolloutChangeSetPage, RolloutChangeSetQuery, RolloutPinMatch, RolloutPinPage, RolloutPinQuery,
 };
 mod native_pins;
+mod pending_exposure;
+pub use pending_exposure::{
+    ChangeSetExposurePage, ChangeSetExposureQuery, ExposedChangeSet, ExposedPin,
+};
 mod sets;
 pub use sets::{SnapshotSetResult, SnapshotSetRow};
 
