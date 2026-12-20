@@ -22,6 +22,9 @@ pub(super) enum PatchCommand {
         /// Maximum decoded replacement Blob bytes; defaults to 2 GiB.
         #[arg(long)]
         payload_byte_budget: Option<u64>,
+        /// Include full explicit file/directory changes at selected roots.
+        #[arg(long)]
+        topology: bool,
         /// Wrap the same verified patch in one bounded compressed frame.
         #[arg(long)]
         compact: bool,
@@ -129,6 +132,7 @@ pub(super) fn run(cli: &crate::Cli, command: &PatchCommand) -> io::Result<()> {
             compact,
             paths,
             payload_byte_budget,
+            topology,
         } => {
             let repo = crate::repository_at(cli)?;
             let result = repo.write_patch_with_options(
@@ -138,6 +142,7 @@ pub(super) fn run(cli: &crate::Cli, command: &PatchCommand) -> io::Result<()> {
                 ravel::patch::PatchWriteOptions {
                     paths,
                     compact: *compact,
+                    topology: *topology,
                     payload_byte_budget: *payload_byte_budget,
                 },
             )?;

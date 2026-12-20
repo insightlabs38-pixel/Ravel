@@ -10,7 +10,7 @@ use crate::{
     refs::read_branch,
     repository::{Repository, database, sql_error},
     selector::{Revision, resolve},
-    transition::{Files, Transition, between},
+    transition::{Files, Transition, between, patch_between},
     workspace::active_branch,
 };
 use rusqlite::{TransactionBehavior, params};
@@ -71,15 +71,27 @@ struct Row {
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+struct TreeBefore {
+    path: String,
+    tree: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct Header {
     from: String,
     to: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    topology: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tree_preimages: Vec<TreeBefore>,
     rows: Vec<Row>,
 }
 
 struct Changes {
     edits: Vec<Edit>,
     bodies: BTreeMap<ObjectId, Kind>,
+    trees: BTreeMap<RepoPath, ObjectId>,
 }
 
 impl Header {
@@ -118,7 +130,30 @@ impl Header {
                 bodies.remove(id);
             }
         }
-        Ok(Changes { edits, bodies })
+        let mut trees = BTreeMap::new();
+        let mut last = None;
+        for proof in &self.tree_preimages {
+            if !self.topology || last.is_some_and(|prev: &str| prev >= proof.path.as_str()) {
+                return invalid("patch Tree preimages are not canonical");
+            }
+            last = Some(proof.path.as_str());
+            let path = proof.path.parse::<RepoPath>().map_err(io::Error::other)?;
+            let pos = edits
+                .binary_search_by(|(current, _, _)| current.cmp(&path))
+                .map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidData, "Tree preimage has no patch row")
+                })?;
+            if !matches!(edits[pos], (_, None, Some(_))) {
+                return invalid("a Tree preimage must bind an added leaf");
+            }
+            require_removals(&edits, &path)?;
+            trees.insert(path, proof.tree.parse().map_err(io::Error::other)?);
+        }
+        Ok(Changes {
+            edits,
+            bodies,
+            trees,
+        })
     }
 }
 
@@ -126,6 +161,8 @@ impl Header {
 #[serde(deny_unknown_fields)]
 pub struct PatchReceipt {
     pub id: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub topology: bool,
     pub source_from: String,
     pub source_to: String,
     pub paths: usize,
@@ -144,6 +181,7 @@ pub struct StagedPatch {
 pub struct PatchWriteOptions<'a> {
     pub paths: &'a [RepoPath],
     pub compact: bool,
+    pub topology: bool,
     pub payload_byte_budget: Option<u64>,
 }
 
@@ -163,7 +201,7 @@ impl Repository {
         target: &Revision,
         into: &Path,
     ) -> io::Result<PatchReceipt> {
-        self.write_patch_wrapped(base, target, into, false, None, None)
+        self.write_patch_with_options(base, target, into, PatchWriteOptions::default())
     }
 
     /// Wrap the unchanged logical patch in one bounded Zstd transport frame.
@@ -173,7 +211,15 @@ impl Repository {
         target: &Revision,
         into: &Path,
     ) -> io::Result<PatchReceipt> {
-        self.write_patch_wrapped(base, target, into, true, None, None)
+        self.write_patch_with_options(
+            base,
+            target,
+            into,
+            PatchWriteOptions {
+                compact: true,
+                ..Default::default()
+            },
+        )
     }
 
     /// Export only exact file changes under the requested literal path roots.
@@ -186,8 +232,19 @@ impl Repository {
         paths: &[RepoPath],
         compressed: bool,
     ) -> io::Result<PatchReceipt> {
-        let scope = PathScope::new(paths, "patch needs 1–32 literal selected paths")?;
-        self.write_patch_wrapped(base, target, into, compressed, Some(&scope), None)
+        if paths.is_empty() {
+            return invalid("patch needs 1–32 literal selected paths");
+        }
+        self.write_patch_with_options(
+            base,
+            target,
+            into,
+            PatchWriteOptions {
+                paths,
+                compact: compressed,
+                ..Default::default()
+            },
+        )
     }
 
     /// Write a patch with caller-selected payload bytes. Raw and compact
@@ -202,14 +259,7 @@ impl Repository {
         let scope = (!options.paths.is_empty())
             .then(|| PathScope::new(options.paths, "patch needs 1–32 literal selected paths"))
             .transpose()?;
-        self.write_patch_wrapped(
-            base,
-            target,
-            into,
-            options.compact,
-            scope.as_ref(),
-            options.payload_byte_budget,
-        )
+        self.write_patch_wrapped(base, target, into, scope.as_ref(), options)
     }
 
     fn write_patch_wrapped(
@@ -217,9 +267,8 @@ impl Repository {
         base: &Revision,
         target: &Revision,
         into: &Path,
-        compressed: bool,
         scope: Option<&PathScope>,
-        payload_budget: Option<u64>,
+        options: PatchWriteOptions<'_>,
     ) -> io::Result<PatchReceipt> {
         require_new_patch(into)?;
         let (base, target) = (
@@ -235,7 +284,7 @@ impl Repository {
             (self.tree_files(Some(base))?, self.tree_files(Some(target))?)
         };
         let mut rows = Vec::new();
-        for (path, change) in between(&before, &after)? {
+        for (path, change) in patch_between(&before, &after, options.topology)? {
             if rows.len() >= MAX_PATHS {
                 return invalid("native patch exceeds its path count limit");
             }
@@ -250,12 +299,39 @@ impl Repository {
                 after: after.map(NodeRecord::new),
             });
         }
+        let mut tree_preimages = Vec::new();
+        if options.topology {
+            let root = crate::history::load_commit(self, base)?.root;
+            let target_root = crate::history::load_commit(self, target)?.root;
+            let mut checked = BTreeSet::new();
+            for row in &rows {
+                let path: RepoPath = row.path.parse().map_err(io::Error::other)?;
+                if row.before.is_none() {
+                    if let Some((Mode::Directory, tree)) =
+                        crate::restore::tree_entry(self, root, &path)?
+                    {
+                        tree_preimages.push(TreeBefore {
+                            path: row.path.clone(),
+                            tree: tree.to_string(),
+                        });
+                    }
+                } else if row.after.is_none() {
+                    if let Some((Mode::Directory, tree)) =
+                        crate::restore::tree_entry(self, target_root, &path)?
+                    {
+                        verify_ordinary_expansion(self, tree, &mut checked)?;
+                    }
+                }
+            }
+        }
         let header = Header {
             from: base.to_string(),
             to: target.to_string(),
+            topology: options.topology,
+            tree_preimages,
             rows,
         };
-        self.publish_patch_header(header, into, compressed, payload_budget)
+        self.publish_patch_header(header, into, options.compact, options.payload_byte_budget)
     }
 
     fn publish_patch_header(
@@ -369,7 +445,7 @@ impl Repository {
         let mut reader = native_input(input, None)?;
         let header = read_header(&mut reader)?;
         let changes = header.changes()?;
-        preimages::check(self, expect, &changes.edits)?;
+        self.check_patch_preimages(expect, &changes, !header.topology, header.topology)?;
         self.verify_patch_preimage_bodies(&changes)?;
         let (total, checksum) = verify_patch_bodies(&changes, &mut reader, None)?;
         check_patch_id(Some(expected_patch), checksum)?;
@@ -378,6 +454,39 @@ impl Repository {
             destination: expect.to_string(),
             staged: false,
         })
+    }
+
+    fn check_patch_preimages(
+        &self,
+        head: ObjectId,
+        changes: &Changes,
+        selected_only: bool,
+        topology: bool,
+    ) -> io::Result<()> {
+        if topology && selected_only {
+            return invalid("structural patches require complete recipient path verification");
+        }
+        if selected_only {
+            return preimages::check(self, head, &changes.edits);
+        }
+        let files = self.tree_files(Some(head))?;
+        validate_preimages(&files, &changes.edits, topology)?;
+        if topology {
+            let root = crate::history::load_commit(self, head)?.root;
+            for (path, _, _) in changes.edits.iter().filter(|(_, old, _)| old.is_none()) {
+                let actual = crate::restore::tree_entry(self, root, path)?;
+                match actual {
+                    Some((Mode::Directory, tree)) if changes.trees.get(path) == Some(&tree) => {}
+                    None if !changes.trees.contains_key(path) => {}
+                    _ => {
+                        return invalid(
+                            "structural patch directory differs from its exact preimage",
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn verify_patch_preimage_bodies(&self, changes: &Changes) -> io::Result<()> {
@@ -420,12 +529,7 @@ impl Repository {
             return invalid("commit or unstage existing changes before staging a patch");
         }
         read.commit().map_err(sql_error)?;
-        if selected_only {
-            preimages::check(self, head, &changes.edits)?;
-        } else {
-            let files = self.tree_files(Some(head))?;
-            validate_preimages(&files, &changes.edits)?;
-        }
+        self.check_patch_preimages(head, &changes, selected_only, header.topology)?;
         self.verify_patch_preimage_bodies(&changes)?;
         if check_only {
             let (total, checksum) = verify_patch_bodies(&changes, &mut reader, budget)?;
@@ -613,7 +717,46 @@ fn validate_destination(
     Ok(())
 }
 
-fn validate_preimages(current: &Files, edits: &[Edit]) -> io::Result<()> {
+fn verify_ordinary_expansion(
+    repo: &Repository,
+    root: ObjectId,
+    seen: &mut BTreeSet<ObjectId>,
+) -> io::Result<()> {
+    let mut pending = vec![root];
+    while let Some(id) = pending.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let crate::format::MetadataObject::Tree(entries) =
+            repo.pool().get_metadata(id, Kind::Tree)?
+        else {
+            return invalid("structural patch target does not contain its expected Tree");
+        };
+        if entries.is_empty() {
+            return invalid("native patch expansion cannot represent an empty target directory");
+        }
+        pending.extend(
+            entries
+                .into_iter()
+                .filter(|entry| entry.mode == Mode::Directory)
+                .map(|entry| entry.child),
+        );
+    }
+    Ok(())
+}
+
+fn require_removals(edits: &[Edit], path: &RepoPath) -> io::Result<()> {
+    let prefix = format!("{}/", path.as_str());
+    let first = edits.partition_point(|(candidate, _, _)| candidate.as_str() < prefix.as_str());
+    if !edits.get(first).is_some_and(|(candidate, before, after)| {
+        candidate.as_str().starts_with(&prefix) && before.is_some() && after.is_none()
+    }) {
+        return invalid("structural patch collapse requires explicit descendant removals");
+    }
+    Ok(())
+}
+
+fn validate_preimages(current: &Files, edits: &[Edit], topology: bool) -> io::Result<()> {
     let mut next = current.clone();
     for (path, before, after) in edits {
         if current.get(path).copied() != *before {
@@ -631,7 +774,7 @@ fn validate_preimages(current: &Files, edits: &[Edit]) -> io::Result<()> {
             next.remove(path);
         }
     }
-    between(current, &next)?;
+    patch_between(current, &next, topology)?;
     Ok(())
 }
 
@@ -659,6 +802,7 @@ fn read_header(input: &mut impl Read) -> io::Result<Header> {
 fn receipt(header: Header, changes: &Changes, bytes: u64, checksum: blake3::Hash) -> PatchReceipt {
     PatchReceipt {
         id: checksum.to_hex().to_string(),
+        topology: header.topology,
         source_from: header.from,
         source_to: header.to,
         paths: changes.edits.len(),
@@ -750,6 +894,23 @@ mod tests {
         assert!(index::removals(&db).unwrap().is_empty());
         assert_eq!(fs::read(target.join("old")).unwrap(), b"exact old file");
         assert!(!target.join("new").exists());
+        // A verified immutable body can survive a cut without an index
+        // reference or a private staging directory.
+        assert!(
+            receiver
+                .pool()
+                .verify_blob(crate::object::blob_id(b"checked replacement file"))
+                .is_ok()
+        );
+        assert!(
+            !std::fs::read_dir(receiver.pool().root())
+                .unwrap()
+                .flatten()
+                .any(|entry| entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".patch-ready-"))
+        );
 
         receiver
             .stage_patch(&file, &Revision::Commit(before), false)
@@ -836,6 +997,8 @@ mod wide_budget_tests {
         let header = Header {
             from: base.to_string(),
             to: crate::object::blob_id(b"test immutable target identity").to_string(),
+            topology: false,
+            tree_preimages: vec![],
             rows: vec![Row {
                 path: "huge".into(),
                 before: None,

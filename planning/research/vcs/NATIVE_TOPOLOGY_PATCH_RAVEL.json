@@ -1,0 +1,25 @@
+{
+  "git_revision": "8f9351f43523a2488f304ee66bd23d594efbc5571e0e5b07075b5e63226efd99",
+  "expanded_patch": {
+    "bodies": 2,
+    "id": "bfa28b6b5fbba74c977a6bb8559b1648982d49aaa27886387a9bace270d79db8",
+    "paths": 3,
+    "payload_bytes": 57,
+    "source_from": "133476e6f4bb7cf74786ad84682ffd6e22d2bc15d52e8520019dfdcdff94d7f6",
+    "source_to": "bc5610e44aa4225fe05f1d3ece1f0e7d2361a2f7c30ea31240a9a85a4cca92ef",
+    "topology": true
+  },
+  "collapsed_patch": {
+    "bodies": 1,
+    "id": "f92c43c75c2ea31adf201f46adb77b15994ffb8e0c4941a236ccb8dd5b4c0ca7",
+    "paths": 3,
+    "payload_bytes": 1333,
+    "source_from": "bc5610e44aa4225fe05f1d3ece1f0e7d2361a2f7c30ea31240a9a85a4cca92ef",
+    "source_to": "133476e6f4bb7cf74786ad84682ffd6e22d2bc15d52e8520019dfdcdff94d7f6",
+    "topology": true
+  },
+  "exact_selected_bytes_both_directions": true,
+  "original_owner_offline": true,
+  "unrelated_commit_and_dirty_work_retained": true,
+  "working_path_unchanged": true
+}

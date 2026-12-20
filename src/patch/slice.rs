@@ -308,6 +308,8 @@ impl Repository {
             Header {
                 from: base.to_string(),
                 to: target.to_string(),
+                topology: false,
+                tree_preimages: vec![],
                 rows,
             },
             destination,

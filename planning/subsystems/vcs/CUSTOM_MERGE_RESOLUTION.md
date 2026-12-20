@@ -107,3 +107,26 @@ hard links fall back to copying. The strong stage-tip and index guard is
 unchanged. The wide fixture now checks and stages the admitted payload
 without creating a working file; a separate same-volume test confirms the
 private and receiving record have the same inode on Unix.
+
+### Transfer an explicit file/directory change
+
+Use `patch create --topology --path ROOT` if an ordinary file becomes a
+directory of ordinary files, or a directory collapses into one file.
+Choose the whole affected literal root. The patch records each changed
+path; a collapse also pins the complete old Tree. That means an independent
+recipient addition, even an otherwise invisible empty directory, cannot
+be discarded. Expansions containing an empty target directory are refused
+because the file-based index cannot represent them. Older patch readers
+reject the opt-in header rather than silently applying it.
+
+Stage with the ordinary complete recipient preimage check: structural
+patches do not use `--selected-only`. Both stage and commit leave the
+working path untouched, including on Windows. Materialize into a fresh
+directory to see the new shape; this is not support for in-place Windows
+topology changes.
+
+The [real Ravel holdout](../../research/vcs/NATIVE_TOPOLOGY_PATCH_RAVEL.json)
+replayed both directions after its sender went offline and kept an independent
+recipient commit and dirty working files. The focused test rejects a
+different exact Tree at the collapse site; the process-cut test checks that
+a verified body never implies that the index transaction committed.

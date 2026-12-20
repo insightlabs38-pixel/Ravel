@@ -23,6 +23,16 @@ pub fn between(old: &Files, new: &Files) -> io::Result<Vec<(RepoPath, Transition
     between_inner(old, new, false)
 }
 
+/// An immutable stage/commit transition has no platform-specific working
+/// file replacement. Each collapsed or expanded path still needs explicit rows.
+pub(crate) fn patch_between(
+    old: &Files,
+    new: &Files,
+    topology: bool,
+) -> io::Result<Vec<(RepoPath, Transition)>> {
+    between_inner(old, new, topology)
+}
+
 pub(crate) fn checkout_between(
     old: &Files,
     new: &Files,

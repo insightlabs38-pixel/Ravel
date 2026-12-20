@@ -1140,3 +1140,181 @@ fn native_patch_payload_admission_is_exact_for_create_check_and_stage() {
     );
     assert_eq!(target.staged_entries().unwrap().len(), 1);
 }
+
+#[test]
+fn structural_patch_replays_both_shapes_and_refuses_an_independent_directory_change() {
+    use ravel::format::{Commit, MetadataObject, Mode, TreeEntry};
+    let family = tempfile::tempdir().unwrap();
+    let root = family.path();
+    let main = "main".parse().unwrap();
+    let tree = |repo: &Repository, rows: Vec<TreeEntry>| {
+        repo.pool()
+            .put_metadata(&MetadataObject::Tree(rows))
+            .unwrap()
+    };
+    let entry = |name: &str, mode, child| TreeEntry {
+        name: name.as_bytes().to_vec(),
+        mode,
+        child,
+    };
+    let fixture = |name: &str, shape: &str| {
+        let path = root.join(name);
+        fs::create_dir(&path).unwrap();
+        let repo = Repository::initialize(&path).unwrap();
+        let bytes = b"stored ordinary parent";
+        let file = repo
+            .pool()
+            .put_blob(&bytes[..], bytes.len() as u64)
+            .unwrap();
+        let child_bytes = b"stored child content";
+        let child = repo
+            .pool()
+            .put_blob(&child_bytes[..], child_bytes.len() as u64)
+            .unwrap();
+        let old_empty = tree(&repo, vec![]);
+        let children = tree(&repo, vec![entry("file", Mode::File, child)]);
+        let changed = tree(
+            &repo,
+            vec![
+                entry("extra-empty-directory", Mode::Directory, old_empty),
+                entry("file", Mode::File, child),
+            ],
+        );
+        let commit = |mode, id, parents, message: &[u8]| {
+            let root = tree(&repo, vec![entry("slot", mode, id)]);
+            repo.pool()
+                .put_metadata(&MetadataObject::Commit(Commit {
+                    git_witness: None,
+                    root,
+                    parents,
+                    author: who(),
+                    committer: who(),
+                    message: message.to_vec(),
+                }))
+                .unwrap()
+        };
+        let before = commit(Mode::File, file, vec![], b"file shape");
+        let after = commit(Mode::Directory, children, vec![before], b"directory shape");
+        let independent = commit(
+            Mode::Directory,
+            changed,
+            vec![before],
+            b"independent empty directory changed",
+        );
+        let pin = match shape {
+            "file" => before,
+            "directory" => after,
+            _ => independent,
+        };
+        assert_eq!(
+            repo.compare_and_set_branch(&main, None, pin).unwrap(),
+            ravel::refs::RefUpdate::Applied
+        );
+        if shape == "file" {
+            fs::write(path.join("slot"), bytes).unwrap();
+        } else {
+            fs::create_dir(path.join("slot")).unwrap();
+            fs::write(path.join("slot/file"), child_bytes).unwrap();
+        }
+        (path, repo, before, after, independent)
+    };
+    let (owner, source, file, dir, _) = fixture("owner", "file");
+    let (expansion, target_expand, _, _, _) = fixture("expand", "file");
+    let (collapse, target_collapse, _, _, _) = fixture("collapse", "directory");
+    let (conflict, target_conflict, _, _, other) = fixture("conflict", "independent");
+    let expand = root.join("expand.rvp");
+    let contract = root.join("collapse.rvp");
+    let create = |from: ObjectId, to: ObjectId, receiver: &Path, topology: bool| {
+        let f = from.to_string();
+        let t = to.to_string();
+        let mut flags = vec![
+            "patch",
+            "create",
+            "--from",
+            &f,
+            "--to",
+            &t,
+            "--path",
+            "slot",
+            "--into",
+            receiver.to_str().unwrap(),
+            "--compact",
+        ];
+        if topology {
+            flags.push("--topology");
+        }
+        cli(&owner, &flags)
+    };
+    assert!(!create(file, dir, &expand, false).status.success() && !expand.exists());
+    assert_eq!(
+        json(create(file, dir, &expand, true))["patch"]["topology"],
+        true
+    );
+    assert_eq!(
+        json(create(dir, file, &contract, true))["patch"]["paths"],
+        2
+    );
+    drop(source);
+    fs::rename(&owner, root.join("source-offline")).unwrap();
+    let selected_only = cli(
+        &expansion,
+        &[
+            "patch",
+            "stage",
+            expand.to_str().unwrap(),
+            "--expect",
+            &file.to_string(),
+            "--selected-only",
+            "--check",
+        ],
+    );
+    assert!(!selected_only.status.success());
+    let refused = cli(
+        &conflict,
+        &[
+            "patch",
+            "stage",
+            contract.to_str().unwrap(),
+            "--expect",
+            &other.to_string(),
+        ],
+    );
+    assert!(!refused.status.success(), "{refused:?}");
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("exact preimage"));
+    assert!(target_conflict.staged_entries().unwrap().is_empty());
+    assert_eq!(target_conflict.read_branch(&main).unwrap(), Some(other));
+    target_expand
+        .stage_patch(&expand, &Revision::Commit(file), false)
+        .unwrap();
+    target_collapse
+        .stage_patch(&contract, &Revision::Commit(dir), false)
+        .unwrap();
+    let first = target_expand
+        .commit_staged(&main, who(), b"adopt expanded structure".to_vec())
+        .unwrap();
+    let second = target_collapse
+        .commit_staged(&main, who(), b"adopt collapsed structure".to_vec())
+        .unwrap();
+    assert_eq!(
+        fs::read(expansion.join("slot")).unwrap(),
+        b"stored ordinary parent"
+    );
+    assert_eq!(
+        fs::read(collapse.join("slot/file")).unwrap(),
+        b"stored child content"
+    );
+    target_expand
+        .materialize(&Revision::Commit(first), &root.join("expanded"))
+        .unwrap();
+    target_collapse
+        .materialize(&Revision::Commit(second), &root.join("collapsed"))
+        .unwrap();
+    assert_eq!(
+        fs::read(root.join("expanded/slot/file")).unwrap(),
+        b"stored child content"
+    );
+    assert_eq!(
+        fs::read(root.join("collapsed/slot")).unwrap(),
+        b"stored ordinary parent"
+    );
+}
