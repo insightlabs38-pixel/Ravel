@@ -1186,7 +1186,10 @@ fn real_s3_component_projection_recovers_selected_small_or_segmented_repo() {
     assert_eq!(packed_projection.repository, projected_asset.repository);
     assert_eq!(packed_projection.objects, projected_asset.objects);
     assert_eq!(packed_projection.object_bytes, projected_asset.object_bytes);
-    assert_eq!(packed_projection.packed_storage.unwrap().pack.entries, 1);
+    assert_eq!(
+        packed_projection.packed_storage.unwrap().pack.entries,
+        asset_repo.verify(true).unwrap().objects.blobs
+    );
     let packed_repo = Repository::open(&packed_assets).unwrap();
     assert_eq!(packed_repo.verify(true).unwrap().objects.commits, 1);
     let packed_files = temp.path().join("packed-files");
@@ -1203,6 +1206,10 @@ fn real_s3_component_projection_recovers_selected_small_or_segmented_repo() {
     verified.read_to_end(&mut resume).unwrap();
     assert_eq!(resume, b"last incomplete part");
     assert!(!packed_files.join("app").exists());
+    assert_eq!(
+        fs::read(packed_files.join("info.txt")).unwrap(),
+        b"small asset descriptor"
+    );
     println!(
         "S3 projected exact native closure: app {} bytes/{app_ms} ms, assets {} bytes/{assets_ms} ms, whole {} bytes",
         projected.object_bytes, projected_asset.object_bytes, whole.object_bytes
