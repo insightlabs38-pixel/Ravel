@@ -17,6 +17,18 @@ impl Limits {
         Self::with_native(MAX_BYTES + MAX_COUNT as u64 * 41 + header as u64 + 128)
     }
 
+    pub(crate) fn with_header_budget(header: usize, budget: u64) -> io::Result<Self> {
+        let native = budget
+            .checked_add(MAX_COUNT as u64 * 41 + header as u64 + 128)
+            .ok_or_else(|| invalid("compact bundle decoded byte budget overflow"))?;
+        // Preserve bounded Zstd expansion headroom as the operator's plan grows.
+        let encoded = native
+            .checked_add(native / 256 + (16 << 20))
+            .filter(|&encoded| encoded <= u64::MAX - PACKED.len() as u64)
+            .ok_or_else(|| invalid("compact bundle encoded byte budget overflow"))?;
+        Ok(Self { native, encoded })
+    }
+
     pub(crate) const fn with_native(native: u64) -> Self {
         Self {
             native,

@@ -20,6 +20,12 @@ const MAX_REFS: usize = 8_192;
 const MAX_HEADER: usize = 4 << 20;
 const COMPACT_LIMITS: compact::Limits = compact::Limits::with_header(MAX_HEADER);
 
+fn compact_limits(budget: Option<u64>) -> io::Result<compact::Limits> {
+    budget.map_or(Ok(COMPACT_LIMITS), |limit| {
+        compact::Limits::with_header_budget(MAX_HEADER, limit)
+    })
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RefKind {
@@ -326,11 +332,11 @@ fn tag_kind(repo: &Repository, name: &str, id: ObjectId) -> io::Result<Kind> {
 
 impl Repository {
     pub fn archive_refs(&self, into: &Path) -> io::Result<RepositoryArchive> {
-        self.archive_refs_with(into, false, None)
+        self.archive_refs_with_budget(into, false, None, None)
     }
 
     pub fn archive_refs_compact(&self, into: &Path) -> io::Result<RepositoryArchive> {
-        self.archive_refs_with(into, true, None)
+        self.archive_refs_with_budget(into, true, None, None)
     }
 
     pub fn archive_selected_refs(
@@ -339,18 +345,25 @@ impl Repository {
         selection: ArchiveRefSelection<'_>,
         compressed: bool,
     ) -> io::Result<RepositoryArchive> {
-        self.archive_refs_with(into, compressed, Some(&selection))
+        self.archive_refs_with_budget(into, compressed, Some(selection), None)
     }
 
-    fn archive_refs_with(
+    pub fn archive_refs_with_budget(
         &self,
         into: &Path,
         compressed: bool,
-        selection: Option<&ArchiveRefSelection<'_>>,
+        selection: Option<ArchiveRefSelection<'_>>,
+        byte_budget: Option<u64>,
     ) -> io::Result<RepositoryArchive> {
-        let header = Header::capture(self, selection)?;
+        let limits = compressed
+            .then(|| compact_limits(byte_budget))
+            .transpose()?;
+        let header = Header::capture(self, selection.as_ref())?;
         let objects = header.closure(self)?;
         let encoded = serde_json::to_vec(&header).map_err(io::Error::other)?;
+        if !(1..=bundle::MAX_COUNT).contains(&objects.len()) {
+            return Err(invalid("bundle object count exceeds bounds"));
+        }
         if encoded.len() > MAX_HEADER {
             return Err(invalid("repository archive header exceeds its byte limit"));
         }
@@ -359,14 +372,14 @@ impl Repository {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
         let mut draft = tempfile::NamedTempFile::new_in(parent)?;
-        let bytes = if compressed {
+        let bytes = if let Some(limits) = limits {
             let mut output = compact::start(draft.as_file_mut())?;
-            let bytes = write_archive_body(self, &objects, &encoded, &mut output)?;
+            let bytes = write_archive_body(self, &objects, &encoded, &mut output, byte_budget)?;
             output.finish()?;
-            compact::check_stored(draft.as_file(), COMPACT_LIMITS)?;
+            compact::check_stored(draft.as_file(), limits)?;
             bytes
         } else {
-            write_archive_body(self, &objects, &encoded, draft.as_file_mut())?
+            write_archive_body(self, &objects, &encoded, draft.as_file_mut(), byte_budget)?
         };
         draft.as_file().sync_all()?;
         draft.persist_noclobber(into).map_err(|error| error.error)?;
@@ -381,6 +394,7 @@ fn write_archive_body(
     objects: &BTreeMap<ObjectId, Kind>,
     header: &[u8],
     sink: &mut impl Write,
+    byte_budget: Option<u64>,
 ) -> io::Result<u64> {
     let mut bytes = 0;
     let checksum = {
@@ -389,7 +403,7 @@ fn write_archive_body(
         writer.write_all(&(header.len() as u32).to_le_bytes())?;
         writer.write_all(header)?;
         writer.write_all(&(objects.len() as u32).to_le_bytes())?;
-        bundle::write_records(repo, objects, &mut writer, &mut bytes)?;
+        bundle::write_records_with_budget(repo, objects, &mut writer, &mut bytes, byte_budget)?;
         writer.hash.finalize()
     };
     sink.write_all(checksum.as_bytes())?;
@@ -397,7 +411,15 @@ fn write_archive_body(
 }
 
 pub fn restore_refs(input: &Path, into: &Path) -> io::Result<RepositoryArchive> {
-    restore_refs_layout(input, into, false, false).map(|result| result.archive)
+    restore_refs_with_budget(input, into, None)
+}
+
+pub fn restore_refs_with_budget(
+    input: &Path,
+    into: &Path,
+    byte_budget: Option<u64>,
+) -> io::Result<RepositoryArchive> {
+    restore_refs_layout(input, into, false, false, byte_budget).map(|result| result.archive)
 }
 
 #[derive(Debug, Serialize)]
@@ -415,13 +437,22 @@ pub fn restore_refs_checkout(
     into: &Path,
     packed: bool,
 ) -> io::Result<CheckedOutRepositoryArchive> {
+    restore_refs_checkout_with_budget(input, into, packed, None)
+}
+
+pub fn restore_refs_checkout_with_budget(
+    input: &Path,
+    into: &Path,
+    packed: bool,
+    byte_budget: Option<u64>,
+) -> io::Result<CheckedOutRepositoryArchive> {
     if !cfg!(any(target_os = "linux", target_os = "macos", windows)) {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "archive checkout requires atomic new-directory publication",
         ));
     }
-    let result = restore_refs_layout(input, into, packed, true)?;
+    let result = restore_refs_layout(input, into, packed, true, byte_budget)?;
     Ok(CheckedOutRepositoryArchive {
         archive: result.archive,
         checkout: result
@@ -433,13 +464,21 @@ pub fn restore_refs_checkout(
 }
 
 pub fn restore_refs_packed(input: &Path, into: &Path) -> io::Result<PackedRepositoryArchive> {
+    restore_refs_packed_with_budget(input, into, None)
+}
+
+pub fn restore_refs_packed_with_budget(
+    input: &Path,
+    into: &Path,
+    byte_budget: Option<u64>,
+) -> io::Result<PackedRepositoryArchive> {
     if !cfg!(any(target_os = "linux", target_os = "macos", windows)) {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "packed restore requires atomic new-directory publication",
         ));
     }
-    let result = restore_refs_layout(input, into, true, false)?;
+    let result = restore_refs_layout(input, into, true, false, byte_budget)?;
     Ok(PackedRepositoryArchive {
         archive: result.archive,
         pack: result
@@ -460,10 +499,11 @@ fn restore_refs_layout(
     into: &Path,
     packed: bool,
     with_checkout: bool,
+    byte_budget: Option<u64>,
 ) -> io::Result<RestoreLayout> {
     let mut reader = HashReader::new(compact::Input::open(
         crate::io::open_regular_nofollow(input)?,
-        COMPACT_LIMITS,
+        compact_limits(byte_budget)?,
     )?);
     let mut magic = [0; MAGIC.len()];
     reader.read_exact(&mut magic)?;
@@ -490,12 +530,23 @@ fn restore_refs_layout(
             let mut checkout = None;
             Repository::initialize_bundle_restore(target, Some(header.repository), |repo| {
                 let (actual, builder) = if packed {
-                    let (records, builder) =
-                        bundle::read_private_packed_records(repo, count, &mut reader, &mut bytes)?;
+                    let (records, builder) = bundle::read_private_packed_records(
+                        repo,
+                        count,
+                        &mut reader,
+                        &mut bytes,
+                        byte_budget,
+                    )?;
                     (records, Some(builder))
                 } else {
                     (
-                        bundle::read_private_records(repo.pool(), count, &mut reader, &mut bytes)?,
+                        bundle::read_private_records_with_budget(
+                            repo.pool(),
+                            count,
+                            &mut reader,
+                            &mut bytes,
+                            byte_budget,
+                        )?,
                         None,
                     )
                 };
@@ -603,12 +654,20 @@ fn validate_roots(db: &Connection, expected: &[NamedRef]) -> io::Result<()> {
 }
 
 pub fn verify_refs(input: &Path, scratch: Option<&Path>) -> io::Result<RepositoryArchive> {
+    verify_refs_with_budget(input, scratch, None)
+}
+
+pub fn verify_refs_with_budget(
+    input: &Path,
+    scratch: Option<&Path>,
+    byte_budget: Option<u64>,
+) -> io::Result<RepositoryArchive> {
     let temp = match scratch {
         Some(path) => tempfile::tempdir_in(path)?,
         None => tempfile::tempdir()?,
     };
     let location = temp.path().join("repository");
-    let receipt = restore_refs(input, &location)?;
+    let receipt = restore_refs_with_budget(input, &location, byte_budget)?;
     let repo = Repository::open(&location)?;
     let actual = Header::capture(&repo, None)?;
     let deep = repo.verify(true)?;
@@ -642,6 +701,79 @@ mod packed_tests {
     use super::*;
     use crate::format::Identity;
     use std::{fs, process::Command};
+
+    #[test]
+    fn named_archive_budgets_are_independent_and_preserve_wire_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        fs::create_dir(&source).unwrap();
+        let repo = Repository::initialize(&source).unwrap();
+        fs::write(source.join("data"), vec![42; 64 << 10]).unwrap();
+        repo.stage_files(vec!["data".parse().unwrap()]).unwrap();
+        repo.commit_staged(
+            &"main".parse().unwrap(),
+            Identity {
+                name: b"Fixture".to_vec(),
+                email: b"fixture@example.test".to_vec(),
+                seconds: 1,
+                offset_minutes: 0,
+            },
+            b"archive budget fixture".to_vec(),
+        )
+        .unwrap();
+
+        for compressed in [false, true] {
+            let path = |label: &str| dir.path().join(format!("{label}-{compressed}"));
+            let before = repo
+                .archive_refs_with_budget(&path("original"), compressed, None, None)
+                .unwrap();
+            let exact = before.payload_bytes;
+            let after = repo
+                .archive_refs_with_budget(&path("same"), compressed, None, Some(exact))
+                .unwrap();
+            assert_eq!(after.payload_bytes, exact);
+            assert_eq!(
+                fs::read(path("original")).unwrap(),
+                fs::read(path("same")).unwrap()
+            );
+            let fail =
+                repo.archive_refs_with_budget(&path("no-write"), compressed, None, Some(exact - 1));
+            assert!(
+                fail.unwrap_err()
+                    .to_string()
+                    .contains("decoded byte budget")
+            );
+            assert!(!path("no-write").exists());
+
+            for packed in [false, true] {
+                let target = path(if packed { "packed" } else { "loose" });
+                let fail =
+                    restore_refs_layout(&path("same"), &target, packed, false, Some(exact - 1));
+                assert!(
+                    fail.err()
+                        .unwrap()
+                        .to_string()
+                        .contains("decoded byte budget")
+                );
+                assert!(!target.exists());
+                let accepted =
+                    restore_refs_layout(&path("same"), &target, packed, false, Some(exact))
+                        .unwrap();
+                assert_eq!(accepted.archive.refs, before.refs);
+                assert_eq!(accepted.archive.payload_bytes, exact);
+            }
+            assert!(
+                verify_refs_with_budget(&path("same"), Some(dir.path()), Some(exact - 1)).is_err()
+            );
+            assert_eq!(
+                verify_refs_with_budget(&path("same"), Some(dir.path()), Some(exact))
+                    .unwrap()
+                    .refs,
+                before.refs
+            );
+        }
+        assert!(compact_limits(Some(u64::MAX)).is_err());
+    }
 
     #[test]
     fn packed_named_cut_child() {

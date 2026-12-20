@@ -58,7 +58,7 @@ pub fn restore_packed(input: &Path, into: &Path) -> io::Result<PackedRestoreRece
             let mut packed = None;
             let repo = Repository::initialize_bundle_restore(target, None, |repo| {
                 let (records, builder) =
-                    read_private_packed_records(repo, count, &mut reader, &mut total)?;
+                    read_private_packed_records(repo, count, &mut reader, &mut total, None)?;
                 finish_archive(reader)?;
                 let attached = builder.publish()?;
                 restore_cut("packed-before-verify");
@@ -276,10 +276,11 @@ pub(crate) fn read_private_packed_records(
     count: usize,
     input: &mut impl Read,
     total: &mut u64,
+    budget: Option<u64>,
 ) -> io::Result<(BTreeMap<ObjectId, Kind>, RestorePack)> {
     let mut builder = repo.pool().begin_private_restore_pack()?;
     let records = repo.pool().populate_provisional(|population| {
-        read_record_inventory(count, input, total, |input, id, kind, len| {
+        read_record_inventory(count, input, total, budget, |input, id, kind, len| {
             if kind == Kind::Blob {
                 builder.push(input, id, len)
             } else {

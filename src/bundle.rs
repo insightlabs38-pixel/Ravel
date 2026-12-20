@@ -31,7 +31,7 @@ pub(crate) use packed_restore::{
 pub use packed_restore::{PackedRestoreReceipt, restore_packed};
 
 const MAGIC: &[u8] = b"RAVEL-BUNDLE\x01";
-const MAX_COUNT: usize = 1_000_000;
+pub(crate) const MAX_COUNT: usize = 1_000_000;
 pub(crate) const MAX_BYTES: u64 = 2 << 30;
 pub(crate) const MAX_METADATA: u64 = 64 << 20;
 
@@ -686,8 +686,18 @@ pub(crate) fn write_records(
     output: &mut impl Write,
     total: &mut u64,
 ) -> io::Result<()> {
+    write_records_with_budget(repo, objects, output, total, None)
+}
+
+pub(crate) fn write_records_with_budget(
+    repo: &Repository,
+    objects: &BTreeMap<ObjectId, Kind>,
+    output: &mut impl Write,
+    total: &mut u64,
+    budget: Option<u64>,
+) -> io::Result<()> {
     for (&id, &kind) in objects {
-        write_record(repo, id, kind, output, total, |_, _| Ok(()))?;
+        write_record_with_budget(repo, id, kind, output, total, budget, |_, _| Ok(()))?;
     }
     Ok(())
 }
@@ -700,8 +710,20 @@ pub(crate) fn write_record<W: Write>(
     total: &mut u64,
     begin: impl FnOnce(u64, &mut W) -> io::Result<()>,
 ) -> io::Result<()> {
+    write_record_with_budget(repo, id, kind, output, total, None, begin)
+}
+
+fn write_record_with_budget<W: Write>(
+    repo: &Repository,
+    id: ObjectId,
+    kind: Kind,
+    output: &mut W,
+    total: &mut u64,
+    budget: Option<u64>,
+    begin: impl FnOnce(u64, &mut W) -> io::Result<()>,
+) -> io::Result<()> {
     let header = |len, output: &mut W| {
-        add_budget(total, len)?;
+        add_archive_budget(total, len, budget)?;
         begin(len, output)?;
         record(output, id, kind, len)
     };
@@ -724,7 +746,7 @@ pub(crate) fn read_records_into(
     reader: &mut impl Read,
     total: &mut u64,
 ) -> io::Result<BTreeMap<ObjectId, Kind>> {
-    read_record_inventory(count, reader, total, |reader, id, kind, len| {
+    read_record_inventory(count, reader, total, None, |reader, id, kind, len| {
         write_bundle_record(into, reader, id, kind, len)
     })
 }
@@ -733,6 +755,7 @@ fn read_record_inventory<R: Read>(
     count: usize,
     reader: &mut R,
     total: &mut u64,
+    budget: Option<u64>,
     mut store: impl FnMut(&mut R, ObjectId, Kind, u64) -> io::Result<()>,
 ) -> io::Result<BTreeMap<ObjectId, Kind>> {
     if count == 0 || count > MAX_COUNT {
@@ -749,7 +772,7 @@ fn read_record_inventory<R: Read>(
         }
         last = Some(id);
         received.insert(id, kind);
-        add_budget(total, len)?;
+        add_archive_budget(total, len, budget)?;
         store(reader, id, kind, len)?;
     }
     Ok(received)
@@ -811,6 +834,16 @@ pub(crate) fn read_private_records(
     reader: &mut impl Read,
     total: &mut u64,
 ) -> io::Result<BTreeMap<ObjectId, Kind>> {
+    read_private_records_with_budget(pool, count, reader, total, None)
+}
+
+pub(crate) fn read_private_records_with_budget(
+    pool: &crate::pool::LoosePool,
+    count: usize,
+    reader: &mut impl Read,
+    total: &mut u64,
+    budget: Option<u64>,
+) -> io::Result<BTreeMap<ObjectId, Kind>> {
     if count == 0 || count > MAX_COUNT {
         return Err(invalid("bundle object count exceeds bounds"));
     }
@@ -818,9 +851,13 @@ pub(crate) fn read_private_records(
         .map_or(0, |n| usize::from(n) - 1)
         .min(4);
     if count < 512 || workers < 2 {
-        return pool.populate_provisional(|p| read_records_into(p, count, reader, total));
+        return pool.populate_provisional(|p| {
+            read_record_inventory(count, reader, total, budget, |reader, id, kind, len| {
+                write_bundle_record(p, reader, id, kind, len)
+            })
+        });
     }
-    read_private_records_parallel(pool, count, reader, total, workers)
+    read_private_records_parallel(pool, count, reader, total, workers, budget)
 }
 
 fn read_private_records_parallel(
@@ -829,6 +866,7 @@ fn read_private_records_parallel(
     reader: &mut impl Read,
     total: &mut u64,
     workers: usize,
+    budget: Option<u64>,
 ) -> io::Result<BTreeMap<ObjectId, Kind>> {
     use std::sync::mpsc::sync_channel;
     const MAX_BUFFERED: u64 = 64 << 10;
@@ -872,7 +910,7 @@ fn read_private_records_parallel(
         }
         let mut position = 0;
         let parsed = pool.collect_private_population(|foreground| {
-            read_record_inventory(count, reader, total, |reader, id, kind, len| {
+            read_record_inventory(count, reader, total, budget, |reader, id, kind, len| {
                 // Wire order groups object IDs by physical shard. Round-robin
                 // actual records rather than serializing on each shard run.
                 let lane = lanes[position].as_ref();
@@ -1034,6 +1072,20 @@ fn add_local_transfer_budget(total: &mut u64, bytes: u64, budget: Option<u64>) -
         .ok_or_else(|| invalid("local transfer byte count overflow"))?;
     if next > budget.unwrap_or(MAX_BYTES) {
         return Err(invalid(local_transfer_budget_message(budget)));
+    }
+    *total = next;
+    Ok(())
+}
+
+fn add_archive_budget(total: &mut u64, bytes: u64, budget: Option<u64>) -> io::Result<()> {
+    let Some(limit) = budget else {
+        return add_budget(total, bytes);
+    };
+    let next = total
+        .checked_add(bytes)
+        .ok_or_else(|| invalid("bundle byte count overflow"))?;
+    if next > limit {
+        return Err(invalid("named-ref archive exceeds the decoded byte budget"));
     }
     *total = next;
     Ok(())
@@ -1852,6 +1904,7 @@ mod parallel_ingest_tests {
             &mut encoded.as_slice(),
             &mut total,
             4,
+            None,
         )
         .unwrap();
         assert_eq!(objects, expected);
@@ -1876,7 +1929,8 @@ mod parallel_ingest_tests {
                 bodies.len(),
                 &mut encoded.as_slice(),
                 &mut 0,
-                4
+                4,
+                None,
             )
             .is_err()
         );

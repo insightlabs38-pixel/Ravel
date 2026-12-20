@@ -58,6 +58,9 @@ pub(super) enum BundleCommand {
         /// Active branch in the partial archive when the original is omitted.
         #[arg(long, requires = "branches")]
         archive_active: Option<ravel::refs::BranchName>,
+        /// Independently admit this many decoded object bytes (default 2 GiB).
+        #[arg(long)]
+        byte_budget: Option<u64>,
     },
     /// Restore an archive's repository identity, branch names and tags.
     RestoreRefs {
@@ -70,12 +73,18 @@ pub(super) enum BundleCommand {
         /// Materialize the archived active branch into the new editable repository.
         #[arg(long)]
         checkout: bool,
+        /// Independently admit this many decoded object bytes (default 2 GiB).
+        #[arg(long)]
+        byte_budget: Option<u64>,
     },
     /// Rehearse restoring every archived native ref in disposable scratch.
     VerifyRefs {
         input: PathBuf,
         #[arg(long)]
         scratch: Option<PathBuf>,
+        /// Independently admit this many decoded object bytes (default 2 GiB).
+        #[arg(long)]
+        byte_budget: Option<u64>,
     },
     /// Restore a native bundle into a fresh repository.
     Restore {
@@ -118,9 +127,15 @@ pub(super) fn run(cli: &crate::Cli, command: &BundleCommand) -> io::Result<()> {
         into,
         packed,
         checkout: true,
+        byte_budget,
     } = command
     {
-        let receipt = ravel::repository_archive::restore_refs_checkout(input, into, *packed)?;
+        let receipt = ravel::repository_archive::restore_refs_checkout_with_budget(
+            input,
+            into,
+            *packed,
+            *byte_budget,
+        )?;
         let mut out = io::stdout().lock();
         return if cli.json {
             let mut result = serde_json::to_value(&receipt).map_err(io::Error::other)?;
@@ -147,9 +162,11 @@ pub(super) fn run(cli: &crate::Cli, command: &BundleCommand) -> io::Result<()> {
         into,
         packed: true,
         checkout: false,
+        byte_budget,
     } = command
     {
-        let receipt = ravel::repository_archive::restore_refs_packed(input, into)?;
+        let receipt =
+            ravel::repository_archive::restore_refs_packed_with_budget(input, into, *byte_budget)?;
         let mut out = io::stdout().lock();
         return if cli.json {
             writeln!(
@@ -183,33 +200,44 @@ pub(super) fn run(cli: &crate::Cli, command: &BundleCommand) -> io::Result<()> {
             tags,
             archive_default,
             archive_active,
+            byte_budget,
         } => {
-            let repo = crate::repository_at(cli)?;
+            let selection =
+                (!branches.is_empty()).then(|| ravel::repository_archive::ArchiveRefSelection {
+                    branches,
+                    tags,
+                    default: archive_default.as_ref(),
+                    active: archive_active.as_ref(),
+                });
             Some((
-                if !branches.is_empty() {
-                    repo.archive_selected_refs(
-                        into,
-                        ravel::repository_archive::ArchiveRefSelection {
-                            branches,
-                            tags,
-                            default: archive_default.as_ref(),
-                            active: archive_active.as_ref(),
-                        },
-                        *compact,
-                    )?
-                } else if *compact {
-                    repo.archive_refs_compact(into)?
-                } else {
-                    repo.archive_refs(into)?
-                },
+                crate::repository_at(cli)?.archive_refs_with_budget(
+                    into,
+                    *compact,
+                    selection,
+                    *byte_budget,
+                )?,
                 false,
             ))
         }
-        BundleCommand::RestoreRefs { input, into, .. } => {
-            Some((ravel::repository_archive::restore_refs(input, into)?, false))
-        }
-        BundleCommand::VerifyRefs { input, scratch } => Some((
-            ravel::repository_archive::verify_refs(input, scratch.as_deref())?,
+        BundleCommand::RestoreRefs {
+            input,
+            into,
+            byte_budget,
+            ..
+        } => Some((
+            ravel::repository_archive::restore_refs_with_budget(input, into, *byte_budget)?,
+            false,
+        )),
+        BundleCommand::VerifyRefs {
+            input,
+            scratch,
+            byte_budget,
+        } => Some((
+            ravel::repository_archive::verify_refs_with_budget(
+                input,
+                scratch.as_deref(),
+                *byte_budget,
+            )?,
             true,
         )),
         _ => None,

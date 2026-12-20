@@ -1,0 +1,36 @@
+{
+  "source_git_pin": "97bacc86a9c4abf5a2d452102dc26546c4c670b9",
+  "tip": "209ddd345c3f788ba532558a5bb8e1442121cf0edc976acdfbd4f9612ae3956b",
+  "large_file_bytes": 2147483648,
+  "checked_file_sha256": "7abe8b46ee73a45a69cfddd85bd39c3de2d86c66e07098c741d9409517800415",
+  "encoded_bytes": 293304,
+  "archive": {
+    "active_branch": "main",
+    "default_branch": "main",
+    "objects": 931,
+    "payload_bytes": 2150449846,
+    "refs": [
+      {
+        "id": "209ddd345c3f788ba532558a5bb8e1442121cf0edc976acdfbd4f9612ae3956b",
+        "kind": "branch",
+        "name": "main"
+      },
+      {
+        "id": "f16c49a6710558852c9cbc35d7d32cdc5d6fef8f49b802e6ac033b6ba90c2d51",
+        "kind": "branch",
+        "name": "retained"
+      },
+      {
+        "id": "f16c49a6710558852c9cbc35d7d32cdc5d6fef8f49b802e6ac033b6ba90c2d51",
+        "kind": "lightweight_tag",
+        "name": "retained-tag"
+      }
+    ],
+    "repository": "df9ca724-999d-4bd6-b756-66fafa77663b"
+  },
+  "exact_archive_receipts": true,
+  "scratch_verify": true,
+  "packed_checkout": true,
+  "source_path_offline": true,
+  "independent_budget_refusal": true
+}

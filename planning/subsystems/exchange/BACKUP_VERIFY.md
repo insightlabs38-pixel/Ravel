@@ -126,3 +126,19 @@ sources offline; first-pair re-exports matched the old raw SHA-256 exactly.
 with `python3 scripts/project-compact-holdout.py NEW OLD GIT_ROOT SOURCE_PIN OPAQUE_ASSET EXT4_SCRATCH`.
 Optimized full-feature candidate SHA-256
 `3986a0224aff3b85fb8830b9a29d2feb0b842d62171a68a130157b96b2038abd`.
+
+### Wide named-ref archives
+
+`bundle write-refs`, `bundle verify-refs` and `bundle restore-refs` accept
+`--byte-budget BYTES` independently. This admits decoded object payload,
+not compressed file size. The default remains 2 GiB. Raw and compact
+archives retain the same wire format; compact streams also retain an
+independent encoded bound, and each object is admitted before its body.
+Packed restore and checkout still publish only after exact verification.
+
+The [QOI holdout](../../research/exchange/WIDE_NAMED_ARCHIVE_QOI.json)
+wrote and independently verified 2,150,449,846 decoded bytes with two
+branches and a tag, then restored the packed working tree with the source
+offline. The 2 GiB file matched exactly. Default and undersized admissions
+refused without publishing an output. The wide fixture intentionally
+repeats bytes; its encoded size is not a compression claim.
