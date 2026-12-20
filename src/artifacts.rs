@@ -398,7 +398,6 @@ impl RunStore {
         Ok((manifest.id, contents))
     }
 
-    #[cfg(feature = "signing")]
     pub(crate) fn output_artifact_pool(&self) -> io::Result<LoosePool> {
         LoosePool::open_existing(&self.root().join("artifact-pool"))
     }

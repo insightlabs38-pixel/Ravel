@@ -38,6 +38,9 @@ pub(super) enum RolloutCommand {
         /// Explicit logical artifact bytes for this archive (independent of serving storage).
         #[arg(long)]
         artifact_budget: Option<u64>,
+        /// Store each verified Blob once, separate from logical paths and modes.
+        #[arg(long)]
+        body_bank: bool,
     },
     /// Explain the exact source pins and task outputs of recorded generations.
     Trace {
@@ -216,12 +219,16 @@ pub(super) fn run(cli: &crate::Cli, at: &Path, command: &RolloutCommand) -> io::
             generation,
             into,
             artifact_budget,
+            body_bank,
         } => {
-            let receipt = project.export_static_generation_with_artifact_budget(
+            let receipt = project.export_static_generation_profile(
                 name,
                 *generation,
                 into,
-                *artifact_budget,
+                ravel::release_archive::ReleaseArchiveOptions {
+                    artifact_budget: *artifact_budget,
+                    body_bank: *body_bank,
+                },
             )?;
             print_release_archive(cli, &mut out, &receipt)
         }

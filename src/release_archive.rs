@@ -26,8 +26,23 @@ use std::{
 };
 use uuid::Uuid;
 
+mod bank;
+pub use bank::{OutputProof, export_outputs};
+
 const MANIFEST: &str = "REPRODUCTION.json";
 const SOURCE: &str = "source.rvp";
+const BODY_BANK: &str = "blobs";
+const OUTPUT_TREES: &str = "artifacts";
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct ReleaseArchiveOptions {
+    pub artifact_budget: Option<u64>,
+    pub body_bank: bool,
+}
 const MAX_MANIFEST: u64 = 4 << 20;
 const MAX_SOURCE: u64 = 3 << 30;
 
@@ -45,6 +60,8 @@ struct Archive {
     artifacts: Vec<Artifact>,
     #[serde(skip_serializing_if = "Option::is_none")]
     logical_artifact_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    body_bank: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -61,15 +78,20 @@ pub struct ReleaseArchiveReceipt {
     pub source_bytes: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub logical_artifact_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "is_false")]
+    pub body_bank: bool,
 }
 
 impl Archive {
     fn validate(&self, artifact_budget: Option<u64>) -> io::Result<()> {
-        let budget = match (self.schema, self.logical_artifact_bytes) {
-            (1, None) => artifact_budget.map_or(crate::preview::MAX_SITE, |n| {
-                n.min(crate::preview::MAX_SITE)
-            }),
-            (2, Some(bytes)) if bytes > crate::preview::MAX_SITE => {
+        let budget = match (self.schema, self.logical_artifact_bytes, self.body_bank) {
+            (1, None, false) | (3, None, true) => artifact_budget
+                .map_or(crate::preview::MAX_SITE, |n| {
+                    n.min(crate::preview::MAX_SITE)
+                }),
+            (2, Some(bytes), false) | (3, Some(bytes), true)
+                if bytes > crate::preview::MAX_SITE =>
+            {
                 let supplied = artifact_budget.ok_or_else(|| {
                     io::Error::new(
                         io::ErrorKind::InvalidInput,
@@ -130,7 +152,8 @@ impl Archive {
         {
             return invalid("release archive artifact membership does not match its release");
         }
-        let actual = validate_static_inventory(&self.evidence, &self.artifacts, budget)?;
+        let actual =
+            validate_static_inventory(&self.evidence, &self.artifacts, budget, self.body_bank)?;
         if self
             .logical_artifact_bytes
             .is_some_and(|declared| declared != actual)
@@ -140,10 +163,10 @@ impl Archive {
         Ok(())
     }
     fn receipt(&self, bytes: &[u8]) -> ReleaseArchiveReceipt {
-        let kind = if self.schema == 2 {
-            "ravel static release archive v2"
-        } else {
-            "ravel static release archive v1"
+        let kind = match self.schema {
+            3 => "ravel static release content bank v3",
+            2 => "ravel static release archive v2",
+            _ => "ravel static release archive v1",
         };
         let mut hash = blake3::Hasher::new_derive_key(kind);
         hash.update(bytes);
@@ -159,6 +182,7 @@ impl Archive {
             files: self.artifacts.iter().map(|a| a.entries.len()).sum(),
             source_bytes: self.source_bytes,
             logical_artifact_bytes: self.logical_artifact_bytes,
+            body_bank: self.body_bank,
         }
     }
 }
@@ -167,11 +191,14 @@ fn validate_static_inventory(
     evidence: &ReleaseEvidence,
     artifacts: &[Artifact],
     budget: u64,
+    body_bank: bool,
 ) -> io::Result<u64> {
     let mut manifests = BTreeMap::new();
     for artifact in artifacts {
         artifact.validate_manifest()?;
-        crate::artifacts::require_output_modes(artifact)?;
+        if !body_bank {
+            crate::artifacts::require_output_modes(artifact)?;
+        }
         manifests.insert(artifact.id.as_str(), artifact);
     }
     // Multiple routes sharing an artifact are charged just as at activation.
@@ -207,7 +234,29 @@ impl Project {
         into: &Path,
         artifact_budget: Option<u64>,
     ) -> io::Result<ReleaseArchiveReceipt> {
+        self.export_static_generation_profile(
+            name,
+            id,
+            into,
+            ReleaseArchiveOptions {
+                artifact_budget,
+                body_bank: false,
+            },
+        )
+    }
+
+    pub fn export_static_generation_profile(
+        &self,
+        name: &str,
+        id: Uuid,
+        into: &Path,
+        options: ReleaseArchiveOptions,
+    ) -> io::Result<ReleaseArchiveReceipt> {
         platform()?;
+        let ReleaseArchiveOptions {
+            artifact_budget,
+            body_bank,
+        } = options;
         let metadata = self.info().root.join(METADATA);
         let store = RunStore::open_read_only(&metadata)?;
         let mut c = store.connection()?;
@@ -262,6 +311,7 @@ impl Project {
             &evidence,
             &manifests,
             artifact_budget.unwrap_or(crate::preview::MAX_SITE),
+            body_bank,
         )?;
         let logical_artifact_bytes = (logical > crate::preview::MAX_SITE).then_some(logical);
         crate::bundle::restore_new(
@@ -275,7 +325,9 @@ impl Project {
                 let cap = Dir::open_ambient_dir(stage, ambient_authority())?;
                 let (source_bytes, source_digest) = hash_file(&cap, SOURCE)?;
                 let manifest = Archive {
-                    schema: if logical_artifact_bytes.is_some() {
+                    schema: if body_bank {
+                        3
+                    } else if logical_artifact_bytes.is_some() {
                         2
                     } else {
                         1
@@ -289,6 +341,7 @@ impl Project {
                     source_digest,
                     artifacts: manifests,
                     logical_artifact_bytes,
+                    body_bank,
                 };
                 manifest.validate(artifact_budget)?;
                 let raw = serde_json::to_vec(&manifest).map_err(io::Error::other)?;
@@ -297,11 +350,17 @@ impl Project {
                 }
                 // Complete manifest admission before opening any artifact body.
                 // Materialization independently checks the exact stored outputs.
-                let target = stage.join("artifacts");
-                fs::create_dir(&target)?;
-                for (id, expected) in ids.into_iter().zip(&manifest.artifacts) {
-                    if store.materialize_artifact(id, &target.join(id.to_string()))? != *expected {
-                        return invalid("release artifact manifest changed during archival");
+                if body_bank {
+                    bank::install(&store, stage, &manifest.artifacts)?;
+                } else {
+                    let target = stage.join(OUTPUT_TREES);
+                    fs::create_dir(&target)?;
+                    for (id, expected) in ids.into_iter().zip(&manifest.artifacts) {
+                        if store.materialize_artifact(id, &target.join(id.to_string()))?
+                            != *expected
+                        {
+                            return invalid("release artifact manifest changed during archival");
+                        }
                     }
                 }
                 publish_new(&stage.join(MANIFEST), &raw)?;
@@ -354,8 +413,43 @@ pub fn verify_static_generation_archive_with_artifact_budget(
         }
     }
     let cap = Dir::open_ambient_dir(&root, ambient_authority())?;
-    let mut expected_root =
-        BTreeMap::from([(MANIFEST, false), (SOURCE, false), ("artifacts", true)]);
+    let (manifest, receipt) = read_archive(&cap, expected, artifact_budget)?;
+    if manifest.body_bank {
+        bank::verify(&cap, &manifest.artifacts)?;
+    } else {
+        verify_artifacts(&cap, &manifest.artifacts)?;
+    }
+    verify_archive_source(&cap, &manifest, receipt, restore)
+}
+
+fn read_archive_manifest(
+    cap: &Dir,
+    expected: Option<ObjectId>,
+    artifact_budget: Option<u64>,
+) -> io::Result<(Archive, ReleaseArchiveReceipt)> {
+    let raw = read_bounded(ordinary_file(cap, MANIFEST)?, MAX_MANIFEST)?;
+    let manifest: Archive = serde_json::from_slice(&raw).map_err(io::Error::other)?;
+    require_canonical_json(&manifest, &raw, "release archive manifest is not canonical")?;
+    manifest.validate(artifact_budget)?;
+    let receipt = manifest.receipt(&raw);
+    if expected.is_some_and(|id| id.to_string() != receipt.id) {
+        return invalid("release archive does not match the independently expected ID");
+    }
+    Ok((manifest, receipt))
+}
+
+fn read_archive(
+    cap: &Dir,
+    expected: Option<ObjectId>,
+    artifact_budget: Option<u64>,
+) -> io::Result<(Archive, ReleaseArchiveReceipt)> {
+    let (manifest, receipt) = read_archive_manifest(cap, expected, artifact_budget)?;
+    let body_dir = if manifest.body_bank {
+        BODY_BANK
+    } else {
+        OUTPUT_TREES
+    };
+    let mut expected_root = BTreeMap::from([(MANIFEST, false), (SOURCE, false), (body_dir, true)]);
     for entry in cap.entries()? {
         let entry = entry?;
         let name = entry.file_name();
@@ -373,22 +467,22 @@ pub fn verify_static_generation_archive_with_artifact_budget(
     if !expected_root.is_empty() {
         return invalid("required release archive root entry is missing");
     }
-    let raw = read_bounded(ordinary_file(&cap, MANIFEST)?, MAX_MANIFEST)?;
-    let manifest: Archive = serde_json::from_slice(&raw).map_err(io::Error::other)?;
-    require_canonical_json(&manifest, &raw, "release archive manifest is not canonical")?;
-    manifest.validate(artifact_budget)?;
-    let receipt = manifest.receipt(&raw);
-    if expected.is_some_and(|id| id.to_string() != receipt.id) {
-        return invalid("release archive does not match the independently expected ID");
-    }
-    verify_artifacts(&cap, &manifest.artifacts)?;
+    Ok((manifest, receipt))
+}
+
+fn verify_archive_source(
+    cap: &Dir,
+    manifest: &Archive,
+    receipt: ReleaseArchiveReceipt,
+    restore: Option<&Path>,
+) -> io::Result<ReleaseArchiveReceipt> {
     let reference = "main".parse().map_err(io::Error::other)?;
     let scratch = tempfile::Builder::new()
         .prefix(".ravel-verify-release-")
         .tempdir()?;
     let source_bytes = scratch.path().join(SOURCE);
     let mut output = fs::File::create_new(&source_bytes)?;
-    let mut source = ordinary_file(&cap, SOURCE)?;
+    let mut source = ordinary_file(cap, SOURCE)?;
     if source.metadata()?.len() != manifest.source_bytes {
         return invalid("release archive source file length differs");
     }
@@ -473,7 +567,7 @@ fn hash_stream(source: &mut impl Read, output: &mut impl io::Write) -> io::Resul
     Ok((size, hash.finalize().to_hex().to_string()))
 }
 fn verify_artifacts(cap: &Dir, artifacts: &[Artifact]) -> io::Result<()> {
-    let base = crate::restore::open_parent(cap.try_clone()?, "artifacts")?;
+    let base = crate::restore::open_parent(cap.try_clone()?, OUTPUT_TREES)?;
     let mut folders: BTreeSet<_> = artifacts.iter().map(|a| a.id.as_str()).collect();
     for row in base.entries()? {
         let row = row?;
@@ -622,6 +716,20 @@ pub(crate) fn release_wire_layout(
             digest: decoded.source_digest,
         },
     );
+    if decoded.body_bank {
+        for (id, bytes) in bank::inventory(&decoded.artifacts)? {
+            files.insert(
+                format!("{BODY_BANK}/{id}"),
+                ReleaseWireFile {
+                    bytes,
+                    executable: false,
+                    source_seal: false,
+                    digest: id.to_string(),
+                },
+            );
+        }
+        return Ok(files);
+    }
     for artifact in decoded.artifacts {
         for entry in artifact.entries {
             let path = format!("artifacts/{}/{}", artifact.id, entry.path);
@@ -732,7 +840,8 @@ mod static_budget_tests {
             validate_static_inventory(
                 &evidence,
                 std::slice::from_ref(&first),
-                crate::preview::MAX_SITE
+                crate::preview::MAX_SITE,
+                false
             )
             .is_ok()
         );
@@ -741,7 +850,8 @@ mod static_budget_tests {
             validate_static_inventory(
                 &evidence,
                 &[first.clone(), other.clone()],
-                crate::preview::MAX_SITE
+                crate::preview::MAX_SITE,
+                false
             )
             .is_err()
         );
@@ -750,12 +860,14 @@ mod static_budget_tests {
             validate_static_inventory(
                 &evidence,
                 std::slice::from_ref(&other),
-                crate::preview::MAX_SITE
+                crate::preview::MAX_SITE,
+                false
             )
             .is_err()
         );
         assert_eq!(
-            validate_static_inventory(&evidence, &[other], crate::preview::MAX_SITE + 2).unwrap(),
+            validate_static_inventory(&evidence, &[other], crate::preview::MAX_SITE + 2, false)
+                .unwrap(),
             crate::preview::MAX_SITE + 2
         );
     }

@@ -16,28 +16,40 @@ use std::{collections::BTreeMap, fs, process::Command};
 
 #[test]
 fn historical_release_recovers_without_sender_and_refuses_modified_material() {
-    archive_fixture(false, false);
+    archive_fixture(false, false, false);
 }
 #[cfg(feature = "s3")]
 #[test]
 #[ignore = "requires an actual isolated S3 provider"]
 fn real_s3_release_receives_the_exact_archive_without_original_repositories() {
-    archive_fixture(true, false);
+    archive_fixture(true, false, false);
 }
 
 #[test]
 fn large_release_requires_caller_admission_but_preserves_its_exact_archive() {
-    archive_fixture(false, true);
+    archive_fixture(false, true, false);
 }
 
 #[cfg(feature = "s3")]
 #[test]
 #[ignore = "requires an actual isolated S3 provider"]
 fn real_s3_large_release_preserves_exact_archive_under_explicit_budgets() {
-    archive_fixture(true, true);
+    archive_fixture(true, true, false);
 }
 
-fn archive_fixture(use_s3: bool, wide: bool) {
+#[test]
+fn content_bank_deduplicates_release_bodies_and_recovers_exact_selected_outputs() {
+    archive_fixture(false, true, true);
+}
+
+#[cfg(feature = "s3")]
+#[test]
+#[ignore = "requires an actual isolated S3 provider"]
+fn real_s3_content_bank_archive_recovers_without_the_sender() {
+    archive_fixture(true, true, true);
+}
+
+fn archive_fixture(use_s3: bool, wide: bool, body_bank: bool) {
     let d = tempfile::tempdir().unwrap();
     let root = d.path().join("project");
     fs::create_dir(&root).unwrap();
@@ -48,10 +60,12 @@ fn archive_fixture(use_s3: bool, wide: bool) {
     // while both static services keep their original memory bounds.
     // Duplicate the small output at distinct modes to test deduplication.
     const LARGE_BYTES: usize = (8 << 20) + 137;
-    let output_bytes = if wide { LARGE_BYTES } else { 137 };
-    let logical = 2 * (2 * output_bytes + b"old app\nold lib\n".len()) as u64;
-    let budget = wide.then_some(logical);
     let payload = (use_s3 || wide).then(|| {
+        if body_bank {
+            if let Some(path) = std::env::var_os("RAVEL_RELEASE_BANK_HOLDOUT") {
+                return fs::read(path).unwrap();
+            }
+        }
         let mut bytes = Vec::with_capacity(LARGE_BYTES + 7);
         let mut state = 0x29b1_d342_6bc5_c721u64;
         while bytes.len() < LARGE_BYTES {
@@ -63,6 +77,10 @@ fn archive_fixture(use_s3: bool, wide: bool) {
         bytes.truncate(LARGE_BYTES);
         bytes
     });
+    let payload_size = payload.as_ref().map_or(0, Vec::len);
+    let output_bytes = if wide { payload_size } else { 137 };
+    let logical = 2 * (2 * output_bytes + b"old app\nold lib\n".len()) as u64;
+    let budget = wide.then_some(logical);
     for name in ["app", "lib"] {
         let dir = d.path().join(name);
         fs::create_dir(&dir).unwrap();
@@ -202,6 +220,9 @@ fn archive_fixture(use_s3: bool, wide: bool) {
     if let Some(bytes) = budget {
         export.args(["--artifact-budget", &bytes.to_string()]);
     }
+    if body_bank {
+        export.arg("--body-bank");
+    }
     let exported = export.output().unwrap();
     assert!(
         exported.status.success(),
@@ -213,6 +234,169 @@ fn archive_fixture(use_s3: bool, wide: bool) {
     assert_eq!(receipt["snapshot"], initial.to_string());
     assert_eq!(receipt["artifacts"], 1);
     assert_eq!(receipt["files"], if use_s3 || wide { 4 } else { 1 });
+    if body_bank {
+        let expected: ObjectId = receipt["id"].as_str().unwrap().parse().unwrap();
+        let same = d.path().join("files-layout");
+        project
+            .export_static_generation_with_artifact_budget("site", historical.id, &same, budget)
+            .unwrap();
+        let archive_files = fs::read_dir(same.join("artifacts"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let plain_bytes: u64 = fs::read_dir(archive_files)
+            .unwrap()
+            .map(|entry| entry.unwrap().metadata().unwrap().len())
+            .sum();
+        let bank_bytes: u64 = fs::read_dir(archive.join("blobs"))
+            .unwrap()
+            .map(|entry| entry.unwrap().metadata().unwrap().len())
+            .sum();
+        assert_eq!(plain_bytes - bank_bytes, payload_size as u64);
+        assert_eq!(receipt["body_bank"], true);
+        fs::remove_dir_all(same).unwrap();
+        #[cfg(feature = "s3")]
+        let transport = use_s3.then(|| {
+            let endpoint = std::env::var("RAVEL_S3_TEST_ENDPOINT").unwrap();
+            let bucket = std::env::var("RAVEL_S3_TEST_BUCKET").unwrap();
+            let prefix = format!("release-body-bank/{}", uuid::Uuid::new_v4());
+            let remote = ravel::s3_remote::S3Remote::initialize(&ravel::s3_remote::S3Config {
+                endpoint: &endpoint,
+                region: "us-east-1",
+                bucket: &bucket,
+                prefix: &prefix,
+            })
+            .unwrap();
+            let uploaded = remote
+                .push_static_release_with_artifact_budget(&archive, expected, budget)
+                .unwrap();
+            assert!(uploaded.archive.body_bank);
+            assert!(uploaded.uploaded_bytes < uploaded.archive.source_bytes + plain_bytes);
+            remote
+        });
+        fs::remove_dir_all(&root).unwrap();
+        for (_, path, _) in &sources {
+            fs::remove_dir_all(path).unwrap();
+        }
+        #[cfg(feature = "s3")]
+        let archive = if let Some(remote) = transport {
+            let expected_bytes = fs::read(archive.join("REPRODUCTION.json")).unwrap();
+            fs::remove_dir_all(&archive).unwrap();
+            let restored = remote
+                .fetch_static_release_with_artifact_budget(expected, &archive, budget)
+                .unwrap();
+            assert_eq!(restored.id, expected.to_string());
+            assert!(restored.body_bank);
+            assert_eq!(
+                fs::read(archive.join("REPRODUCTION.json")).unwrap(),
+                expected_bytes
+            );
+            archive
+        } else {
+            archive
+        };
+        let restored = d.path().join("verified-project");
+        assert!(
+            verify_static_generation_archive_with_artifact_budget(
+                &archive,
+                Some(expected),
+                Some(&restored),
+                budget
+            )
+            .is_ok()
+        );
+        assert!(!restored.join(".ravel-project/runtime").exists());
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(archive.join("REPRODUCTION.json")).unwrap()).unwrap();
+        assert_eq!(manifest["schema"], 3);
+        let selected = manifest["artifacts"][0]["id"].as_str().unwrap();
+        let target = d.path().join("selected-files");
+        let projection = call(d.path())
+            .args(["project", "export-release-outputs"])
+            .arg(&archive)
+            .args([
+                "--expect",
+                &expected.to_string(),
+                "--artifact",
+                selected,
+                "--select",
+                "same.bin",
+                "--into",
+            ])
+            .arg(&target)
+            .output()
+            .unwrap();
+        assert!(
+            projection.status.success(),
+            "{}",
+            String::from_utf8_lossy(&projection.stderr)
+        );
+        let proof: serde_json::Value = serde_json::from_slice(&projection.stdout).unwrap();
+        assert_eq!(proof["release_outputs"]["source_verified"], false);
+        assert_eq!(proof["release_outputs"]["files"], 1);
+        assert_eq!(
+            fs::read(target.join("same.bin")).unwrap(),
+            *payload.as_ref().unwrap()
+        );
+        use std::os::unix::fs::PermissionsExt;
+        assert_ne!(
+            fs::metadata(target.join("same.bin"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o111,
+            0
+        );
+        let artifact: ObjectId = selected.parse().unwrap();
+        let index: ravel::path::RepoPath = "index.html".parse().unwrap();
+        let bytes = b"old app\nold lib\n";
+        let damaged = ravel::object::blob_id(bytes);
+        fs::write(
+            archive.join("blobs").join(damaged.to_string()),
+            b"not the verified output",
+        )
+        .unwrap();
+        assert!(
+            verify_static_generation_archive_with_artifact_budget(
+                &archive,
+                Some(expected),
+                None,
+                budget
+            )
+            .is_err()
+        );
+        fs::remove_file(archive.join("source.rvp")).unwrap();
+        let absent = d.path().join("refused-index");
+        assert!(
+            ravel::release_archive::export_outputs(
+                &archive,
+                expected,
+                artifact,
+                &[index],
+                &absent,
+                None
+            )
+            .is_err()
+        );
+        assert!(!absent.exists());
+        assert!(
+            ravel::release_archive::export_outputs(
+                &archive,
+                expected,
+                artifact,
+                &["same.bin".parse().unwrap()],
+                &d.path().join("unrelated-valid"),
+                None
+            )
+            .is_ok()
+        );
+        println!(
+            "release body bank: {plain_bytes} tree bytes vs {bank_bytes} distinct body bytes; exact selected executable with sender offline"
+        );
+        return;
+    }
     let manifest: serde_json::Value =
         serde_json::from_slice(&fs::read(archive.join("REPRODUCTION.json")).unwrap()).unwrap();
     if wide {

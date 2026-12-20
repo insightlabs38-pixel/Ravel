@@ -190,3 +190,23 @@ each route still counts, including routes that share payloads. The archive
 cannot choose the reader's budget. By default the original limit and archive
 format remain unchanged. An explicit larger budget does not change small
 archives. Older readers refuse the wide format.
+
+### Compact output bank and selective recovery
+
+Export with `--body-bank` to store each verified output Blob once, separate
+from its paths and modes. This is a versioned archive layout; older readers
+refuse it, and ordinary directory archives stay unchanged. Local verification
+and S3 transport still enforce the independent logical byte budget.
+
+To recover selected output paths, run
+`ravel project export-release-outputs ARCHIVE --expect ARCHIVE_ID
+--artifact ARTIFACT_ID --select PATH --into NEW_DIR`. With no selection,
+it recovers the whole artifact. It verifies the chosen output bytes and
+modes without needing the native source capsule or unrelated bodies.
+This is not a full archive verification, Project restore or CI receipt.
+
+In the real Ravel package fixture, repeated output layouts occupied
+21,851,114 body file bytes versus 10,925,565 in the bank, excluding the
+unchanged source bundle. Local and isolated ZeroS3 recoveries preserved
+the selected executable and refused modified output; an unrelated valid
+output remained recoverable without the sender.

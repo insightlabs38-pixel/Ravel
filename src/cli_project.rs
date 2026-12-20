@@ -137,6 +137,22 @@ pub(super) enum ProjectCommand {
         #[arg(long)]
         artifact_budget: Option<u64>,
     },
+    /// Restore exact selected output files from a release content bank, without a Runtime.
+    ExportReleaseOutputs {
+        archive: PathBuf,
+        #[arg(long)]
+        expect: ObjectId,
+        #[arg(long)]
+        artifact: ObjectId,
+        #[arg(long)]
+        into: PathBuf,
+        /// Select exact output paths; omit to restore all files of the artifact.
+        #[arg(long = "select")]
+        paths: Vec<ravel::path::RepoPath>,
+        /// Explicit logical byte budget for the selected files.
+        #[arg(long)]
+        artifact_budget: Option<u64>,
+    },
     /// Build and serve a private preview of an exact prepared proposal.
     #[cfg(unix)]
     PreviewProposal {
@@ -425,6 +441,33 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
             )?;
         return crate::cli_rollout::print_release_archive(cli, &mut out, &receipt);
     }
+    if let ProjectCommand::ExportReleaseOutputs {
+        archive,
+        expect,
+        artifact,
+        into,
+        paths,
+        artifact_budget,
+    } = command
+    {
+        let report = ravel::release_archive::export_outputs(
+            archive,
+            *expect,
+            *artifact,
+            paths,
+            into,
+            *artifact_budget,
+        )?;
+        return if cli.json {
+            writeln!(out, "{}", json!({"schema":1,"release_outputs":report}))
+        } else {
+            writeln!(
+                out,
+                "Restored {} exact output files from {}. Source was not verified.",
+                report.files, report.archive
+            )
+        };
+    }
     if let ProjectCommand::ArtifactLineage { id, limit, history } = command {
         let root = Roots::discover_project(&at)?
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no enclosing Ravel Project"))?;
@@ -481,6 +524,7 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
         | ProjectCommand::Archive(ArchiveCommand::VerifyBundleRefs { .. })
         | ProjectCommand::Archive(ArchiveCommand::VerifyBundle { .. })
         | ProjectCommand::VerifyReleaseArchive { .. }
+        | ProjectCommand::ExportReleaseOutputs { .. }
         | ProjectCommand::ArtifactLineage { .. } => Err(invalid("expected an existing Project")),
         #[cfg(unix)]
         ProjectCommand::BisectComposition {
