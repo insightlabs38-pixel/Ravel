@@ -18,6 +18,21 @@ script from that revision rather than expect an unstamped binary to qualify.
 
 ## Current private full build
 
+Exact Linux x86-64 source `68543efdd2137736188392c9dac1025f0d6eec0a1751d9f8e2d133a022b1cd86`:
+10,139,433 bytes, SHA-256
+`07a68832a2715130e9ffcbb1c272c8fed60f8b2db833da84a99769342949d819`.
+Full qualification passed **523 tests, zero failed**, with 66 dedicated
+ignores. The unpacked build repeated the protected Project workflow and
+read back an exact two-repository offline draft review.
+[Installed receipt](OFFLINE_DRAFT_INSTALLED_PROOF.json).
+[Hosted fast CI](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50559858365)
+passed. The macOS portability run of this source failed to create a
+non-UTF-8 test file on APFS. The subsequent fixture-only commit
+`1bf9719` keeps the Unix alias test and the Linux invalid-byte test
+separate, without changing runtime behavior.
+
+## Previous Project regression build
+
 Exact Linux x86-64 source `3d77288511661080dd923e842fa8c9301b6dce4d4b861c6d1f125c95c2b6f969`:
 10,097,357 bytes, SHA-256
 `fed7df97bbc4a67cfa286c35c226bd8ab23b09d5c5047aed56e701ab1d43fc49`.
