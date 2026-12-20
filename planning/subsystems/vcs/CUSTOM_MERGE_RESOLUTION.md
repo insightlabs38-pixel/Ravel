@@ -98,3 +98,12 @@ budget passed. Reproduce with `cargo test --locked --lib
 streams_a_real_compact_patch_past_the_default_limit_without_scratch_objects
 -- --ignored`. The compact size is for this repetitive test, not a
 compression claim for arbitrary data.
+
+When actually staging, checked patch Blobs first go into a private directory
+on the destination pool's volume. Where hard links are available, the verified
+immutable body receives its final pool name without a second physical copy.
+An existing object is verified and not replaced; systems without suitable
+hard links fall back to copying. The strong stage-tip and index guard is
+unchanged. The wide fixture now checks and stages the admitted payload
+without creating a working file; a separate same-volume test confirms the
+private and receiving record have the same inode on Unix.

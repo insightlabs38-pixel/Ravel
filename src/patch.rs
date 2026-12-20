@@ -439,7 +439,9 @@ impl Repository {
                 staged: false,
             });
         }
-        let private = tempfile::tempdir()?;
+        let private = tempfile::Builder::new()
+            .prefix(".patch-ready-")
+            .tempdir_in(self.pool().root())?;
         let temporary = LoosePool::open(private.path())?;
         let (total, checksum) = read_patch_bodies(&temporary, &changes, &mut reader, budget)?;
         check_patch_id(expected_patch, checksum)?;
@@ -450,8 +452,10 @@ impl Repository {
         };
         let mut population = self.pool().record_population();
         for &id in changes.bodies.keys() {
-            population.copy_exact_blob(&temporary, id, |_| Ok(()))?;
+            population.install_private_patch_blob(&temporary, id)?;
         }
+        drop(temporary);
+        drop(private);
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error)?;
@@ -767,6 +771,44 @@ mod wide_budget_tests {
     use tempfile::tempdir;
 
     #[test]
+    fn private_patch_blob_uses_one_record_and_never_replaces_an_existing_name() {
+        let root = tempdir().unwrap();
+        let target = LoosePool::open(root.path()).unwrap();
+        let directory = tempfile::tempdir_in(root.path()).unwrap();
+        let private = LoosePool::open(directory.path()).unwrap();
+        let bytes = b"owned independently verified temporary Blob";
+        let id = private.put_blob(&bytes[..], bytes.len() as u64).unwrap();
+        target
+            .record_population()
+            .install_private_patch_blob(&private, id)
+            .unwrap();
+        target.verify_blob(id).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let hex = id.to_string();
+            let relative = Path::new("objects").join(&hex[..2]).join(&hex[2..]);
+            let before = std::fs::metadata(directory.path().join(&relative)).unwrap();
+            let installed = std::fs::metadata(root.path().join(relative)).unwrap();
+            assert_eq!(
+                (before.dev(), before.ino()),
+                (installed.dev(), installed.ino())
+            );
+            assert_eq!(installed.nlink(), 2);
+        }
+        let mut saved = Vec::new();
+        target.copy_blob(id, &mut saved).unwrap();
+        assert_eq!(saved, bytes);
+        target
+            .record_population()
+            .install_private_patch_blob(&private, id)
+            .unwrap();
+        drop(private);
+        drop(directory);
+        assert!(target.verify_blob(id).is_ok());
+    }
+
+    #[test]
     #[ignore = "streams more than 2 GiB of verified patch payload"]
     fn streams_a_real_compact_patch_past_the_default_limit_without_scratch_objects() {
         let root = tempdir().unwrap();
@@ -858,8 +900,33 @@ mod wide_budget_tests {
         assert_eq!(check.patch.id, checksum.to_hex().to_string());
         assert!(repo.staged_entries().unwrap().is_empty());
         assert!(repo.pool().verify_blob(id).is_err());
+        let applied = repo
+            .stage_patch_with_options(
+                &path,
+                &Revision::Commit(base),
+                PatchStageOptions {
+                    check_only: false,
+                    selected_only: true,
+                    expected_patch: Some(ObjectId(*checksum.as_bytes())),
+                    payload_byte_budget: Some(len),
+                },
+            )
+            .unwrap();
+        assert!(applied.staged);
+        assert_eq!(repo.staged_entries().unwrap()[0].id, id);
+        assert!(repo.pool().verify_blob(id).is_ok());
+        assert!(!work.join("huge").exists());
+        assert!(
+            !std::fs::read_dir(repo.pool().root())
+                .unwrap()
+                .flatten()
+                .any(|entry| entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".patch-ready-"))
+        );
         eprintln!(
-            "verified {len} exact payload bytes from {} stored bytes, no staged or inserted Blob",
+            "stream-checked {len} exact payload bytes from {} stored bytes without staging, then applied with one receiving pool record",
             std::fs::metadata(path).unwrap().len()
         );
     }

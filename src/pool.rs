@@ -123,6 +123,45 @@ impl RecordPopulation<'_> {
         Ok(())
     }
 
+    /// Install an already complete record from a private, owned patch
+    /// scratch pool on the destination volume. The proof is rechecked before
+    /// introducing a live name. Existing immutable names are not replaced.
+    pub(crate) fn install_private_patch_blob(
+        &mut self,
+        scratch: &LoosePool,
+        expected: ObjectId,
+    ) -> io::Result<()> {
+        if scratch.root().parent() != Some(self.pool.root()) {
+            return invalid("patch scratch must reside under the receiving pool");
+        }
+        let mut input = scratch.open_object(expected)?;
+        let (_, length, _) = envelope(&mut input, Kind::Blob, MAX_BLOB)?;
+        verify_blob_body(&mut input, expected, length, &mut io::sink())?;
+        drop(input);
+        let (_, from) = scratch.location(expected);
+        let (shard, into) = self.pool.location(expected);
+        ensure_directory(&shard)?;
+        match fs::hard_link(from, into) {
+            Ok(()) => self.publication.barrier(expected, &shard),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                let mut existing = self.pool.open_object(expected)?;
+                verify_blob_bytes(&mut existing, expected, Some(length), &mut io::sink())?;
+                self.publication.barrier(expected, &shard)
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::Unsupported
+                        | io::ErrorKind::PermissionDenied
+                        | io::ErrorKind::CrossesDevices
+                ) =>
+            {
+                self.copy_exact_blob(scratch, expected, |_| Ok(()))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// Re-home one uniquely selected Blob from an owned disposable bank.
     /// Neither physical pool is published while a second name can exist.
     /// The destination independently checks the full native bytes.
