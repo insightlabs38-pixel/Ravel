@@ -26,6 +26,25 @@ pub fn import_linked_worktree(
     branch: Option<&BranchName>,
     options: GitImportOptions,
 ) -> io::Result<GitImport> {
+    import_linked_with_limits(
+        source,
+        common,
+        into,
+        branch,
+        options.limits()?,
+        options.checkout,
+    )
+    .map(|result| result.0)
+}
+
+pub(super) fn import_linked_with_limits(
+    source: &Path,
+    common: &Path,
+    into: &Path,
+    branch: Option<&BranchName>,
+    limits: ImportLimits,
+    checkout: bool,
+) -> io::Result<(GitImport, SourceRefs)> {
     if !cfg!(any(target_os = "linux", target_os = "macos", windows)) {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -45,24 +64,22 @@ pub fn import_linked_worktree(
             "linked worktree HEAD differs from the expected branch",
         ));
     }
-    let limits = options.limits()?;
     crate::bundle::restore_new(
         into,
         |target| {
-            let (report, _) = import_preopened(
+            import_preopened(
                 git,
                 target,
                 Some(head),
                 ImportSettings {
                     limits,
-                    checkout: options.checkout,
+                    checkout,
                     precreated: true,
                     partial_bodies: None,
                 },
                 || control.recheck(source, &common),
                 || {},
-            )?;
-            Ok(report)
+            )
         },
         || {},
     )
@@ -77,6 +94,25 @@ pub fn import_detached_linked_worktree(
     commit: &str,
     options: GitImportOptions,
 ) -> io::Result<GitImport> {
+    import_detached_with_limits(
+        source,
+        common,
+        into,
+        commit,
+        options.limits()?,
+        options.checkout,
+    )
+    .map(|result| result.0)
+}
+
+pub(super) fn import_detached_with_limits(
+    source: &Path,
+    common: &Path,
+    into: &Path,
+    commit: &str,
+    limits: ImportLimits,
+    checkout: bool,
+) -> io::Result<(GitImport, SourceRefs)> {
     let pin = GitId::from_hex(commit.as_bytes()).map_err(git_err)?;
     let git = open_local(common)?;
     let common = fs::canonicalize(git.git_dir())?;
@@ -86,7 +122,7 @@ pub fn import_detached_linked_worktree(
             "linked worktree is not detached at the exact requested Commit",
         ));
     }
-    super::direct_pin::import_pinned_from_open_git(git, into, pin, options, || {
+    super::direct_pin::import_pinned_with_limits(git, into, pin, limits, checkout, || {
         control.recheck(source, &common)
     })
 }

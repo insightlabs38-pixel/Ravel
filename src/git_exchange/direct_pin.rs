@@ -67,8 +67,26 @@ pub(super) fn import_pinned_from_open_git(
     options: GitImportOptions,
     verify_context: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<GitImport> {
+    import_pinned_with_limits(
+        git,
+        into,
+        pin,
+        options.limits()?,
+        options.checkout,
+        verify_context,
+    )
+    .map(|result| result.0)
+}
+
+pub(super) fn import_pinned_with_limits(
+    git: gix::Repository,
+    into: &Path,
+    pin: GitId,
+    limits: ImportLimits,
+    checkout: bool,
+    verify_context: impl FnOnce() -> io::Result<()>,
+) -> io::Result<(GitImport, SourceRefs)> {
     large_stream::supported_platform()?;
-    let limits = options.limits()?;
     if pin.is_null() || pin.kind() != git.object_hash() {
         return Err(invalid(
             "the complete Git commit ID must match the local Git object format",
@@ -88,20 +106,19 @@ pub(super) fn import_pinned_from_open_git(
     crate::bundle::restore_new(
         into,
         |target| {
-            Ok(import_resolved(
+            import_resolved(
                 git,
                 target,
                 ImportSettings {
                     limits,
-                    checkout: options.checkout,
+                    checkout,
                     precreated: true,
                     partial_bodies: None,
                 },
                 |_| Ok((selected.clone(), 0)),
                 verify_context,
                 || {},
-            )?
-            .0)
+            )
         },
         || {},
     )

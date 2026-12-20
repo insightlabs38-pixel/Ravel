@@ -1932,6 +1932,26 @@ fn linked_git_import_pins_one_attached_branch_from_the_approved_common_repositor
         assert!(!output.status.success());
         assert!(!rejected.exists());
     }
+    let scratch = tempfile::tempdir_in(home).unwrap();
+    let checked = cli(
+        home,
+        &[
+            "git",
+            "check",
+            linked.to_str().unwrap(),
+            "--linked-common",
+            root.to_str().unwrap(),
+            "--branch",
+            "parallel",
+            "--scratch",
+            scratch.path().to_str().unwrap(),
+            "--packed",
+        ],
+    );
+    assert_eq!(checked["check"]["exact_ref_roundtrip"], true);
+    assert_eq!(checked["check"]["selection"]["head"], "parallel");
+    assert_eq!(checked["check"]["selection"]["branches"], 1);
+    assert!(fs::read_dir(scratch.path()).unwrap().next().is_none());
     let native = home.join("imported-linked-branch");
     let imported = cli(
         home,
@@ -2026,6 +2046,52 @@ fn detached_linked_git_import_requires_the_exact_unreferenced_head() {
             assert!(!run(&rejected, pin).status.success());
             assert!(!rejected.exists());
         }
+        let scratch = tempfile::tempdir_in(home).unwrap();
+        let check = |source: &Path, shared: Option<&Path>, commit: Option<&str>, budget: &str| {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_ravel"));
+            command
+                .args(["--json", "git", "check"])
+                .arg(source)
+                .arg("--scratch")
+                .arg(scratch.path())
+                .args(["--packed", "--decoded-byte-budget", budget]);
+            if let Some(shared) = shared {
+                command.arg("--linked-common").arg(shared);
+            }
+            if let Some(commit) = commit {
+                command.args(["--from-commit", commit]);
+            }
+            let output = command.output().unwrap();
+            assert!(fs::read_dir(scratch.path()).unwrap().next().is_none());
+            output
+        };
+        for commit in [None, Some(earlier.as_str()), Some(&pinned[..12])] {
+            assert!(
+                !check(&linked, Some(&common), commit, "65536")
+                    .status
+                    .success()
+            );
+        }
+        assert!(
+            !check(&linked, None, Some(&pinned), "65536")
+                .status
+                .success()
+        );
+        let too_small = check(&linked, Some(&common), Some(&pinned), "1");
+        assert!(!too_small.status.success());
+        assert!(String::from_utf8_lossy(&too_small.stderr).contains("decoded input budget"));
+        for (source, shared) in [(&linked, Some(common.as_path())), (&common, None)] {
+            let exact = check(source, shared, Some(&pinned), "65536");
+            assert!(exact.status.success(), "{exact:?}");
+            let exact: serde_json::Value = serde_json::from_slice(&exact.stdout).unwrap();
+            assert_eq!(exact["check"]["exact_ref_roundtrip"], true);
+            assert_eq!(exact["check"]["exact_input_commit"], pinned);
+            assert_eq!(exact["check"]["selection"]["algorithm"], algorithm);
+            assert_eq!(exact["check"]["selection"]["head"], "main");
+            assert_eq!(exact["check"]["selection"]["branches"], 1);
+            assert_eq!(exact["check"]["selection"]["tags"], 0);
+        }
+
         let native = home.join("native-detached");
         let imported = run(&native, Some(&pinned));
         assert!(imported.status.success(), "{imported:?}");

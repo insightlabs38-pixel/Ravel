@@ -1,0 +1,34 @@
+{
+  "exact_detached_commit": "5f49de09db19d1e739a174e7330c3e3a37caa4a6566f79a9ef6f93c4f47c4d84",
+  "nonmatching_commit_refused": "8e84d382c52f5c51e728d262a9cc000898a55c63a0665519c6527c57ebd43718",
+  "relocated_relative_worktree": true,
+  "same_as_direct_object_check": true,
+  "original_source_unchanged": true,
+  "scratch_clean": true,
+  "proof": {
+    "exact_input_commit": "5f49de09db19d1e739a174e7330c3e3a37caa4a6566f79a9ef6f93c4f47c4d84",
+    "exact_ref_roundtrip": true,
+    "selection": {
+      "algorithm": "sha256",
+      "branches": 1,
+      "compact_packs": 1,
+      "grouped_metadata": {
+        "bytes": 7461438,
+        "records": 5117
+      },
+      "head": "main",
+      "ignored_refs": 0,
+      "mapped_objects": 9537,
+      "preserved_device_names": 0,
+      "preserved_merge_tags": 0,
+      "tags": 0,
+      "worktree_materialized": false
+    },
+    "verified_native_objects": {
+      "blobs": 4420,
+      "commits": 688,
+      "tags": 0,
+      "trees": 4429
+    }
+  }
+}

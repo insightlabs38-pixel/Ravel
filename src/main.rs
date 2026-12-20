@@ -533,6 +533,12 @@ enum GitCommand {
         branch: Option<ravel::refs::BranchName>,
         #[arg(long)]
         scratch: Option<PathBuf>,
+        /// Verify one exact Git Commit independent of current refs.
+        #[arg(long, conflicts_with_all = ["branch", "ref_set", "reftable", "local_partial"])]
+        from_commit: Option<String>,
+        /// Authorize the common Git repository of a linked worktree.
+        #[arg(long, conflicts_with_all = ["ref_set", "reftable", "local_partial"])]
+        linked_common: Option<PathBuf>,
         /// Rehearse the exact heads and tags captured in a reviewed ref manifest.
         #[arg(long, conflicts_with_all = ["branch", "reftable", "local_partial"])]
         ref_set: Option<PathBuf>,
@@ -2181,6 +2187,8 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
             source,
             branch,
             scratch,
+            from_commit,
+            linked_common,
             ref_set,
             reftable,
             local_partial,
@@ -2214,10 +2222,13 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
                         "Git check --missing-from requires --local-partial or --ref-set",
                     ));
                 }
-                if *reftable {
-                    git_exchange::GitCheckInput::Reftable
-                } else {
-                    git_exchange::GitCheckInput::Files
+                match (linked_common.as_deref(), from_commit.as_deref(), reftable) {
+                    (Some(common), commit, _) => {
+                        git_exchange::GitCheckInput::Linked { common, commit }
+                    }
+                    (None, Some(commit), _) => git_exchange::GitCheckInput::Commit(commit),
+                    (None, None, true) => git_exchange::GitCheckInput::Reftable,
+                    _ => git_exchange::GitCheckInput::Files,
                 }
             };
             let report = git_exchange::check_input(

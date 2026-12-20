@@ -1028,3 +1028,25 @@ pinned rehearsals recovered 887 of 935 and 9,407 of 9,550 objects from local
 donors after the configured origins were moved offline. Both preserved the
 captured heads and tags after the active branches had moved. Rehearsals of
 the same histories through Git reftable preserved all logical refs.
+
+### Rehearse an exact detached worktree
+
+```sh
+ravel git check WORKTREE --linked-common COMMON --from-commit FULL_GIT_OID \
+  --packed --scratch DIRECTORY --preserve-signed
+```
+
+Ravel checks both directions of the [Git worktree linkage](https://git-scm.com/docs/git-worktree)
+against the approved common repository. A detached rehearsal requires the
+observed, complete ID; it does not fall back to a common branch or a reflog.
+The disposable Git result names that one Commit as `main`, without adding
+unselected refs. For an attached linked worktree omit `--from-commit`;
+`--branch` can assert which branch is attached. An ordinary complete object
+store accepts `--from-commit` without a linked worktree.
+
+Relocating the common repository and the relative worktree together
+preserved both rehearsals: [QOI SHA-1](../../research/exchange/GIT_LINKED_REHEARSAL_QOI.json)
+checked 921 objects and [Ravel SHA-256](../../research/exchange/GIT_LINKED_REHEARSAL_RAVEL.json)
+checked 9,537. Each matched its direct immutable-Commit check, refused a
+different full ID, left dirty source files unchanged and removed its
+disposable state.

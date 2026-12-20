@@ -223,6 +223,8 @@ pub struct GitImport {
 pub struct GitCheck {
     pub selection: GitImport,
     pub exact_ref_roundtrip: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exact_input_commit: Option<String>,
     pub verified_native_objects: crate::verify::VerifiedObjects,
 }
 
@@ -665,6 +667,11 @@ pub enum GitCheckInput<'a> {
     #[default]
     Files,
     Reftable,
+    Commit(&'a str),
+    Linked {
+        common: &'a Path,
+        commit: Option<&'a str>,
+    },
     Offline {
         reftable: bool,
         donors: &'a [&'a Path],
@@ -715,13 +722,51 @@ pub fn check_input(
         group_metadata: options.packed,
         ..DISPOSABLE_CHECK
     };
-    if branch.is_some() && matches!(input, GitCheckInput::Pinned { .. }) {
+    if branch.is_some()
+        && matches!(
+            input,
+            GitCheckInput::Pinned { .. }
+                | GitCheckInput::Commit(_)
+                | GitCheckInput::Linked {
+                    commit: Some(_),
+                    ..
+                }
+        )
+    {
         return Err(invalid(
-            "Git check cannot select a branch within a pinned ref set",
+            "Git check cannot combine a branch selection with a pinned ref set or exact detached Commit",
         ));
     }
-    check_limited_via(scratch, limits, |into| match input {
+    let exact_input_commit = match &input {
+        GitCheckInput::Commit(commit)
+        | GitCheckInput::Linked {
+            commit: Some(commit),
+            ..
+        } => Some(
+            GitId::from_hex(commit.as_bytes())
+                .map_err(git_err)?
+                .to_string(),
+        ),
+        _ => None,
+    };
+    let mut proof = check_limited_via(scratch, limits, |into| match input {
         GitCheckInput::Files => import_selection(source, into, branch, limits),
+        GitCheckInput::Commit(commit) => direct_pin::import_pinned_with_limits(
+            open_local(source)?,
+            into,
+            GitId::from_hex(commit.as_bytes()).map_err(git_err)?,
+            limits,
+            false,
+            || Ok(()),
+        ),
+        GitCheckInput::Linked {
+            common,
+            commit: Some(commit),
+        } => linked::import_detached_with_limits(source, common, into, commit, limits, false),
+        GitCheckInput::Linked {
+            common,
+            commit: None,
+        } => linked::import_linked_with_limits(source, common, into, branch, limits, false),
         GitCheckInput::Reftable => reftable::import_reftable_with(
             source,
             open_local(source)?,
@@ -751,7 +796,9 @@ pub fn check_input(
             false,
             donors,
         ),
-    })
+    })?;
+    proof.exact_input_commit = exact_input_commit;
+    Ok(proof)
 }
 
 /// Perform real import, native verification and reverse export without retaining a destination.
@@ -889,6 +936,7 @@ fn check_limited_via(
         selection,
         verified_native_objects,
         exact_ref_roundtrip: true,
+        exact_input_commit: None,
     })
 }
 
