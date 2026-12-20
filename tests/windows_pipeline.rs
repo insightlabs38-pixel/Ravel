@@ -4,6 +4,57 @@ use ravel::{format::Identity, repository::Repository};
 use serde_json::Value;
 use std::{fs, path::Path, process::Command};
 
+fn fixture(root: &Path) -> String {
+    let file =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/windows-pipeline-task.rs");
+    let exe = root.join("pinned native task.exe");
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let compiled = Command::new(rustc)
+        .args([
+            "--edition",
+            "2024",
+            "--crate-name",
+            "ravel_windows_native_task",
+        ])
+        .arg(file)
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .unwrap();
+    assert!(
+        compiled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    toml::Value::String(exe.to_str().unwrap().to_owned()).to_string()
+}
+
+fn diagnostics(root: &Path) -> String {
+    let Ok(store) = ravel::run_store::RunStore::open_read_only(&root.join(".ravel")) else {
+        return "no runtime store".to_owned();
+    };
+    let Ok(runs) = store.recent(1) else {
+        return "no readable Runs".to_owned();
+    };
+    let Some(run) = runs.first() else {
+        return "no Run yet".to_owned();
+    };
+    let run_json = serde_json::to_string(run).unwrap();
+    let logs = run
+        .attempts
+        .iter()
+        .filter_map(|attempt| {
+            let log = store.log_tail(run.id, &attempt.task, true, 6).ok()?;
+            Some(format!(
+                "{}: {}",
+                attempt.task,
+                String::from_utf8_lossy(&log)
+            ))
+        })
+        .collect::<Vec<_>>();
+    format!("{run_json}; task stderr {logs:?}")
+}
+
 fn write_plan(repo: &Repository, root: &Path, task: &str) {
     fs::write(root.join("pipeline.toml"), task).unwrap();
     repo.stage_files(vec!["pipeline.toml".parse().unwrap()])
@@ -37,8 +88,9 @@ fn run(root: &Path, success: bool) -> Value {
     assert_eq!(
         result.status.success(),
         success,
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
+        "{}; provider diagnostics: {}",
+        String::from_utf8_lossy(&result.stderr),
+        diagnostics(root)
     );
     let receipt: Value = serde_json::from_slice(&result.stdout).unwrap();
     receipt["run"].clone()
@@ -48,10 +100,13 @@ fn run(root: &Path, success: bool) -> Value {
 fn windows_serial_pipeline_captures_verified_outputs_and_leaves_source_untouched() {
     let root = tempfile::tempdir().unwrap();
     let repo = Repository::initialize(root.path()).unwrap();
+    let exe = fixture(root.path());
     write_plan(
         &repo,
         root.path(),
-        "schema=1\nname='windows-host'\n[[tasks]]\nname='write'\nargv=['cmd.exe','/d','/c','echo candidate>result.txt']\noutputs=['result.txt']\n[[tasks]]\nname='read'\nneeds=['write']\nargv=['cmd.exe','/d','/c','type result.txt']\n[[tasks]]\nname='logger'\nneeds=['read']\nargv=['powershell.exe','-NoProfile','-NonInteractive','-Command','[Console]::Out.Write(\"x\" * 1100000); [Console]::Error.Write(\"bounded stderr\")']\n",
+        &format!(
+            "schema=1\nname='windows-host'\n[[tasks]]\nname='write'\nargv=[{exe},'write']\noutputs=['result.txt']\n[[tasks]]\nname='read'\nneeds=['write']\nargv=[{exe},'read']\n[[tasks]]\nname='logger'\nneeds=['read']\nargv=[{exe},'logger']\n"
+        ),
     );
     // Use pinned bytes, never the working file that the user might edit.
     fs::write(root.path().join("pipeline.toml"), "not a valid pipeline").unwrap();
@@ -85,10 +140,13 @@ fn windows_serial_pipeline_captures_verified_outputs_and_leaves_source_untouched
 fn windows_timeout_is_not_success_even_if_termination_exit_code_is_zero() {
     let root = tempfile::tempdir().unwrap();
     let repo = Repository::initialize(root.path()).unwrap();
+    let exe = fixture(root.path());
     write_plan(
         &repo,
         root.path(),
-        "schema=1\nname='windows-timeout'\n[[tasks]]\nname='timeout'\nargv=['powershell.exe','-NoProfile','-NonInteractive','-Command','Start-Sleep -Seconds 20']\ntimeout_seconds=1\n[[tasks]]\nname='dependent'\nneeds=['timeout']\nargv=['cmd.exe','/d','/c','echo unexpected']\n",
+        &format!(
+            "schema=1\nname='windows-timeout'\n[[tasks]]\nname='timeout'\nargv=[{exe},'sleep']\ntimeout_seconds=1\n[[tasks]]\nname='dependent'\nneeds=['timeout']\nargv=[{exe},'write']\n"
+        ),
     );
     let receipt = run(root.path(), false);
     assert_eq!(receipt["state"], "failed");
@@ -114,11 +172,12 @@ fn windows_cancellation_and_owner_exit_leave_exact_terminal_receipts() {
         let began = root.path().join("task-started");
         let ended = root.path().join("task-ended");
         let quoted = |p: &Path| toml::Value::String(p.to_str().unwrap().to_owned()).to_string();
+        let exe = fixture(root.path());
         write_plan(
             &repo,
             root.path(),
             &format!(
-                "schema=1\nname='windows-lifecycle'\n[[tasks]]\nname='gate'\nargv=['powershell.exe','-NoProfile','-NonInteractive','-Command','Set-Content -LiteralPath $env:RAVEL_FIXTURE_READY -Value started; Start-Sleep -Seconds 4; Set-Content -LiteralPath $env:RAVEL_FIXTURE_ENDED -Value unexpected']\n[tasks.environment]\nRAVEL_FIXTURE_READY={}\nRAVEL_FIXTURE_ENDED={}\n",
+                "schema=1\nname='windows-lifecycle'\n[[tasks]]\nname='gate'\nargv=[{exe},'lifecycle']\n[tasks.environment]\nRAVEL_FIXTURE_READY={}\nRAVEL_FIXTURE_ENDED={}\n",
                 quoted(&began),
                 quoted(&ended),
             ),
@@ -152,11 +211,13 @@ fn windows_cancellation_and_owner_exit_leave_exact_terminal_receipts() {
         while !began.is_file() {
             assert!(
                 owner.0.try_wait().unwrap().is_none(),
-                "owner exited before task announced readiness"
+                "owner exited before task announced readiness: {}",
+                diagnostics(root.path())
             );
             assert!(
                 Instant::now() < deadline,
-                "trusted Windows task did not start"
+                "trusted Windows task did not start: {}",
+                diagnostics(root.path())
             );
             thread::sleep(Duration::from_millis(10));
         }

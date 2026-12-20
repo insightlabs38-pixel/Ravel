@@ -17,6 +17,7 @@ on:
       - 'src/main.rs'
       - 'tests/build_info.rs'
       - 'tests/windows_pipeline.rs'
+      - 'tests/fixtures/windows-pipeline-task.rs'
   workflow_dispatch:
 permissions:
   contents: read
