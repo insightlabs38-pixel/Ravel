@@ -5,7 +5,7 @@ use crate::{
     format::{Kind, Mode},
     index,
     object::ObjectId,
-    path::RepoPath,
+    path::{PathScope, RepoPath},
     pool::LoosePool,
     refs::read_branch,
     repository::{Repository, database, sql_error},
@@ -137,7 +137,7 @@ impl Repository {
         target: &Revision,
         into: &Path,
     ) -> io::Result<PatchReceipt> {
-        self.write_patch_wrapped(base, target, into, false)
+        self.write_patch_wrapped(base, target, into, false, None)
     }
 
     /// Wrap the unchanged logical patch in one bounded Zstd transport frame.
@@ -147,7 +147,21 @@ impl Repository {
         target: &Revision,
         into: &Path,
     ) -> io::Result<PatchReceipt> {
-        self.write_patch_wrapped(base, target, into, true)
+        self.write_patch_wrapped(base, target, into, true, None)
+    }
+
+    /// Export only exact file changes under the requested literal path roots.
+    /// The wire remains a normal native patch: omitted rows are not changes.
+    pub fn write_patch_under(
+        &self,
+        base: &Revision,
+        target: &Revision,
+        into: &Path,
+        paths: &[RepoPath],
+        compressed: bool,
+    ) -> io::Result<PatchReceipt> {
+        let scope = PathScope::new(paths, "patch needs 1–32 literal selected paths")?;
+        self.write_patch_wrapped(base, target, into, compressed, Some(&scope))
     }
 
     fn write_patch_wrapped(
@@ -156,6 +170,7 @@ impl Repository {
         target: &Revision,
         into: &Path,
         compressed: bool,
+        scope: Option<&PathScope>,
     ) -> io::Result<PatchReceipt> {
         match std::fs::symlink_metadata(into) {
             Ok(_) => {
@@ -171,8 +186,14 @@ impl Repository {
             self.inspect_revision(base)?.id,
             self.inspect_revision(target)?.id,
         );
-        let before = self.tree_files(Some(base))?;
-        let after = self.tree_files(Some(target))?;
+        let (before, after) = if let Some(scope) = scope {
+            (
+                self.commit_files_under(Some(base), scope.roots())?,
+                self.commit_files_under(Some(target), scope.roots())?,
+            )
+        } else {
+            (self.tree_files(Some(base))?, self.tree_files(Some(target))?)
+        };
         let mut rows = Vec::new();
         for (path, change) in between(&before, &after)? {
             if rows.len() >= MAX_PATHS {

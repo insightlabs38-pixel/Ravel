@@ -16,6 +16,9 @@ pub(super) enum PatchCommand {
         to: Revision,
         #[arg(long)]
         into: PathBuf,
+        /// Limit the patch to a literal file or directory; repeat for more paths.
+        #[arg(long = "path")]
+        paths: Vec<ravel::path::RepoPath>,
         /// Wrap the same verified patch in one bounded compressed frame.
         #[arg(long)]
         compact: bool,
@@ -40,8 +43,11 @@ pub(super) fn run(cli: &crate::Cli, command: &PatchCommand) -> io::Result<()> {
             to,
             into,
             compact,
+            paths,
         } => {
-            let result = if *compact {
+            let result = if !paths.is_empty() {
+                repo.write_patch_under(from, to, into, paths, *compact)?
+            } else if *compact {
                 repo.write_compact_patch(from, to, into)?
             } else {
                 repo.write_patch(from, to, into)?

@@ -13,3 +13,18 @@ Read-only `--stat` can additionally probe sparse edits before allocating its usu
 Standalone revision diff, commit statistics, and read-only Change review now share the paired immutable Tree walk. Matching directory names are followed far enough to recognize identical nested subtrees, even when the only top-level directory changed. Unchanged subtrees cannot contribute changed paths; they are not opened. Added and deleted files still enter the same global exact-rename pairing, including moves between different directories. This is a difference query, not a complete storage verification; use deep verification for that purpose. Staged and working-file diff semantics are unchanged.
 
 Eight alternating ext4 pairs compared distinct all-feature debug images with exact JSON equality on every run. A real Ravel source edit took 12.36→6.82 ms; a two-file change under one common root containing 3,072 nested files took 32.29→6.32 ms. The 512-file dense flat control was 27.07→25.67 ms. The equal-tip case on the nested tree took 31.31→6.27 ms. [Raw rows](../../research/vcs/REVISION_DIFF_PRUNING_RESULTS.csv). Reproduce using `python3 scripts/revision-diff-holdout.py --before BASE --after CANDIDATE --scratch EXT4_SCRATCH --git-source . --revision f783402d0a182b750c28738f5e912c0c53f82437309530520f59ea27e4232bde`.
+
+
+### Scope exact native patches
+
+`ravel patch create --from BASE --to TARGET --path src/example --into NEW_PATCH`
+includes only changed paths under the selected literal files or directories.
+Repeat `--path` to combine scopes. The patch format is unchanged: staging
+checks each included preimage against the independently expected recipient
+tip, leaves unrelated changes alone, and never writes the working files.
+Pick both sides of a move if both should be transferred.
+
+A [real Ravel replay](../../research/vcs/SCOPED_NATIVE_PATCH_RAVEL.json)
+recovered all three selected Git changes from 15,650 compressed bytes
+instead of the full 74,013-byte patch. The recipient's independent commit
+and later dirty file were preserved, with the native sender offline.

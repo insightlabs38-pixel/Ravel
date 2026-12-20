@@ -1,0 +1,11 @@
+{
+  "git_base": "8f9351f43523a2488f304ee66bd23d594efbc5571e0e5b07075b5e63226efd99",
+  "git_target": "e74ada480a33a64c1b219297205b54430c5888b8bfa83dfffc81b05eb79b361d",
+  "literal_scope": "src/git_exchange",
+  "verified_git_paths": 3,
+  "compressed_patch_bytes": 15650,
+  "full_patch_bytes": 74013,
+  "sender_offline": true,
+  "exact_selected_materialization": true,
+  "independent_committed_and_dirty_paths_preserved": true
+}

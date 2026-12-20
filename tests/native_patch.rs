@@ -346,3 +346,148 @@ fn compact_patch_preserves_native_bytes_and_rejects_damage_before_staging() {
         .unwrap();
     assert_eq!(found, after);
 }
+
+#[test]
+fn scoped_patch_stages_only_exact_literal_paths_on_an_independently_advanced_recipient() {
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
+    let main = "main".parse().unwrap();
+    let fixture = |name: &str| {
+        let location = root.join(name);
+        fs::create_dir_all(location.join("src/wanted")).unwrap();
+        fs::create_dir_all(location.join("src/wanted-neighbor")).unwrap();
+        let repo = Repository::initialize(&location).unwrap();
+        let paths = [
+            "src/wanted/a",
+            "src/wanted/remove",
+            "src/wanted-neighbor/a",
+            "outside",
+        ];
+        for path in paths {
+            fs::write(location.join(path), path.as_bytes()).unwrap();
+        }
+        repo.stage_files(
+            paths
+                .into_iter()
+                .map(|value| value.parse().unwrap())
+                .collect(),
+        )
+        .unwrap();
+        let initial = repo
+            .commit_staged(&main, who(), b"scoped baseline".to_vec())
+            .unwrap();
+        (location, repo, initial)
+    };
+    let (sender, source, base) = fixture("sender");
+    let (target, receiver, same) = fixture("recipient");
+    assert_eq!(base, same);
+    fs::write(sender.join("src/wanted/a"), b"new selected bytes").unwrap();
+    fs::write(sender.join("src/wanted-neighbor/a"), b"new other scope").unwrap();
+    fs::write(sender.join("outside"), b"different outside change").unwrap();
+    source
+        .stage_removals(&main, vec!["src/wanted/remove".parse().unwrap()])
+        .unwrap();
+    source
+        .stage_files(
+            ["src/wanted/a", "src/wanted-neighbor/a", "outside"]
+                .into_iter()
+                .map(|value| value.parse().unwrap())
+                .collect(),
+        )
+        .unwrap();
+    let end = source
+        .commit_staged(&main, who(), b"sender changes both scopes".to_vec())
+        .unwrap();
+    let patch = root.join("scoped.patch");
+    let report = json(cli(
+        &sender,
+        &[
+            "patch",
+            "create",
+            "--from",
+            &base.to_string(),
+            "--to",
+            &end.to_string(),
+            "--path",
+            "src/wanted",
+            "--path",
+            "src/wanted/a",
+            "--compact",
+            "--into",
+            patch.to_str().unwrap(),
+        ],
+    ));
+    assert_eq!(report["patch"]["paths"], 2);
+    assert_eq!(
+        report["patch"]["payload_bytes"],
+        b"new selected bytes".len()
+    );
+    let missing = root.join("absent.patch");
+    let invalid = cli(
+        &sender,
+        &[
+            "patch",
+            "create",
+            "--from",
+            &base.to_string(),
+            "--to",
+            &end.to_string(),
+            "--path",
+            "src/untouched",
+            "--into",
+            missing.to_str().unwrap(),
+        ],
+    );
+    assert!(!invalid.status.success() && !missing.exists());
+    fs::write(
+        target.join("outside"),
+        b"recipient's independent outside version",
+    )
+    .unwrap();
+    receiver
+        .stage_files(vec!["outside".parse().unwrap()])
+        .unwrap();
+    let actual = receiver
+        .commit_staged(&main, who(), b"advance recipient outside scope".to_vec())
+        .unwrap();
+    fs::write(target.join("outside"), b"recipient's additional dirty work").unwrap();
+    fs::rename(&sender, root.join("sender-offline")).unwrap();
+    assert!(
+        receiver
+            .stage_patch(&patch, &Revision::Commit(actual), true)
+            .is_ok()
+    );
+    assert!(receiver.staged_entries().unwrap().is_empty());
+    let result = receiver
+        .stage_patch(&patch, &Revision::Commit(actual), false)
+        .unwrap();
+    assert_eq!(result.patch.paths, 2);
+    assert_eq!(
+        receiver.staged_entries().unwrap()[0].path.as_str(),
+        "src/wanted/a"
+    );
+    assert_eq!(
+        fs::read(target.join("outside")).unwrap(),
+        b"recipient's additional dirty work"
+    );
+    let commit = receiver
+        .commit_staged(&main, who(), b"apply only selected changes".to_vec())
+        .unwrap();
+    let output = root.join("merged");
+    receiver
+        .materialize(&Revision::Commit(commit), &output)
+        .unwrap();
+    assert_eq!(
+        fs::read(output.join("src/wanted/a")).unwrap(),
+        b"new selected bytes"
+    );
+    assert!(!output.join("src/wanted/remove").exists());
+    assert_eq!(
+        fs::read(output.join("src/wanted-neighbor/a")).unwrap(),
+        b"src/wanted-neighbor/a"
+    );
+    assert_eq!(
+        fs::read(output.join("outside")).unwrap(),
+        b"recipient's independent outside version"
+    );
+}
