@@ -8,5 +8,18 @@
   "under_ref_budget_no_publication": true,
   "offline_raw_and_packed_restore": true,
   "exact_materialized_source": true,
-  "independent_git_strict_checks": true
+  "independent_git_strict_checks": true,
+  "small_wire_control": {
+    "independent_older_reader_revision": "cf2e9bd32a9c300a188f20597d5ab3b645a09ba9867d87c963ee0d79acd555db",
+    "byte_identical_with_explicit_larger_admission": true,
+    "older_reader_verified_both": true,
+    "raw": {
+      "bytes": 3003874,
+      "sha256": "d36381047a097929aa04aed7890864414a14ef57bcccd20bc02ae906f396e9a5"
+    },
+    "compact": {
+      "bytes": 190402,
+      "sha256": "e553f4dec3fb3516b43442ac544bf6a92fd77e699641a1addbdb5bc372d2f671"
+    }
+  }
 }

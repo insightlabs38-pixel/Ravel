@@ -18,6 +18,18 @@ script from that revision rather than expect an unstamped binary to qualify.
 
 ## Current private full build
 
+Linux x86-64, exact source `7482c0a81af9ffdf15b5d927186ce247681dda4617aa13b98d825887a193dbc1`.
+The archive has 11,586,268 bytes and SHA-256
+`13f26ad64caff41576161e3ef272789f9b5caaa88c602de86a4c10ef80e002ee`.
+Exact source passed 654 tests, zero failures, 87 dedicated ignores and the
+1 MiB CLI gate. The installed build passed packed Git ancestry/fsck,
+thin Project replay, offline release source recovery, output-level
+rebuild checks, protected reconciliation and last-healthy restart.
+Separate [self-hosting evidence](../research/ci/SELF_HOST_RAVEL_QOI.md)
+rebuilt this exact revision with a real QOI companion. No public release.
+
+## Previous integrated shared-pool and thin Archive build
+
 Linux x86-64, exact source `cf2e9bd32a9c300a188f20597d5ab3b645a09ba9867d87c963ee0d79acd555db`.
 The archive has 11,505,448 bytes and SHA-256
 `af68f3c03612b30cac5baa64bb023a4b0780c7a1fe9c16125c658c3e8e3142ef`.

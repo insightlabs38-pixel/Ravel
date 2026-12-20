@@ -10,18 +10,24 @@ to repeat a prompt label; prioritize integrated gaps and their evidence.
 
 ## Qualified checkpoints and scope
 
-- **Private Linux full build `cf2e9bd`:** exact source passed 649 tests,
-  zero failures, 86 dedicated ignores and the 1 MiB CLI gate. Unpacked
-  execution passed offline shared-pool recovery, thin Project replay,
-  recorded release comparison, protected reconciliation and restart.
-  [Checksum and scope](qualification/LOCAL_PACKAGE.md). Later Git
-  reftable capture and endpoint-specific impact changes are not in it.
+- **Private Linux full build `7482c0a`:** exact source passed 654 tests,
+  zero failures, 87 dedicated ignores and the 1 MiB CLI gate. Unpacked
+  execution passed exact packed Git, thin Project replay, release archive
+  recovery and output explanations, protected reconciliation and restart.
+  [Checksum and scope](qualification/LOCAL_PACKAGE.md).
+- **Self-host:** exact Ravel rebuilt byte-identically with a real QOI
+  companion. A companion-only Change replayed the engine build and
+  freshly compiled the codec proof. Both native sources restored offline.
+  [Independent evidence](research/ci/SELF_HOST_RAVEL_QOI.md).
 - **Wide exchange:** independent byte budgets extend filesystem, S3,
   offline named-ref and Project archive routes without changing their
   2 GiB defaults. A paged RustFS Project verified 132,003 exact objects;
   one selected QOI header needed 279 KB of an 18.7 MB catalog.
   [Transport receipts](subsystems/exchange/S3_REMOTE.md) and
   [archive receipts](subsystems/exchange/BACKUP_VERIFY.md) are separate.
+  The exact native archive retained 32,769 refs and recovered raw and
+  packed profiles offline. Newer ref-free Garage recovery verified the
+  complete Project and a selected packed component without remote refs.
   Direct packed Git preserves QEMU v2.10 in 18 files with 113 MiB peak
   export RSS; Git recompression remains the denser archival option.
 - **Audit fixes:** archived branch roles must name actual archived refs.

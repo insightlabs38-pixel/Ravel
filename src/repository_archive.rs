@@ -1059,5 +1059,29 @@ mod selected_archive_scale_tests {
         assert_eq!(header.active_branch, selected.as_str());
         assert_eq!(header.default_branch, selected.as_str());
         assert_eq!(header.roots().unwrap(), [(Kind::Commit, tip)]);
+
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        {
+            let budget = RepositoryArchiveBudget {
+                payload_bytes: Some(8192),
+                refs: Some(MAX_REFS + 1),
+            };
+            let complete = root.join("wide-compact-refs");
+            let receipt = repo
+                .archive_refs_with_admission(&complete, true, None, budget)
+                .unwrap();
+            assert_eq!(receipt.refs.len(), MAX_REFS + 1);
+            let refused = root.join("unpublished");
+            assert!(restore_refs(&complete, &refused).is_err());
+            assert!(!refused.exists());
+            let recovered = root.join("recovered");
+            let restored =
+                restore_refs_checkout_with_admission(&complete, &recovered, true, budget).unwrap();
+            assert_eq!(restored.archive.refs, receipt.refs);
+            assert_eq!(
+                std::fs::read(recovered.join("file")).unwrap(),
+                b"retained once"
+            );
+        }
     }
 }
