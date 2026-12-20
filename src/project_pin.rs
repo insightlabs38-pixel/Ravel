@@ -1,4 +1,4 @@
-//! Append-only repository retention receipts for prepared Project Snapshots.
+//! Repository retention for prepared and published Project Snapshots.
 //! No Project operation needs to move a repository branch.
 use crate::{
     format::Kind,
@@ -195,6 +195,68 @@ impl Repository {
         }
         let c = database(&self.info().root.join(".ravel"), false)?;
         matches_pin(&c, project, operation, pin)
+    }
+}
+
+// Pending rows use a namespace that no published (UUID-typed) operation can
+// occupy. Existing versions already include all project_pins as retained
+// roots, so older checkpoint readers cannot silently omit a prepared pin.
+impl Repository {
+    pub(crate) fn hold_pending_project_pin(
+        &self,
+        project: Uuid,
+        operation: Uuid,
+        pin: &Pin,
+    ) -> io::Result<()> {
+        if self.info().id != pin.repository || load_commit(self, pin.commit)?.root != pin.tree {
+            return Err(invalid(
+                "pending Project pin differs from its exact repository and tree",
+            ));
+        }
+        let mut c = database(&self.info().root.join(".ravel"), false)?;
+        let tx = c
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_error)?;
+        ensure_pin_schema(&tx)?;
+        let project = project.to_string();
+        let operation = format!("pending:{operation}");
+        let component = pin.component.to_string();
+        tx.execute(
+            "INSERT INTO project_pins VALUES(?1,?2,?3,?4,?5) ON CONFLICT DO NOTHING",
+            params![
+                project,
+                operation,
+                component,
+                &pin.commit.0[..],
+                &pin.tree.0[..]
+            ],
+        )
+        .map_err(sql_error)?;
+        let matches = tx.query_row(
+            "SELECT commit_id=?4 AND tree_id=?5 FROM project_pins WHERE project=?1 AND operation=?2 AND component=?3",
+            params![project, operation, component, &pin.commit.0[..], &pin.tree.0[..]],
+            |row| row.get::<_, bool>(0),
+        ).map_err(sql_error)?;
+        if !matches {
+            return Err(invalid("a different pending Project pin already exists"));
+        }
+        tx.commit().map_err(sql_error)
+    }
+
+    pub(crate) fn release_pending_project_pins(
+        &self,
+        project: Uuid,
+        operation: Uuid,
+    ) -> io::Result<()> {
+        let c = database(&self.info().root.join(".ravel"), false)?;
+        if schema(&c)? >= 11 {
+            c.execute(
+                "DELETE FROM project_pins WHERE project=?1 AND operation=?2",
+                params![project.to_string(), format!("pending:{operation}")],
+            )
+            .map_err(sql_error)?;
+        }
+        Ok(())
     }
 }
 

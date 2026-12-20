@@ -100,3 +100,15 @@ Once `queue-test` records a successful trusted trial in a private ledger,
 The preview rechecks the frozen prefix and non-authorizing receipt, then reads
 verified output into a bounded anonymous spool. It opens only loopback,
 does not repeat any task, and creates no published Snapshot or deployment.
+
+Prepared proposals retain their exact component roots, even when a
+writable-workspace commit has no native branch or published Snapshot.
+Pending rows share the existing pool-checkpoint root inventory, under
+a key namespace that cannot satisfy a published UUID receipt. Publication
+or abort clears pending rows; an interrupted cleanup retains more, never
+less. A previous Ravel binary successfully checkpointed a new pending
+proposal, which then resumed from the independently recovered pool.
+
+One-step `snapshot create` now refuses a protected manifest before it
+creates an unqualified intent. The explicit prepare, Run, attest and
+resume workflow is unchanged.

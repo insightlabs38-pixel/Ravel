@@ -315,7 +315,11 @@ pub(super) fn run(
             if *object_budget == Some(0) {
                 return Err(invalid("object budget must be positive"));
             }
-            let intent = prepare(project, snapshot)?;
+            let base = snapshot
+                .expect
+                .or(project.snapshot_ref(&snapshot.reference)?);
+            let pins = parse_overrides(&snapshot.pin)?;
+            let intent = project.prepare_unprotected_snapshot(&snapshot.reference, base, &pins)?;
             let result = resume(project, intent.operation, *object_budget)?;
             show_published(cli, out, &result, Some(intent.operation))
         }

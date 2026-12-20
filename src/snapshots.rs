@@ -44,6 +44,7 @@ pub struct SnapshotIntent {
 #[derive(Clone, Copy)]
 enum SnapshotOrigin<'a> {
     Ordinary,
+    UnprotectedCreate,
     ChangeSet(Uuid, ObjectId),
     Restack(&'a crate::change_sets::restack::RestackReceipt),
     Queue(&'a crate::change_sets::QueuePreparation),
@@ -62,6 +63,24 @@ enum SnapshotOrigin<'a> {
         source: &'a TrackingSource,
         incoming: ObjectId,
     },
+}
+
+struct PendingPinGuard {
+    project: Uuid,
+    operation: Uuid,
+    repos: Vec<Repository>,
+    keep: bool,
+}
+
+impl Drop for PendingPinGuard {
+    fn drop(&mut self) {
+        if !self.keep {
+            for repo in &self.repos {
+                // Retention failures may leave conservative extra roots.
+                let _ = repo.release_pending_project_pins(self.project, self.operation);
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -585,6 +604,21 @@ impl Project {
         self.prepare_snapshot_inner(reference, expected, overrides, SnapshotOrigin::Ordinary)
     }
 
+    /// The one-step CLI must not leave a proposal on protected Projects.
+    pub fn prepare_unprotected_snapshot(
+        &self,
+        reference: &BranchName,
+        expected: Option<ObjectId>,
+        overrides: &BTreeMap<String, Revision>,
+    ) -> io::Result<SnapshotIntent> {
+        self.prepare_snapshot_inner(
+            reference,
+            expected,
+            overrides,
+            SnapshotOrigin::UnprotectedCreate,
+        )
+    }
+
     /// Propose a three-way composition of exact component pins through the
     /// ordinary local Snapshot lifecycle, without inheriting upstream CI.
     pub fn prepare_snapshot_from_tracking(
@@ -761,6 +795,16 @@ impl Project {
         let mut db = self.connection()?;
         let tx = db.transaction().map_err(sql_error)?;
         let manifest = load_current(&tx)?;
+        if let (SnapshotOrigin::UnprotectedCreate, Some(pipeline)) =
+            (&origin, &manifest.manifest.required_pipeline)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "Project requires a successful Run of pipeline {pipeline} before publication; use project snapshot prepare, run with --proposal, attest, then resume"
+                ),
+            ));
+        }
         if read_ref(&tx, reference)? != expected {
             return Err(stale("Project ref changed before Snapshot preparation"));
         }
@@ -883,6 +927,17 @@ impl Project {
         }
         let snapshot = Snapshot::assemble(&manifest, expected.into_iter().collect(), pins)?;
         let op = Uuid::new_v4();
+        let mut roots = PendingPinGuard {
+            project: self.info().id,
+            operation: op,
+            repos: Vec::new(),
+            keep: false,
+        };
+        for pin in &snapshot.pins {
+            let repo = bound_repository(&local, pin.component, pin.repository)?;
+            repo.hold_pending_project_pin(roots.project, op, pin)?;
+            roots.repos.push(repo);
+        }
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error)?;
@@ -983,6 +1038,9 @@ impl Project {
             )
             .map_err(sql_error)?;
         }
+        // A crash or uncertain commit may already have made the intent visible.
+        // Keep all roots in that case; abort or publication releases them.
+        roots.keep = true;
         tx.commit().map_err(sql_error)?;
         Ok(SnapshotIntent {
             operation: op,
@@ -1133,6 +1191,9 @@ impl Project {
         cut("before-publication", 0);
         tx.commit().map_err(sql_error)?;
         cut("after-publication", 0);
+        for repo in &held {
+            let _ = repo.release_pending_project_pins(self.info().id, operation);
+        }
         #[cfg(unix)]
         crate::project_events::notify(&db, &intent.reference);
         crate::deployment_events::project_ref_committed(self, &intent.reference);
@@ -1158,7 +1219,14 @@ impl Project {
             return Ok(false);
         }
         crate::change_sets::abort_link(&tx, operation)?;
+        let intent = read_intent(&tx, operation)?;
+        let local = bindings(&tx)?;
         tx.commit().map_err(sql_error)?;
+        for pin in intent.iter().flat_map(|intent| &intent.snapshot.pins) {
+            if let Ok(repo) = bound_repository(&local, pin.component, pin.repository) {
+                let _ = repo.release_pending_project_pins(self.info().id, operation);
+            }
+        }
         Ok(true)
     }
 
