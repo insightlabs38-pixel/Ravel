@@ -5,9 +5,11 @@ use std::{
     io::{Seek, SeekFrom},
 };
 
+type SpoolPaths = BTreeMap<String, (u64, u64)>;
+
 pub struct SpooledStaticSite {
     file: File,
-    files: BTreeMap<String, (u64, u64)>,
+    files: SpoolPaths,
     mounted: bool,
 }
 
@@ -37,20 +39,45 @@ impl SpooledStaticSite {
         routes: impl IntoIterator<Item = (String, ObjectId)>,
         byte_budget: u64,
     ) -> io::Result<Self> {
+        Self::compose_with(store, routes, byte_budget, true)
+    }
+
+    pub(crate) fn compose_rollout(
+        store: &RunStore,
+        routes: impl IntoIterator<Item = (String, ObjectId)>,
+        byte_budget: u64,
+    ) -> io::Result<Self> {
+        Self::compose_with(store, routes, byte_budget, false)
+    }
+
+    pub(crate) fn preflight_rollout(
+        store: &RunStore,
+        routes: impl IntoIterator<Item = (String, ObjectId)>,
+        byte_budget: u64,
+    ) -> io::Result<()> {
         let plan = prepare_static_mounts(
             store,
             routes,
             byte_budget,
-            "combined static preview exceeds the requested disk budget",
+            "combined static rollout exceeds the configured disk budget",
         )?;
-        let entries = plan.mounts.iter().flat_map(|(mount, id)| {
-            plan.manifests[id]
-                .0
-                .entries
-                .iter()
-                .map(move |item| (format!("{mount}/{}", item.path), item))
-        });
-        Self::seal(store, true, entries)
+        Self::write_verified(store, mounted_entries(&plan), &mut io::sink())?;
+        Ok(())
+    }
+
+    fn compose_with(
+        store: &RunStore,
+        routes: impl IntoIterator<Item = (String, ObjectId)>,
+        byte_budget: u64,
+        preview_aliases: bool,
+    ) -> io::Result<Self> {
+        let plan = prepare_static_mounts(
+            store,
+            routes,
+            byte_budget,
+            "combined static routes exceed the configured disk budget",
+        )?;
+        Self::seal(store, preview_aliases, mounted_entries(&plan))
     }
 
     fn seal<'a>(
@@ -58,10 +85,29 @@ impl SpooledStaticSite {
         mounted: bool,
         entries: impl IntoIterator<Item = (String, &'a crate::artifacts::ArtifactEntry)>,
     ) -> io::Result<Self> {
-        let pool = LoosePool::open_existing(&store.root().join("artifact-pool"))?;
-        // Anonymous temporary storage belongs to this preview, not the Run
-        // store. No user-owned file can be replaced or exposed by a later open.
+        // Anonymous temporary storage belongs to this serving generation,
+        // not the Run store. A replaced generation survives in-flight reads.
         let mut file = tempfile::tempfile()?;
+        let (files, offset) = Self::write_verified(store, entries, &mut file)?;
+        if file.metadata()?.len() != offset {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "verified preview spool length differs",
+            ));
+        }
+        Ok(Self {
+            file,
+            files,
+            mounted,
+        })
+    }
+
+    fn write_verified<'a>(
+        store: &RunStore,
+        entries: impl IntoIterator<Item = (String, &'a crate::artifacts::ArtifactEntry)>,
+        target: &mut impl Write,
+    ) -> io::Result<(SpoolPaths, u64)> {
+        let pool = LoosePool::open_existing(&store.root().join("artifact-pool"))?;
         let mut files = BTreeMap::new();
         let mut sealed = BTreeMap::<ObjectId, (u64, u64)>::new();
         let mut offset = 0u64;
@@ -80,7 +126,7 @@ impl SpooledStaticSite {
                     part
                 }
                 std::collections::btree_map::Entry::Vacant(row) => {
-                    pool.copy_blob_sized(id, entry.bytes, &mut file)?;
+                    pool.copy_blob_sized(id, entry.bytes, &mut *target)?;
                     let part = (offset, entry.bytes);
                     offset = offset
                         .checked_add(entry.bytes)
@@ -96,17 +142,7 @@ impl SpooledStaticSite {
                 ));
             }
         }
-        if file.metadata()?.len() != offset {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "verified preview spool length differs",
-            ));
-        }
-        Ok(Self {
-            file,
-            files,
-            mounted,
-        })
+        Ok((files, offset))
     }
 
     fn asset_path(&self, url: &str) -> Option<String> {
@@ -123,7 +159,7 @@ impl SpooledStaticSite {
         serve_connections(listener, limit, |stream| self.respond(stream))
     }
 
-    fn respond(&mut self, stream: &mut TcpStream) -> io::Result<()> {
+    pub(crate) fn respond(&mut self, stream: &mut TcpStream) -> io::Result<()> {
         let mut header = [0; MAX_REQUEST];
         let Some((url, head)) = read_request(stream, &mut header)? else {
             return Ok(());
@@ -147,6 +183,18 @@ impl SpooledStaticSite {
         }
         stream.flush()
     }
+}
+
+fn mounted_entries(
+    plan: &super::StaticMountPlan,
+) -> impl Iterator<Item = (String, &crate::artifacts::ArtifactEntry)> {
+    plan.mounts.iter().flat_map(|(mount, id)| {
+        plan.manifests[id]
+            .0
+            .entries
+            .iter()
+            .map(move |item| (format!("{mount}/{}", item.path), item))
+    })
 }
 
 #[cfg(all(test, unix))]

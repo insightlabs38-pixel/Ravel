@@ -14,6 +14,9 @@ pub(super) enum RolloutCommand {
         name: String,
         #[arg(long)]
         port: u16,
+        /// Verify and serve each generation from disk within this logical byte budget.
+        #[arg(long)]
+        spool_budget: Option<u64>,
     },
     /// Register a coherent local OCI Project rollout on a loopback port.
     #[cfg(all(feature = "backend", unix))]
@@ -185,8 +188,15 @@ pub(super) fn run(cli: &crate::Cli, at: &Path, command: &RolloutCommand) -> io::
     }
     let project = crate::cli_project::project_at(at)?;
     match command {
-        RolloutCommand::Init { name, port } => {
-            let status = project.rollout_init(name, *port)?;
+        RolloutCommand::Init {
+            name,
+            port,
+            spool_budget,
+        } => {
+            let status = match spool_budget {
+                Some(bytes) => project.rollout_init_spooled(name, *port, *bytes)?,
+                None => project.rollout_init(name, *port)?,
+            };
             print_rollout(cli, &mut out, &status)
         }
         #[cfg(all(feature = "backend", unix))]
@@ -414,6 +424,9 @@ fn print_rollout(
             state.desired,
             state.serving
         )?;
+        if let Some(bytes) = state.spool_budget {
+            writeln!(out, "Static disk budget per generation: {bytes} bytes")?;
+        }
         if let Some(problem) = &state.problem {
             writeln!(out, "Candidate not activated: {}", problem.escape_debug())?;
         }

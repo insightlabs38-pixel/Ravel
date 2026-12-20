@@ -245,18 +245,28 @@ impl RunStore {
         )))
     }
 }
-pub(crate) type Serving = RwLock<Option<(Uuid, Arc<StaticSite>)>>;
+pub(crate) trait StaticResponse: Send + Sync {
+    fn serve_request(&self, stream: &mut std::net::TcpStream) -> io::Result<()>;
+}
+
+impl StaticResponse for StaticSite {
+    fn serve_request(&self, stream: &mut std::net::TcpStream) -> io::Result<()> {
+        self.respond(stream)
+    }
+}
+
+pub(crate) type Serving<S = StaticSite> = RwLock<Option<(Uuid, Arc<S>)>>;
 
 /// Run the same blocking loopback listener and independent reconciler for
 /// both standalone static deployments and coherent Project rollouts.
-pub(crate) fn serve_supervised(
+pub(crate) fn serve_supervised<S: StaticResponse>(
     mut wake: crate::deployment_events::Wake<'_>,
     mut c: Connection,
     listener: std::net::TcpListener,
     requests: Option<usize>,
-    initial: Option<(Uuid, Arc<StaticSite>)>,
+    initial: Option<(Uuid, Arc<S>)>,
     ready: impl Fn(&std::net::TcpListener) -> io::Result<bool>,
-    mut reconcile: impl FnMut(&mut Connection, &Serving) -> io::Result<()> + Send,
+    mut reconcile: impl FnMut(&mut Connection, &Serving<S>) -> io::Result<()> + Send,
 ) -> io::Result<()> {
     let stop = wake.stop_notifier()?;
     let stopped = AtomicBool::new(false);
@@ -293,10 +303,10 @@ pub(crate) fn serve_supervised(
     })
 }
 
-fn serve(
+fn serve<S: StaticResponse>(
     listener: std::net::TcpListener,
     requests: Option<usize>,
-    live: &Serving,
+    live: &Serving<S>,
     ready: impl Fn(&std::net::TcpListener) -> io::Result<bool>,
 ) -> io::Result<()> {
     let mut count = 0;
@@ -309,7 +319,7 @@ fn serve(
                     .as_ref()
                     .map(|(_, site)| Arc::clone(site));
                 if let Some(site) = site {
-                    let _ = site.respond(&mut connection);
+                    let _ = site.serve_request(&mut connection);
                 } else {
                     let _ = connection.set_write_timeout(Some(Duration::from_secs(1)));
                     let _ = connection.write_all(b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");

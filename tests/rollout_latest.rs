@@ -467,3 +467,214 @@ fn latest_rollout_selects_exact_full_run_not_newer_cache_and_reuses_unchanged_pl
         .success()
     );
 }
+
+#[test]
+fn spooled_rollout_exceeds_inline_budget_and_recovers_across_server_restarts() {
+    use ravel::project_release::ReleaseSpec;
+    const PAYLOAD: usize = 9 << 20;
+    let scratch = tempfile::tempdir().unwrap();
+    let src = scratch.path().join("src");
+    let dst = scratch.path().join("project");
+    fs::create_dir(&src).unwrap();
+    fs::create_dir(&dst).unwrap();
+    let repo = Repository::initialize(&src).unwrap();
+    let project = Project::initialize(&dst, "spooled-proof").unwrap();
+    project
+        .add_component(
+            &repo,
+            ComponentSpec {
+                name: "app".into(),
+                mount: "app".into(),
+                role: "source".into(),
+                requires: vec![],
+            },
+        )
+        .unwrap();
+    fs::write(src.join("pipeline.toml"), format!(
+        "schema=1\nname='spool'\n[[tasks]]\nname='build'\nargv=['/bin/sh','-c','cat app/page > index.html; dd if=/dev/zero of=a.bin bs=1048576 count={blocks}; cp a.bin b.bin']\ninputs=['app/page']\noutputs=['index.html','a.bin','b.bin']\n", blocks=PAYLOAD / (1<<20)
+    )).unwrap();
+    let call = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .arg("--json")
+            .arg("--at")
+            .arg(&dst)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let strict = |args: &[&str]| {
+        let result = call(args);
+        assert!(
+            result.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&result.stdout).unwrap()
+    };
+    let release = ReleaseSpec::parse(
+        "schema=1\nmigration='none'\n[[services]]\nname='docs'\ntask='build'\n[[services]]\nname='site'\ntask='build'\n",
+    ).unwrap();
+    let new_source = |page: &[u8]| {
+        fs::write(src.join("page"), page).unwrap();
+        repo.stage_files(vec![
+            "page".parse().unwrap(),
+            "pipeline.toml".parse().unwrap(),
+        ])
+        .unwrap();
+        repo.commit_staged(
+            &"main".parse().unwrap(),
+            Identity {
+                name: b"Builder".to_vec(),
+                email: b"builder@example.test".to_vec(),
+                seconds: 1,
+                offset_minutes: 0,
+            },
+            b"static candidate".to_vec(),
+        )
+        .unwrap();
+        let snapshot = strict(&["project", "snapshot", "create", "--pin", "app=branch:main"])["snapshot"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let report = strict(&[
+            "pipeline",
+            "run",
+            "pipeline.toml",
+            "--snapshot",
+            &snapshot,
+            "--component",
+            "app",
+            "--trusted-host",
+        ]);
+        (
+            snapshot
+                .parse::<ravel::snapshots::SnapshotSelector>()
+                .unwrap(),
+            report["run"]["id"].as_str().unwrap().parse().unwrap(),
+        )
+    };
+    let reserve = || TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let (inline, small, selected) = (reserve(), reserve(), reserve());
+    let (inline_port, small_port, port) = (
+        inline.local_addr().unwrap().port(),
+        small.local_addr().unwrap().port(),
+        selected.local_addr().unwrap().port(),
+    );
+    let budget = (4 * PAYLOAD + 2 * b"first!".len()) as u64;
+    project.rollout_init("inline", inline_port).unwrap();
+    project
+        .rollout_init_spooled("under", small_port, budget - 1)
+        .unwrap();
+    assert!(project.rollout_init_spooled("bad", port, 0).is_err());
+    let initialized = strict(&[
+        "project",
+        "rollout",
+        "init",
+        "wide",
+        "--port",
+        &port.to_string(),
+        "--spool-budget",
+        &budget.to_string(),
+    ]);
+    assert_eq!(initialized["rollout"]["spool_budget"], budget);
+    drop((inline, small, selected));
+
+    let (first_snapshot, first_run) = new_source(b"first!");
+    for name in ["inline", "under"] {
+        assert!(
+            project
+                .rollout_promote(name, None, &first_snapshot, first_run, &release)
+                .is_err()
+        );
+        assert!(project.rollout_status(name).unwrap().desired.is_none());
+    }
+    let committed = project
+        .rollout_promote("wide", None, &first_snapshot, first_run, &release)
+        .unwrap();
+    let fetch = |requests: &[(&str, &str)]| {
+        let server = Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .arg("--at")
+            .arg(&dst)
+            .args([
+                "project",
+                "rollout",
+                "serve",
+                "wide",
+                "--requests",
+                &requests.len().to_string(),
+            ])
+            .spawn()
+            .unwrap();
+        struct Reap(std::process::Child);
+        impl Drop for Reap {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let mut server = Reap(server);
+        let responses: Vec<_> = requests.iter().map(|(method, route)| {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            let mut socket = loop {
+                match TcpStream::connect((Ipv4Addr::LOCALHOST, port)) {
+                    Ok(socket) => break socket,
+                    Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused && Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("static rollout connection: {error}"),
+                }
+            };
+            socket.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
+            write!(socket, "{method} {route} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").unwrap();
+            let mut response = Vec::new();
+            socket.read_to_end(&mut response).unwrap();
+            let split = response.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+            assert!(response.starts_with(b"HTTP/1.1 200 OK"));
+            let header = String::from_utf8(response[..split].to_vec()).unwrap();
+            (header, response.split_off(split + 4))
+        }).collect();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            if let Some(exit) = server.0.try_wait().unwrap() {
+                assert!(exit.success());
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "rollout supervisor did not drain"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        responses
+    };
+    let initial = fetch(&[
+        ("HEAD", "/docs/a.bin"),
+        ("GET", "/site/index.html"),
+        ("GET", "/docs/b.bin"),
+    ]);
+    assert!(initial[0].0.contains(&format!("Content-Length: {PAYLOAD}")));
+    assert!(initial[0].1.is_empty());
+    assert_eq!(initial[1].1, b"first!");
+    assert_eq!(initial[2].1.len(), PAYLOAD);
+    assert!(initial[2].1.iter().all(|&byte| byte == 0));
+    assert_eq!(
+        project.rollout_status("wide").unwrap().serving,
+        Some(committed.id)
+    );
+
+    let (next_snapshot, next_run) = new_source(b"second");
+    let next = project
+        .rollout_promote(
+            "wide",
+            Some(committed.id),
+            &next_snapshot,
+            next_run,
+            &release,
+        )
+        .unwrap();
+    assert_eq!(fetch(&[("GET", "/docs/index.html")])[0].1, b"second");
+    project
+        .rollout_rollback("wide", next.id, committed.id)
+        .unwrap();
+    assert_eq!(fetch(&[("GET", "/site/index.html")])[0].1, b"first!");
+}

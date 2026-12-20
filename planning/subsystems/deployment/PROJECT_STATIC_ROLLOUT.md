@@ -165,3 +165,20 @@ verified payloads occupy one physical spool range. This does not publish
 a release, change the persistent serving budget, or confer Run authority.
 [Receipt](../../research/deployment/COMPOSED_STATIC_PREVIEW.json) and
 [reproducer](../../../scripts/composed-preview-holdout.py).
+
+### Serve larger followed static generations
+
+Register a separate local rollout with
+`ravel project rollout init NAME --port PORT --spool-budget BYTES`.
+This operator-approved byte budget is persisted with the rollout, not read
+from the release spec. Each generation charges all its logical route bytes
+before opening the spool and verifies repeated Blob bodies once. The
+authorization to promote still requires the exact successful full Run.
+The default rollout remains in-memory at its original bound.
+
+The supervisor seals a candidate before switching, preserves the previously
+served generation on failure, and keeps the old spool for an in-flight
+response. Allow disk space for both generations during a switch. A restart
+rebuilds a private spool from the retained verified outputs rather than
+trusting a stale temporary file. This profile is for static-only rollouts;
+it does not change backend proxy limits or archive admission.

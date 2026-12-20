@@ -1,7 +1,7 @@
 //! Coherent loopback static deployments from exact, verified Project release plans.
 use crate::{
     object::ObjectId,
-    preview::StaticSite,
+    preview::{SpooledStaticSite, StaticSite},
     project::{METADATA, Project},
     project_manifest::valid_name,
     project_release::{Migration, ReleaseEvidence, ReleaseSpec},
@@ -26,6 +26,8 @@ pub struct ProjectRolloutStatus {
     pub serving: Option<Uuid>,
     pub problem: Option<String>,
     pub backend: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spool_budget: Option<u64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -48,12 +50,32 @@ impl Project {
     }
 
     pub fn rollout_init(&self, name: &str, port: u16) -> io::Result<ProjectRolloutStatus> {
-        self.rollout_initialize(name, port, false)
+        self.rollout_initialize(name, port, false, None)
+    }
+
+    /// Register a static rollout with an owner-configured per-generation
+    /// logical disk budget. The release spec cannot increase this budget.
+    pub fn rollout_init_spooled(
+        &self,
+        name: &str,
+        port: u16,
+        byte_budget: u64,
+    ) -> io::Result<ProjectRolloutStatus> {
+        let bytes = i64::try_from(byte_budget)
+            .ok()
+            .filter(|&value| value > 0)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "spool budget must be a positive SQLite byte count",
+                )
+            })?;
+        self.rollout_initialize(name, port, false, Some(bytes))
     }
 
     #[cfg(all(feature = "backend", unix))]
     pub fn rollout_init_backend(&self, name: &str, port: u16) -> io::Result<ProjectRolloutStatus> {
-        self.rollout_initialize(name, port, true)
+        self.rollout_initialize(name, port, true, None)
     }
 
     fn rollout_initialize(
@@ -61,6 +83,7 @@ impl Project {
         name: &str,
         port: u16,
         backend: bool,
+        spool_budget: Option<i64>,
     ) -> io::Result<ProjectRolloutStatus> {
         if !valid_name(name) || port == 0 || (backend && port < 1024) {
             return invalid("Project rollout requires a valid name and fixed loopback port");
@@ -108,6 +131,20 @@ impl Project {
             tx.execute(
                 "INSERT INTO project_runtime_rollouts VALUES(?1,?2)",
                 params![name, Uuid::new_v4().to_string()],
+            )
+            .map_err(sql_error)?;
+        }
+        if let Some(bytes) = spool_budget {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS project_spooled_rollouts(
+                    name TEXT PRIMARY KEY COLLATE NOCASE REFERENCES project_rollouts(name),
+                    byte_budget INTEGER NOT NULL CHECK(byte_budget>0)
+                ) WITHOUT ROWID, STRICT;",
+            )
+            .map_err(sql_error)?;
+            tx.execute(
+                "INSERT INTO project_spooled_rollouts VALUES(?1,?2)",
+                params![name, bytes],
             )
             .map_err(sql_error)?;
         }
@@ -259,7 +296,12 @@ impl Project {
             #[cfg(not(feature = "backend"))]
             return invalid("this build does not support Project backend rollouts");
         } else {
-            load(&store, self.info().id, release, evidence)?;
+            let routes = static_routes(self.info().id, release, evidence)?;
+            if let Some(bytes) = spool_budget(&db, name)? {
+                SpooledStaticSite::preflight_rollout(&store, routes, bytes)?;
+            } else {
+                StaticSite::compose(&store, release.parse().map_err(io::Error::other)?, routes)?;
+            }
         }
         let encoded = serde_json::to_string(evidence).map_err(io::Error::other)?;
         if encoded.len() > 64 << 10 {
@@ -393,9 +435,15 @@ impl Project {
         let wake = crate::deployment_events::Wake::register_project(&store, &initial.name)?;
         let live = initial.serving.and_then(|id| {
             let (release, evidence) = generation(&c, &initial.name, id).ok()?;
-            load(&store, self.info().id, &release, &evidence)
-                .ok()
-                .map(|site| (id, Arc::new(site)))
+            load(
+                &store,
+                self.info().id,
+                &release,
+                &evidence,
+                initial.spool_budget,
+            )
+            .ok()
+            .map(|site| (id, Arc::new(site)))
         });
         let mut tried: Option<(Option<Uuid>, bool)> = None;
         let mut follow_error = None;
@@ -411,8 +459,14 @@ impl Project {
             let next = desired
                 .map(|id| {
                     let (release, evidence) = generation(db, &initial.name, id)?;
-                    load(&store, self.info().id, &release, &evidence)
-                        .map(|site| (id, Arc::new(site)))
+                    load(
+                        &store,
+                        self.info().id,
+                        &release,
+                        &evidence,
+                        initial.spool_budget,
+                    )
+                    .map(|site| (id, Arc::new(site)))
                 })
                 .transpose();
             let mut serving = live
@@ -640,12 +694,78 @@ fn runtime_owner(c: &Connection, name: &str) -> io::Result<Option<Uuid>> {
     .transpose()
 }
 
+fn spool_budget(c: &Connection, name: &str) -> io::Result<Option<u64>> {
+    let present: bool = c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='project_spooled_rollouts' AND type='table')",
+        [],
+        |r| r.get(0)
+    ).map_err(sql_error)?;
+    if !present {
+        return Ok(None);
+    }
+    let budget = c
+        .query_row(
+            "SELECT byte_budget FROM project_spooled_rollouts WHERE name=?1",
+            [name],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()
+        .map_err(sql_error)?;
+    budget
+        .map(|bytes| {
+            u64::try_from(bytes)
+                .ok()
+                .filter(|&value| value > 0)
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid persisted static spool budget",
+                    )
+                })
+        })
+        .transpose()
+}
+
+enum RolloutSite {
+    Inline(StaticSite),
+    Spooled(std::sync::Mutex<SpooledStaticSite>),
+}
+
+impl crate::deployment::StaticResponse for RolloutSite {
+    fn serve_request(&self, stream: &mut std::net::TcpStream) -> io::Result<()> {
+        match self {
+            Self::Inline(site) => site.respond(stream),
+            Self::Spooled(site) => site
+                .lock()
+                .map_err(|_| io::Error::other("static spool poisoned"))?
+                .respond(stream),
+        }
+    }
+}
+
 fn load(
     store: &RunStore,
     project: Uuid,
     id: &str,
     evidence: &ReleaseEvidence,
-) -> io::Result<StaticSite> {
+    byte_budget: Option<u64>,
+) -> io::Result<RolloutSite> {
+    let routes = static_routes(project, id, evidence)?;
+    if let Some(bytes) = byte_budget {
+        SpooledStaticSite::compose_rollout(store, routes, bytes)
+            .map(std::sync::Mutex::new)
+            .map(RolloutSite::Spooled)
+    } else {
+        StaticSite::compose(store, id.parse().map_err(io::Error::other)?, routes)
+            .map(RolloutSite::Inline)
+    }
+}
+
+fn static_routes(
+    project: Uuid,
+    id: &str,
+    evidence: &ReleaseEvidence,
+) -> io::Result<Vec<(String, ObjectId)>> {
     if evidence.schema != 1 || evidence.project != project || evidence.identity()? != id {
         return invalid("Project rollout evidence identity mismatch");
     }
@@ -663,7 +783,7 @@ fn load(
     {
         return invalid("a static Project rollout cannot activate a backend service");
     }
-    let artifacts = evidence
+    evidence
         .services
         .iter()
         .map(|row| {
@@ -672,12 +792,7 @@ fn load(
                 row.artifact.parse().map_err(io::Error::other)?,
             ))
         })
-        .collect::<io::Result<Vec<_>>>()?;
-    StaticSite::compose(
-        store,
-        id.parse::<ObjectId>().map_err(io::Error::other)?,
-        artifacts,
-    )
+        .collect()
 }
 
 pub(crate) fn generation(
@@ -722,6 +837,7 @@ pub(crate) fn status(c: &Connection, name: &str) -> io::Result<ProjectRolloutSta
     };
     Ok(ProjectRolloutStatus {
         backend: runtime_owner(c, &name)?.is_some(),
+        spool_budget: spool_budget(c, &name)?,
         name,
         port,
         desired: uuid(desired)?,
