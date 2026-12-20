@@ -1,0 +1,490 @@
+//! Portable, non-authoritative recovery of a recorded static release.
+use crate::{
+    artifacts::Artifact,
+    io::{publish_new, read_bounded, require_canonical_json},
+    object::{ObjectId, blob_hasher},
+    pipeline::Pipeline,
+    project::{METADATA, Project},
+    project_exchange::restore_snapshot_bundle,
+    project_release::{Migration, ReleaseEvidence},
+    project_rollout::{generation, status},
+    repository::sql_error,
+    run_store::RunStore,
+    snapshots::SnapshotSelector,
+};
+use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
+use cap_std::{
+    ambient_authority,
+    fs::{Dir, OpenOptions},
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    io::{self, Read},
+    path::Path,
+};
+use uuid::Uuid;
+
+const MANIFEST: &str = "REPRODUCTION.json";
+const SOURCE: &str = "source.rvp";
+const MAX_MANIFEST: u64 = 4 << 20;
+const MAX_SOURCE: u64 = 3 << 30;
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Archive {
+    schema: u8,
+    rollout: String,
+    generation: Uuid,
+    release: String,
+    evidence: ReleaseEvidence,
+    pipeline: Pipeline,
+    source_bytes: u64,
+    source_digest: String,
+    artifacts: Vec<Artifact>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ReleaseArchiveReceipt {
+    pub id: String,
+    pub project: Uuid,
+    pub snapshot: String,
+    pub content: String,
+    pub generation: Uuid,
+    pub release: String,
+    pub run: Uuid,
+    pub artifacts: usize,
+    pub files: usize,
+    pub source_bytes: u64,
+}
+
+impl Archive {
+    fn validate(&self) -> io::Result<()> {
+        if self.schema != 1
+            || self.generation.is_nil()
+            || self.evidence.project.is_nil()
+            || self.evidence.migration != Migration::None
+            || self.evidence.schema != 1
+            || self.evidence.identity()? != self.release
+            || self.pipeline.identity()?.to_string() != self.evidence.pipeline
+            || !(1..=MAX_SOURCE).contains(&self.source_bytes)
+            || !(1..=64).contains(&self.evidence.services.len())
+            || !crate::project_manifest::valid_name(&self.rollout)
+        {
+            return invalid("release archive identity or bounds do not match");
+        }
+        #[cfg(feature = "backend")]
+        if self
+            .evidence
+            .services
+            .iter()
+            .any(|row| row.backend.is_some())
+        {
+            return invalid("static release archives do not export backend environment settings");
+        }
+        for id in [
+            &self.source_digest,
+            &self.evidence.snapshot,
+            &self.evidence.content,
+            &self.evidence.config,
+        ] {
+            if id
+                .parse::<ObjectId>()
+                .map_err(io::Error::other)?
+                .to_string()
+                != *id
+            {
+                return invalid("release archive ID is not canonical");
+            }
+        }
+        let needed: BTreeSet<_> = self.evidence.services.iter().map(|r| &r.artifact).collect();
+        if !self.artifacts.windows(2).all(|w| w[0].id < w[1].id)
+            || self
+                .artifacts
+                .iter()
+                .map(|a| &a.id)
+                .collect::<BTreeSet<_>>()
+                != needed
+        {
+            return invalid("release archive artifact membership does not match its release");
+        }
+        for artifact in &self.artifacts {
+            artifact.validate_manifest()?;
+            crate::artifacts::require_output_modes(artifact)?;
+        }
+        Ok(())
+    }
+    fn receipt(&self, bytes: &[u8]) -> ReleaseArchiveReceipt {
+        let mut hash = blake3::Hasher::new_derive_key("ravel static release archive v1");
+        hash.update(bytes);
+        ReleaseArchiveReceipt {
+            id: hash.finalize().to_hex().to_string(),
+            project: self.evidence.project,
+            snapshot: self.evidence.snapshot.clone(),
+            content: self.evidence.content.clone(),
+            generation: self.generation,
+            release: self.release.clone(),
+            run: self.evidence.run,
+            artifacts: self.artifacts.len(),
+            files: self.artifacts.iter().map(|a| a.entries.len()).sum(),
+            source_bytes: self.source_bytes,
+        }
+    }
+}
+
+impl Project {
+    /// Create a new archive; capture source and outputs without exporting a live Runtime.
+    pub fn export_static_generation(
+        &self,
+        name: &str,
+        id: Uuid,
+        into: &Path,
+    ) -> io::Result<ReleaseArchiveReceipt> {
+        platform()?;
+        let metadata = self.info().root.join(METADATA);
+        let store = RunStore::open_read_only(&metadata)?;
+        let mut c = store.connection()?;
+        let tx = c.transaction().map_err(sql_error)?;
+        let active = status(&tx, name)?;
+        if active.backend {
+            return invalid("static release archives do not export backend environment settings");
+        }
+        let (release, evidence) = generation(&tx, &active.name, id)?;
+        // Reuse the exact generation-to-Snapshot, Run and attempt checks.
+        let trace = self.rollout_trace(name, Some(id), false)?;
+        if trace
+            .generations
+            .first()
+            .is_none_or(|row| row.release != release)
+        {
+            return invalid("static generation changed before archival");
+        }
+        let pipeline = store.definition(evidence.run)?;
+        let selected = SnapshotSelector::Id(evidence.snapshot.parse().map_err(io::Error::other)?);
+        let parent = into
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let target_parent = fs::canonicalize(parent)?;
+        // An archive is independent work, not repository metadata.
+        let snapshot = self.resolve_snapshot(&selected)?;
+        let members = crate::project::bindings(&self.connection()?)?;
+        if target_parent.starts_with(&metadata) {
+            return invalid("release archive cannot be placed inside Project metadata");
+        }
+        for pin in &snapshot.pins {
+            let repo = crate::snapshots::bound_repository(&members, pin.component, pin.repository)?;
+            if target_parent.starts_with(repo.pool().root())
+                || target_parent.starts_with(repo.info().root.join(".ravel"))
+            {
+                return invalid(
+                    "release archive cannot be placed inside repository metadata or a pool",
+                );
+            }
+        }
+        let ids: BTreeSet<ObjectId> = evidence
+            .services
+            .iter()
+            .map(|row| row.artifact.parse().map_err(io::Error::other))
+            .collect::<io::Result<_>>()?;
+        crate::bundle::restore_new(
+            into,
+            |stage| {
+                let source_path = stage.join(SOURCE);
+                let source = self.write_snapshot_bundle_compact(&selected, &source_path)?;
+                if source.project != evidence.project || source.snapshot != evidence.snapshot {
+                    return invalid("archived source differs from the recorded release");
+                }
+                let cap = Dir::open_ambient_dir(stage, ambient_authority())?;
+                let (source_bytes, source_digest) = hash_file(&cap, SOURCE)?;
+                let target = stage.join("artifacts");
+                fs::create_dir(&target)?;
+                let mut artifacts = Vec::with_capacity(ids.len());
+                for id in ids {
+                    artifacts.push(store.materialize_artifact(id, &target.join(id.to_string()))?);
+                }
+                let manifest = Archive {
+                    schema: 1,
+                    rollout: active.name,
+                    generation: id,
+                    release,
+                    evidence,
+                    pipeline,
+                    source_bytes,
+                    source_digest,
+                    artifacts,
+                };
+                manifest.validate()?;
+                let raw = serde_json::to_vec(&manifest).map_err(io::Error::other)?;
+                if raw.len() as u64 > MAX_MANIFEST {
+                    return invalid("release archive manifest exceeds its limit");
+                }
+                publish_new(&stage.join(MANIFEST), &raw)?;
+                Ok(manifest.receipt(&raw))
+            },
+            || {},
+        )
+    }
+}
+
+/// Verify independently with the sender entirely offline. The only optional
+/// restore is a fresh native source Project; outputs remain in the archive.
+pub fn verify_static_generation_archive(
+    path: &Path,
+    expected: Option<ObjectId>,
+    restore: Option<&Path>,
+) -> io::Result<ReleaseArchiveReceipt> {
+    platform()?;
+    let root = fs::canonicalize(path)?;
+    if let Some(into) = restore {
+        let leaf = into
+            .file_name()
+            .ok_or_else(|| io::Error::other("restore requires a directory name"))?;
+        let parent = into
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let dest = fs::canonicalize(parent)?.join(leaf);
+        if dest.starts_with(&root) || root.starts_with(&dest) {
+            return invalid("restored Project must be separate from the release archive");
+        }
+        match fs::symlink_metadata(&dest) {
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "restore destination is occupied",
+                ));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let cap = Dir::open_ambient_dir(&root, ambient_authority())?;
+    let mut expected_root =
+        BTreeMap::from([(MANIFEST, false), (SOURCE, false), ("artifacts", true)]);
+    for entry in cap.entries()? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let is_directory =
+            if let Some(kind) = name.to_str().and_then(|name| expected_root.remove(name)) {
+                kind
+            } else {
+                return invalid("unexpected entry at the release archive root");
+            };
+        let ty = entry.file_type()?;
+        if (is_directory && !ty.is_dir()) || (!is_directory && !ty.is_file()) {
+            return invalid("release archive root entry has the wrong type");
+        }
+    }
+    if !expected_root.is_empty() {
+        return invalid("required release archive root entry is missing");
+    }
+    let raw = read_bounded(ordinary_file(&cap, MANIFEST)?, MAX_MANIFEST)?;
+    let manifest: Archive = serde_json::from_slice(&raw).map_err(io::Error::other)?;
+    require_canonical_json(&manifest, &raw, "release archive manifest is not canonical")?;
+    manifest.validate()?;
+    let receipt = manifest.receipt(&raw);
+    if expected.is_some_and(|id| id.to_string() != receipt.id) {
+        return invalid("release archive does not match the independently expected ID");
+    }
+    verify_artifacts(&cap, &manifest.artifacts)?;
+    let reference = "main".parse().map_err(io::Error::other)?;
+    let scratch = tempfile::Builder::new()
+        .prefix(".ravel-verify-release-")
+        .tempdir()?;
+    let source_bytes = scratch.path().join(SOURCE);
+    let mut output = fs::File::create_new(&source_bytes)?;
+    let mut source = ordinary_file(&cap, SOURCE)?;
+    if source.metadata()?.len() != manifest.source_bytes {
+        return invalid("release archive source file length differs");
+    }
+    let (bytes, digest) = hash_stream(&mut source, &mut output)?;
+    if bytes != manifest.source_bytes || digest != manifest.source_digest {
+        return invalid("release archive source body does not match its recorded seal");
+    }
+    drop(output);
+    let verified = scratch.path().join("verified");
+    let restored = restore_snapshot_bundle(&source_bytes, &verified, &reference)?;
+    if restored.project != receipt.project || restored.snapshot != receipt.snapshot {
+        return invalid("release archive restored a different Project Snapshot");
+    }
+    let checked = Project::open_read_only(&verified)?;
+    let id = receipt.snapshot.parse().map_err(io::Error::other)?;
+    let snapshot = checked
+        .snapshot(id)?
+        .ok_or_else(|| io::Error::other("restore did not retain the exact Snapshot"))?;
+    if snapshot.content.to_string() != receipt.content {
+        return invalid("release archive effective source identity differs");
+    }
+    let config = manifest.evidence.config.parse().map_err(io::Error::other)?;
+    let mut exact_config = false;
+    let members = crate::project::bindings(&checked.connection()?)?;
+    for pin in &snapshot.pins {
+        let repo = crate::snapshots::bound_repository(&members, pin.component, pin.repository)?;
+        match repo.content(config) {
+            Ok(Some(body)) => {
+                let body = std::str::from_utf8(&body).map_err(io::Error::other)?;
+                exact_config = Pipeline::parse(body)? == manifest.pipeline;
+                if exact_config {
+                    break;
+                }
+            }
+            Ok(None) => continue,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    if !exact_config {
+        return invalid("release archive does not retain the recorded pipeline configuration");
+    }
+    if let Some(into) = restore {
+        // The immutable verified byte source is private here, not the
+        // caller-supplied directory. Use the same no-replace native restore.
+        restore_snapshot_bundle(&source_bytes, into, &reference)?;
+    }
+    Ok(receipt)
+}
+
+fn ordinary_file(cap: &Dir, name: &str) -> io::Result<std::fs::File> {
+    let file = cap
+        .open_with(
+            name,
+            OpenOptions::new().read(true).follow(FollowSymlinks::No),
+        )?
+        .into_std();
+    if !file.metadata()?.is_file() {
+        return invalid("release archive entry is not an ordinary file");
+    }
+    Ok(file)
+}
+fn hash_file(cap: &Dir, name: &str) -> io::Result<(u64, String)> {
+    hash_stream(&mut ordinary_file(cap, name)?, &mut io::sink())
+}
+fn hash_stream(source: &mut impl Read, output: &mut impl io::Write) -> io::Result<(u64, String)> {
+    let mut hash = blake3::Hasher::new_derive_key("ravel static release source archive v1");
+    let mut buffer = [0; 64 << 10];
+    let mut size = 0;
+    loop {
+        let n = source.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        size += n as u64;
+        if size > MAX_SOURCE {
+            return invalid("release source archive exceeds its byte limit");
+        }
+        hash.update(&buffer[..n]);
+        output.write_all(&buffer[..n])?;
+    }
+    Ok((size, hash.finalize().to_hex().to_string()))
+}
+fn verify_artifacts(cap: &Dir, artifacts: &[Artifact]) -> io::Result<()> {
+    let base = crate::restore::open_parent(cap.try_clone()?, "artifacts")?;
+    let mut folders: BTreeSet<_> = artifacts.iter().map(|a| a.id.as_str()).collect();
+    for row in base.entries()? {
+        let row = row?;
+        if !row.file_type()?.is_dir()
+            || !row
+                .file_name()
+                .to_str()
+                .is_some_and(|name| folders.remove(name))
+        {
+            return invalid("unexpected artifact directory in release archive");
+        }
+    }
+    if !folders.is_empty() {
+        return invalid("artifact directory is missing");
+    }
+    for artifact in artifacts {
+        let root = crate::restore::open_parent(base.try_clone()?, &artifact.id)?;
+        let expected = artifact
+            .entries
+            .iter()
+            .map(|e| (e.path.as_str(), e))
+            .collect();
+        let count = verify_files(&root, "", &expected, 0)?;
+        if count != artifact.entries.len() {
+            return invalid("an archived output is missing");
+        }
+    }
+    Ok(())
+}
+fn verify_files(
+    dir: &Dir,
+    prefix: &str,
+    expected: &BTreeMap<&str, &crate::artifacts::ArtifactEntry>,
+    depth: usize,
+) -> io::Result<usize> {
+    if depth > 256 {
+        return invalid("archive path depth exceeds its bound");
+    }
+    let mut count = 0;
+    for item in dir.entries()? {
+        let item = item?;
+        let name = item.file_name();
+        let name = name
+            .to_str()
+            .ok_or_else(|| io::Error::other("archive name is not UTF-8"))?;
+        let path = if prefix.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{prefix}/{name}")
+        };
+        let ty = item.file_type()?;
+        if ty.is_dir() {
+            let start = format!("{path}/");
+            if !expected
+                .range(start.as_str()..)
+                .next()
+                .is_some_and(|(&key, _)| key.starts_with(&start))
+            {
+                return invalid("unexpected directory in archived artifact");
+            }
+            count += verify_files(
+                &crate::restore::open_parent(dir.try_clone()?, name)?,
+                &path,
+                expected,
+                depth + 1,
+            )?;
+        } else if ty.is_file() {
+            let item = expected
+                .get(path.as_str())
+                .ok_or_else(|| io::Error::other("unexpected archived output"))?;
+            let mut file = ordinary_file(dir, name)?;
+            let observed = file.metadata()?;
+            if observed.len() != item.bytes {
+                return invalid("archived output length differs");
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if (observed.permissions().mode() & 0o111 != 0) != (item.mode == 2) {
+                    return invalid("archived output mode differs");
+                }
+            }
+            let mut digest = blob_hasher(item.bytes);
+            let copied = io::copy(&mut file.by_ref().take(item.bytes + 1), &mut digest)?;
+            if copied != item.bytes || digest.finalize().to_hex().as_str() != item.blob {
+                return invalid("archived output bytes differ");
+            }
+            count += 1;
+        } else {
+            return invalid("archived output is not an ordinary file");
+        }
+    }
+    Ok(count)
+}
+fn platform() -> io::Result<()> {
+    if cfg!(any(target_os = "linux", target_os = "macos", windows)) {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "release archive requires native no-replace publication",
+        ))
+    }
+}
+fn invalid<T>(message: &str) -> io::Result<T> {
+    Err(io::Error::new(io::ErrorKind::InvalidData, message))
+}

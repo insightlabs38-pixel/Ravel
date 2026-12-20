@@ -82,6 +82,7 @@ pub mod project_workspace;
 mod project_writable_workspace;
 pub mod rebase;
 pub mod refs;
+pub mod release_archive;
 pub mod replay;
 pub mod repository;
 pub mod repository_archive;

@@ -64,6 +64,8 @@ on:
       - 'src/deployment_events.rs'
       - 'src/project_events.rs'
       - 'src/project_rollout.rs'
+      - 'src/release_archive.rs'
+      - 'tests/release_archive.rs'
       - 'src/project_session.rs'
       - 'src/preview.rs'
       - 'src/pack_catalog.rs'

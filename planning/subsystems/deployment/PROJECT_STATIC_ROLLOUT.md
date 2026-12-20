@@ -97,3 +97,22 @@ The default reads no artifact payload bodies. `--deep` can report verified,
 missing, or unreadable/invalid bodies while retaining the provenance lines;
 a mismatched Run, release or artifact manifest instead fails. The result
 does not launch a provider, check live routes, or grant deployment authority.
+
+## Reproduce a historical static release offline
+
+Use `ravel project rollout export-generation NAME --generation EXACT_UUID
+--into NEW_ARCHIVE`. The package retains that generation's exact published
+native source closure, semantic pipeline definition, recorded release and
+Run identities, and independently verified output trees. A shared artifact
+is exported once. It is a private archive by default, not a live deployment
+or a signature, and does not include ambient credentials, runtime databases,
+or backend environment settings. Its tracked source history and outputs
+can themselves contain sensitive project material.
+
+`ravel project verify-release-archive ARCHIVE --expect ARCHIVE_ID
+[--restore-project NEW_PROJECT]` works without the sender. It checks the
+expected package ID (when provided separately), release identity, artifact
+membership, every output's bytes and mode, and the native source history.
+The optional restore creates a separately owned source Project with no CI
+or deployment authority. This restores neither the external machine state
+nor a serving route. The output files are already available in the archive.

@@ -115,6 +115,14 @@ pub(super) enum ProjectCommand {
         #[arg(long)]
         into: PathBuf,
     },
+    /// Verify a static release archive offline and optionally restore only its native source.
+    VerifyReleaseArchive {
+        archive: PathBuf,
+        #[arg(long)]
+        expect: Option<ObjectId>,
+        #[arg(long)]
+        restore_project: Option<PathBuf>,
+    },
     /// Verify one published Snapshot ancestry, its bindings and exact native retention.
     Doctor {
         snapshot: Option<ravel::snapshots::SnapshotSelector>,
@@ -258,6 +266,14 @@ pub(super) enum RolloutCommand {
     },
     Status {
         name: String,
+    },
+    /// Archive an exact static generation's native source, pipeline and verified outputs.
+    ExportGeneration {
+        name: String,
+        #[arg(long)]
+        generation: uuid::Uuid,
+        #[arg(long)]
+        into: PathBuf,
     },
     /// Explain the exact source pins and task outputs of recorded generations.
     Trace {
@@ -518,6 +534,19 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
         }
         return Ok(());
     }
+    if let ProjectCommand::VerifyReleaseArchive {
+        archive,
+        expect,
+        restore_project,
+    } = command
+    {
+        let receipt = ravel::release_archive::verify_static_generation_archive(
+            archive,
+            *expect,
+            restore_project.as_deref(),
+        )?;
+        return print_release_archive(cli, &mut out, &receipt);
+    }
     let project = project_at(&at)?;
     match command {
         ProjectCommand::Init { .. }
@@ -526,7 +555,10 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
         | ProjectCommand::ExpandBundle { .. }
         | ProjectCommand::RestoreRefs { .. }
         | ProjectCommand::VerifyBundleRefs { .. }
-        | ProjectCommand::VerifyBundle { .. } => Err(invalid("expected an existing Project")),
+        | ProjectCommand::VerifyBundle { .. }
+        | ProjectCommand::VerifyReleaseArchive { .. } => {
+            Err(invalid("expected an existing Project"))
+        }
         #[cfg(unix)]
         ProjectCommand::BisectComposition {
             good,
@@ -862,6 +894,14 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
             RolloutCommand::Status { name } => {
                 let status = project.rollout_status(name)?;
                 print_rollout(cli, &mut out, &status)
+            }
+            RolloutCommand::ExportGeneration {
+                name,
+                generation,
+                into,
+            } => {
+                let receipt = project.export_static_generation(name, *generation, into)?;
+                print_release_archive(cli, &mut out, &receipt)
             }
             RolloutCommand::Trace { .. } => unreachable!("read-only trace handled above"),
             RolloutCommand::Retry { name, expect } => {
@@ -1253,6 +1293,22 @@ fn print_project_session(
         }
     }
     out.flush()
+}
+
+fn print_release_archive(
+    cli: &crate::Cli,
+    out: &mut impl Write,
+    receipt: &ravel::release_archive::ReleaseArchiveReceipt,
+) -> io::Result<()> {
+    if cli.json {
+        writeln!(out, "{}", json!({"schema":1, "release_archive":receipt}))
+    } else {
+        writeln!(
+            out,
+            "Release archive {}: Snapshot {}, {} verified artifact files.",
+            receipt.id, receipt.snapshot, receipt.files
+        )
+    }
 }
 
 fn print_rollout(
