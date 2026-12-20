@@ -15,7 +15,7 @@ use std::{
 };
 
 mod relayout;
-mod staging;
+pub(crate) mod staging;
 pub use relayout::{PackRelayout, PackRelayoutLimits, PackRelayoutPreview};
 pub(crate) use relayout::{preview as preview_repack, relocate};
 pub use staging::StagedPacks;

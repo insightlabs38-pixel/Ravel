@@ -24,6 +24,7 @@ const HEADER: usize = 24;
 const PHYSICAL_VERSION: u16 = 1;
 const MAX_BLOB: u64 = 1 << 40;
 const SMALL_BLOB: usize = 4096;
+const MANAGED_BLOB_STAGE: u64 = 16 << 20;
 const MAX_METADATA: u64 = 64 << 20;
 const RAW: u8 = 0;
 const ZSTD: u8 = 1;
@@ -288,6 +289,12 @@ impl LoosePool {
         pack_catalog::inspect_staging(self.root(), cleanup)
     }
 
+    /// Only inspect/remove unpublished large-Blob stages in the managed
+    /// shelf. Never scans or removes any published object or legacy stage.
+    pub fn inspect_loose_staging(&self, cleanup: bool) -> io::Result<StagedPacks> {
+        pack_catalog::staging::inspect_loose(self.root(), cleanup)
+    }
+
     /// Change only new readers' routing after verifying a combined pack.
     /// Keep every earlier locator and physical copy for open and legacy readers.
     pub fn repack_blobs(
@@ -422,7 +429,18 @@ impl LoosePool {
         if len <= SMALL_BLOB as u64 {
             return self.put_small_blob(&mut source, len as usize, expected, publication);
         }
-        let mut staging = NamedTempFile::new_in(&self.objects)?;
+        let managed = if len >= MANAGED_BLOB_STAGE {
+            pack_catalog::staging::writer_loose(self.root(), &self.objects)?
+        } else {
+            None
+        };
+        let (lease, mut staging) = match managed {
+            Some((lease, stage)) => (Some(lease), stage),
+            None => (None, NamedTempFile::new_in(&self.objects)?),
+        };
+        let visible_stage = lease
+            .as_ref()
+            .map(|_| self.root().join(pack_catalog::staging::LOOSE_SHELF));
         staging.write_all(&header(BLOB_KIND, RAW, len, len))?;
         let id = copy_hashed(&mut source, staging.as_file_mut(), len)?;
         require_identity(expected, id)?;
@@ -434,7 +452,7 @@ impl LoosePool {
                 verify_blob_bytes(&mut existing, id, Some(len), &mut io::sink())?;
                 staging.close()?;
                 if publication.immediate() {
-                    sync_dir(&self.objects)?;
+                    sync_dir(visible_stage.as_deref().unwrap_or(&self.objects))?;
                 }
                 let (shard, _) = self.location(id);
                 publication.barrier(id, &shard)?;
@@ -447,6 +465,9 @@ impl LoosePool {
         staging.as_file_mut().rewind()?;
         verify_blob_bytes(staging.as_file_mut(), id, None, &mut io::sink())?;
         self.publish(staging, id, Kind::Blob, publication)?;
+        if let Some(stage) = visible_stage.filter(|_| publication.immediate()) {
+            sync_dir(&stage)?;
+        }
         Ok(id)
     }
 

@@ -72,6 +72,12 @@ pub(super) enum PoolCommand {
         #[arg(long)]
         byte_budget: Option<u64>,
     },
+    /// Observe unpublished large Blob stages in the active repository's pool.
+    LooseStaging {
+        /// Remove only managed unpublished stages while excluding all current writers.
+        #[arg(long)]
+        cleanup: bool,
+    },
     /// Inspect physical storage and observed roots, without reclaiming objects.
     Audit {
         path: PathBuf,
@@ -89,6 +95,24 @@ pub(super) enum PoolCommand {
     },
 }
 pub(super) fn run(cli: &crate::Cli, command: &PoolCommand) -> io::Result<()> {
+    if let PoolCommand::LooseStaging { cleanup } = command {
+        let repo = crate::repository_at(cli)?;
+        let report = repo.pool().inspect_loose_staging(*cleanup)?;
+        let mut out = io::stdout().lock();
+        return if cli.json {
+            writeln!(out, "{}", json!({"schema":1,"loose_staging":report}))
+        } else {
+            writeln!(
+                out,
+                "{} staged files ({} bytes); {} unrecognized; {} removed ({} bytes).",
+                report.staged_files,
+                report.staged_bytes,
+                report.unrecognized_entries,
+                report.removed_files,
+                report.removed_bytes
+            )
+        };
+    }
     if let PoolCommand::CheckRecovery {
         source,
         checkpoint,
@@ -346,7 +370,8 @@ pub(super) fn run(cli: &crate::Cli, command: &PoolCommand) -> io::Result<()> {
         | PoolCommand::Checkpoint { .. }
         | PoolCommand::VerifyCheckpoint { .. }
         | PoolCommand::CheckRecovery { .. }
-        | PoolCommand::RecoverCheckpoint { .. } => unreachable!(),
+        | PoolCommand::RecoverCheckpoint { .. }
+        | PoolCommand::LooseStaging { .. } => unreachable!(),
     };
     let members = pool.members()?;
     let mut out = io::stdout().lock();

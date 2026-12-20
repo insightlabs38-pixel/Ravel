@@ -17,6 +17,8 @@ use std::{
 pub(super) const SHELF: &str = "staging-attach-v1";
 const LEASE: &str = "writers.lock";
 const PREFIX: &str = "attach-";
+pub(crate) const LOOSE_SHELF: &str = "staging-loose-blob-v1";
+const LOOSE_PREFIX: &str = "blob-";
 const SUFFIX_LEN: usize = 24;
 const MAX_ENTRIES: usize = 4096;
 
@@ -35,7 +37,7 @@ struct Shelf {
     lease: File,
 }
 
-pub(super) struct HeldLease(File);
+pub(crate) struct HeldLease(File);
 
 impl Drop for HeldLease {
     fn drop(&mut self) {
@@ -46,16 +48,16 @@ impl Drop for HeldLease {
 }
 
 impl Shelf {
-    fn open(pack_root: &Path, create: bool) -> io::Result<Option<Self>> {
-        let parent = Dir::open_ambient_dir(pack_root, ambient_authority())?;
+    fn open(root: &Path, name: &str, create: bool) -> io::Result<Option<Self>> {
+        let parent = Dir::open_ambient_dir(root, ambient_authority())?;
         if create {
-            match parent.create_dir(SHELF) {
+            match parent.create_dir(name) {
                 Ok(()) => (),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
                 Err(error) => return Err(error),
             }
         }
-        let directory = match parent.open_dir_nofollow(SHELF) {
+        let directory = match parent.open_dir_nofollow(name) {
             Ok(dir) => dir,
             Err(error) if !create && error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
@@ -88,20 +90,20 @@ impl Shelf {
         let lease = match opened {
             Ok(file) => file.into_std(),
             Err(error) if !create && error.kind() == io::ErrorKind::NotFound => {
-                return invalid("pack staging shelf lacks its writer lease");
+                return invalid("staging shelf lacks its writer lease");
             }
             Err(error) => {
                 return Err(io::Error::new(
                     error.kind(),
-                    format!("open pack staging lease: {error}"),
+                    format!("open staging lease: {error}"),
                 ));
             }
         };
         if !lease.metadata()?.is_file() {
-            return invalid("pack staging writer lease is not an ordinary file");
+            return invalid("staging writer lease is not an ordinary file");
         }
         Ok(Some(Self {
-            path: pack_root.join(SHELF),
+            path: root.join(name),
             directory,
             lease,
         }))
@@ -111,7 +113,7 @@ impl Shelf {
 /// The lease remains held by the caller until after the temporary file is
 /// linked or dropped, including all verification and existing-target checks.
 pub(super) fn writer(pack_root: &Path) -> io::Result<(HeldLease, tempfile::NamedTempFile)> {
-    let shelf = Shelf::open(pack_root, true)?
+    let shelf = Shelf::open(pack_root, SHELF, true)?
         .ok_or_else(|| io::Error::other("cannot open pack staging shelf"))?;
     FileExt::try_lock_shared(&shelf.lease)
         .map_err(|error| busy(error, "pack staging is being inspected or cleaned"))?;
@@ -129,17 +131,62 @@ pub(crate) fn inspect(root: &Path, apply: bool) -> io::Result<StagedPacks> {
     let Some(pack_root) = directory(root, false)? else {
         return Ok(StagedPacks::default());
     };
-    let Some(shelf) = Shelf::open(&pack_root, false)? else {
+    let Some(shelf) = Shelf::open(&pack_root, SHELF, false)? else {
         return Ok(StagedPacks::default());
     };
+    scan(shelf, PREFIX, apply)
+}
+
+pub(crate) fn writer_loose(
+    root: &Path,
+    objects: &Path,
+) -> io::Result<Option<(HeldLease, tempfile::NamedTempFile)>> {
+    #[cfg(any(unix, windows))]
+    {
+        #[cfg(windows)]
+        use cap_fs_ext::MetadataExt;
+        #[cfg(unix)]
+        use cap_std::fs::MetadataExt;
+        let shelf = Shelf::open(root, LOOSE_SHELF, true)?
+            .ok_or_else(|| io::Error::other("cannot open loose Blob staging shelf"))?;
+        let target = Dir::open_ambient_dir(objects, ambient_authority())?;
+        if shelf.directory.dir_metadata()?.dev() != target.dir_metadata()?.dev() {
+            // Retain the historical in-volume temporary path when an
+            // operator has mounted objects on a different filesystem.
+            return Ok(None);
+        }
+        FileExt::try_lock_shared(&shelf.lease)
+            .map_err(|error| busy(error, "loose Blob staging is being inspected or cleaned"))?;
+        let lease = HeldLease(shelf.lease);
+        let stage = tempfile::Builder::new()
+            .prefix(LOOSE_PREFIX)
+            .rand_bytes(SUFFIX_LEN)
+            .tempfile_in(shelf.path)?;
+        Ok(Some((lease, stage)))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (root, objects);
+        Ok(None)
+    }
+}
+
+pub(crate) fn inspect_loose(root: &Path, apply: bool) -> io::Result<StagedPacks> {
+    let Some(shelf) = Shelf::open(root, LOOSE_SHELF, false)? else {
+        return Ok(StagedPacks::default());
+    };
+    scan(shelf, LOOSE_PREFIX, apply)
+}
+
+fn scan(shelf: Shelf, prefix: &str, apply: bool) -> io::Result<StagedPacks> {
     FileExt::try_lock_exclusive(&shelf.lease)
-        .map_err(|error| busy(error, "pack staging still has an active attachment writer"))?;
+        .map_err(|error| busy(error, "staging still has an active writer"))?;
     let _lease = HeldLease(shelf.lease);
     let mut report = StagedPacks::default();
     let mut garbage = Vec::new();
     for (index, entry) in shelf.directory.entries()?.enumerate() {
         if index >= MAX_ENTRIES {
-            return invalid("pack staging observation exceeds its entry bound");
+            return invalid("staging observation exceeds its entry bound");
         }
         let entry = entry?;
         let name = entry.file_name();
@@ -148,7 +195,7 @@ pub(crate) fn inspect(root: &Path, apply: bool) -> io::Result<StagedPacks> {
         }
         let recognized = name
             .to_str()
-            .and_then(|name| name.strip_prefix(PREFIX))
+            .and_then(|name| name.strip_prefix(prefix))
             .is_some_and(|tail| {
                 tail.len() == SUFFIX_LEN && tail.bytes().all(|b| b.is_ascii_alphanumeric())
             });
@@ -164,7 +211,7 @@ pub(crate) fn inspect(root: &Path, apply: bool) -> io::Result<StagedPacks> {
     }
     if apply {
         if report.unrecognized_entries != 0 {
-            return invalid("unrecognized entries in pack staging shelf; no files removed");
+            return invalid("unrecognized entries in staging shelf; no files removed");
         }
         #[cfg(unix)]
         let sync_target = {
@@ -175,7 +222,7 @@ pub(crate) fn inspect(root: &Path, apply: bool) -> io::Result<StagedPacks> {
             let physical =
                 same_file::Handle::from_file(shelf.directory.try_clone()?.into_std_file())?;
             if same_file::Handle::from_file(ordinary.try_clone()?)? != physical {
-                return invalid("pack staging shelf changed during cleanup");
+                return invalid("staging shelf changed during cleanup");
             }
             ordinary
         };

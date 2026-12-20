@@ -315,3 +315,22 @@ A separate 72 MiB deterministic random control also benefited, with
 6.53→3.00 seconds median wall. Both recovered the named roots and exact
 payload. These are [measured fixture outcomes](../../research/storage/SHARED_IMAGE_BLOB_PACK_REUSE.json),
 not universal timings; ordinary recovery remains the default.
+
+### Unpublished large Blob stages
+
+From an enrolled or private repository, run `ravel pool loose-staging`
+for the managed staging census. `--cleanup` removes only unpublished
+managed files while excluding cooperating writers; it refuses foreign
+entries, never scans published shards and leaves legacy temporary files
+alone. Large streaming writes use this separate shelf when it shares
+the object filesystem. Small writes stay on their existing path.
+
+A disposable process cut left one 4,194,328-byte stage. Cleanup refused
+while the writer held its lease, then recovered the space after the
+process exited without changing existing Blobs. An older executable
+deep-verified and restored a new exact 32 MiB committed Blob
+([receipt](../../qualification/LOOSE_STAGING_OLDER_READER.json)).
+In six alternating fresh-repo Linux debug pairs, 64 MiB add median was
+121.2 ms before and 126.1 ms with staging; medium controls were flat.
+[Raw pairs](../../research/storage/LOOSE_STAGING_PAIRS.jsonl).
+This is not a collector for unreferenced published objects.
