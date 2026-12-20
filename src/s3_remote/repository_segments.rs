@@ -121,7 +121,7 @@ impl S3Remote {
     ) -> io::Result<(u64, SegmentReader<'a>)> {
         let (descriptor, _) = self.read_repository_layout(id)?;
         // Charge logical bytes, including repeated parts, before requesting any of them.
-        budget(total, descriptor.bytes)?;
+        self.charge_repository_bytes(total, descriptor.bytes)?;
         let len = descriptor.bytes;
         let parts = decode_part_ids(descriptor.parts.iter().map(String::as_str))?;
         let reader = SegmentReader::new(self, parts, len, SegmentOwner::Repository)?;
@@ -319,6 +319,7 @@ mod tests {
     fn segmented_repository_checks_bounds_parts_and_reconstructed_identity_before_install() {
         let remote = S3Remote {
             profile: SegmentProfile::Standard,
+            repository_byte_budget: None,
             transport: Transport {
                 store: Box::new(object_store::memory::InMemory::new()),
                 runtime: tokio::runtime::Builder::new_current_thread()

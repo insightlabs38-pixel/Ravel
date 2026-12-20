@@ -626,3 +626,22 @@ records per-client timing and memory for this loopback fixture.
 Reproduce manually with sufficient disposable disk space:
 `bash scripts/qualify-s3.sh --fixture-command bash scripts/s3-wide-artifact-holdout.sh
 RAVEL TOOLCHAIN_DIRECTORY SCRATCH_DIRECTORY`. The normal CI fixture is unchanged.
+
+### Standalone repository transfer budgets
+
+Standalone `remote s3 push`, `fetch`, `clone`, and `pull` accept
+`--byte-budget BYTES`. The transfer's default remains 2 GiB; this
+override does not raise the remote's per-Blob profile, change its wire
+format, or affect Project, release, and artifact admission. Raw response
+lengths are admitted before consuming the batch bodies; segmented Blobs
+charge all decoded bytes before downloading parts, even when parts repeat.
+
+A [disposable RustFS 1.1.0 fixture](../../research/exchange/S3_REPOSITORY_WIDE_BUDGET_RUSTFS.json)
+pushed an exact QOI-derived Commit with one 2 GiB Blob. The verified
+fetch needed 2,147,484,318 logical bytes and the full clone needed
+2,150,449,858. An explicit budget admitted both, and the independent
+pull and clone materialized identical files with the original native
+source offline. Default and undersized budgets left the checked refs
+and fresh destination unchanged. Reproduce with
+`scripts/s3-repository-wide-budget-holdout.sh` on a disposable loopback
+provider.

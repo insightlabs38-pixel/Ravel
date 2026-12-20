@@ -673,6 +673,71 @@ pub(super) struct S3Args {
 }
 
 #[cfg(feature = "s3")]
+#[derive(clap::Args)]
+struct S3RepositoryPushArgs {
+    #[arg(long, default_value = "@")]
+    from: Revision,
+    #[arg(long, default_value = "main")]
+    branch: BranchName,
+    #[arg(long)]
+    expect: Option<ObjectId>,
+    /// Admit this many standalone repository object bytes instead of 2 GiB.
+    #[arg(long)]
+    byte_budget: Option<u64>,
+}
+
+#[cfg(feature = "s3")]
+#[derive(clap::Args)]
+struct S3RepositoryFetchArgs {
+    #[arg(long, default_value = "main")]
+    branch: BranchName,
+    #[arg(long)]
+    into: BranchName,
+    #[arg(long)]
+    base: Option<ObjectId>,
+    /// Refuse if the named ref no longer points to this exact Commit.
+    #[arg(long)]
+    expect_head: Option<ObjectId>,
+    /// Store verified large-Blob parts in a separate, exact-head Unix directory.
+    #[arg(long, requires = "expect_head")]
+    resume_dir: Option<PathBuf>,
+    /// Admit this many standalone repository object bytes instead of 2 GiB.
+    #[arg(long)]
+    byte_budget: Option<u64>,
+}
+
+#[cfg(feature = "s3")]
+#[derive(clap::Args)]
+struct S3RepositoryCloneArgs {
+    #[arg(long, default_value = "main")]
+    branch: BranchName,
+    /// Refuse if the named ref no longer points to this exact Commit.
+    #[arg(long)]
+    expect_head: Option<ObjectId>,
+    #[arg(long)]
+    into: PathBuf,
+    /// Save checked large-Blob parts in a private exact-ref Unix directory.
+    #[arg(long)]
+    resume_dir: Option<PathBuf>,
+    /// Admit this many standalone repository object bytes instead of 2 GiB.
+    #[arg(long)]
+    byte_budget: Option<u64>,
+}
+
+#[cfg(feature = "s3")]
+#[derive(clap::Args)]
+struct S3RepositoryPullArgs {
+    #[arg(long, default_value = "main")]
+    branch: BranchName,
+    /// Refuse before fetching or changing the worktree if this ref advanced.
+    #[arg(long)]
+    expect_head: Option<ObjectId>,
+    /// Admit this many standalone repository object bytes instead of 2 GiB.
+    #[arg(long)]
+    byte_budget: Option<u64>,
+}
+
+#[cfg(feature = "s3")]
 #[derive(Subcommand)]
 enum S3Command {
     /// Use a disposable object to diagnose conditional write compatibility; publish nothing.
@@ -803,41 +868,10 @@ enum S3Command {
         expect_witness: Option<ObjectId>,
     },
     /// Upload the exact verified closure before advancing the expected remote head.
-    Push {
-        #[arg(long, default_value = "@")]
-        from: Revision,
-        #[arg(long, default_value = "main")]
-        branch: BranchName,
-        #[arg(long)]
-        expect: Option<ObjectId>,
-    },
+    Push(S3RepositoryPushArgs),
     /// Receive exact immutable objects on a new inactive branch.
-    Fetch {
-        #[arg(long, default_value = "main")]
-        branch: BranchName,
-        #[arg(long)]
-        into: BranchName,
-        #[arg(long)]
-        base: Option<ObjectId>,
-        /// Refuse if the named ref no longer points to this exact Commit.
-        #[arg(long)]
-        expect_head: Option<ObjectId>,
-        /// Store verified large-Blob parts in a separate, exact-head Unix directory.
-        #[arg(long, requires = "expect_head")]
-        resume_dir: Option<PathBuf>,
-    },
-    Clone {
-        #[arg(long, default_value = "main")]
-        branch: BranchName,
-        /// Refuse if the named ref no longer points to this exact Commit.
-        #[arg(long)]
-        expect_head: Option<ObjectId>,
-        #[arg(long)]
-        into: PathBuf,
-        /// Save checked large-Blob parts in a private exact-ref Unix directory.
-        #[arg(long)]
-        resume_dir: Option<PathBuf>,
-    },
+    Fetch(S3RepositoryFetchArgs),
+    Clone(S3RepositoryCloneArgs),
     /// Download selected exact paths without cloning the remote graph.
     ExportPaths {
         #[arg(long, default_value = "main")]
@@ -850,13 +884,7 @@ enum S3Command {
         #[arg(long)]
         into: PathBuf,
     },
-    Pull {
-        #[arg(long, default_value = "main")]
-        branch: BranchName,
-        /// Refuse before fetching or changing the worktree if this ref advanced.
-        #[arg(long)]
-        expect_head: Option<ObjectId>,
-    },
+    Pull(S3RepositoryPullArgs),
 }
 
 #[cfg(feature = "s3")]
@@ -999,7 +1027,14 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
     {
         check_workspace_scope(components, paths, *include_dependencies)?;
     }
-    let remote = S3Remote::open(&config)?;
+    let transfer_budget = match &args.command {
+        S3Command::Push(S3RepositoryPushArgs { byte_budget, .. })
+        | S3Command::Fetch(S3RepositoryFetchArgs { byte_budget, .. })
+        | S3Command::Clone(S3RepositoryCloneArgs { byte_budget, .. })
+        | S3Command::Pull(S3RepositoryPullArgs { byte_budget, .. }) => *byte_budget,
+        _ => None,
+    };
+    let remote = S3Remote::open(&config)?.with_repository_byte_budget(transfer_budget);
     Ok(match &args.command {
         S3Command::Init { .. } | S3Command::ProbeConditionalWrites => unreachable!(),
         S3Command::ReleasePush {
@@ -1284,20 +1319,22 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
                 json!({"schema":1, "branches": rows})
             }
         }
-        S3Command::Push {
+        S3Command::Push(S3RepositoryPushArgs {
             from,
             branch,
             expect,
-        } => {
+            ..
+        }) => {
             json!({"schema":1, "transfer":remote.push(&crate::repository_at(cli)?,from,branch,*expect)?})
         }
-        S3Command::Fetch {
+        S3Command::Fetch(S3RepositoryFetchArgs {
             branch,
             into,
             base,
             expect_head,
             resume_dir,
-        } => {
+            ..
+        }) => {
             let repo = crate::repository_at(cli)?;
             if let Some(stage) = resume_dir {
                 let expected = expect_head.ok_or_else(|| {
@@ -1313,12 +1350,13 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
                 json!({"schema":1,"transfer":remote.fetch_at(branch,&repo,into,*base,*expect_head)?})
             }
         }
-        S3Command::Clone {
+        S3Command::Clone(S3RepositoryCloneArgs {
             branch,
             expect_head,
             into,
             resume_dir,
-        } => {
+            ..
+        }) => {
             if let Some(stage) = resume_dir {
                 let (transfer, stats) =
                     remote.clone_to_resuming_at(branch, *expect_head, into, stage)?;
@@ -1336,10 +1374,11 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
             let (export, bytes) = remote.export_paths_at(branch, paths, *expect_head, into)?;
             json!({"schema":1,"export":export,"native_bytes_read":bytes})
         }
-        S3Command::Pull {
+        S3Command::Pull(S3RepositoryPullArgs {
             branch,
             expect_head,
-        } => {
+            ..
+        }) => {
             #[cfg(any(unix, windows))]
             {
                 json!({"schema":1, "commit":remote.pull_fast_forward_at(branch,&crate::repository_at(cli)?,*expect_head)?.to_string()})

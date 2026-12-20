@@ -18,7 +18,7 @@ use object_store::{
     path::Path as Key,
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, fs, io, path::Path, time::Duration};
+use std::{cell::Cell, collections::BTreeMap, fs, io, path::Path, time::Duration};
 use uuid::Uuid;
 
 mod artifact;
@@ -60,6 +60,7 @@ pub struct S3Remote {
     transport: Transport,
     id: Uuid,
     profile: SegmentProfile,
+    repository_byte_budget: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -721,6 +722,7 @@ impl S3Remote {
             transport,
             id,
             profile,
+            repository_byte_budget: None,
         })
     }
     fn connect(transport: Transport) -> io::Result<Self> {
@@ -741,8 +743,27 @@ impl S3Remote {
             transport,
             id: marker.remote,
             profile,
+            repository_byte_budget: None,
         })
     }
+    /// Override only the standalone repository transfer budget. Project,
+    /// artifact, release, and per-Blob wire limits are not changed.
+    pub fn with_repository_byte_budget(mut self, budget: Option<u64>) -> Self {
+        self.repository_byte_budget = budget;
+        self
+    }
+
+    fn charge_repository_bytes(&self, total: &mut u64, length: u64) -> io::Result<()> {
+        let Some(cap) = self.repository_byte_budget else {
+            return budget(total, length);
+        };
+        *total = total
+            .checked_add(length)
+            .filter(|n| *n <= cap)
+            .ok_or_else(|| invalid("S3 repository transfer exceeds its byte budget"))?;
+        Ok(())
+    }
+
     pub fn segment_profile(&self) -> SegmentProfile {
         self.profile
     }
@@ -873,8 +894,8 @@ impl S3Remote {
         for (&id, &kind) in &closure {
             let local = if kind == Kind::Blob {
                 let length = repo.pool().blob_length(id)?;
+                self.charge_repository_bytes(&mut bytes, length)?;
                 if length > MAX_OBJECT as u64 {
-                    budget(&mut bytes, length)?;
                     if !batch.is_empty() {
                         let (objects, payload) = self
                             .transport
@@ -891,9 +912,10 @@ impl S3Remote {
                 }
                 encode_blob_sized(repo, id, length)?
             } else {
-                encode_object(repo, id, kind)?
+                let body = encode_object(repo, id, kind)?;
+                self.charge_repository_bytes(&mut bytes, body.len() as u64)?;
+                body
             };
-            budget(&mut bytes, local.len() as u64)?;
             if !batch.is_empty()
                 && (batch.len() == TRANSFER_BATCH_OBJECTS
                     || batch_bytes + local.len() > TRANSFER_BATCH_BYTES)
@@ -1330,7 +1352,7 @@ impl S3Remote {
         };
         let mut pending = vec![(tip.head, Kind::Commit)];
         let mut received = BTreeMap::new();
-        let mut bytes = 0;
+        let bytes = Cell::new(0);
         while !pending.is_empty() {
             let mut ready = BTreeMap::new();
             let mut requests = Vec::with_capacity(TRANSFER_BATCH_OBJECTS);
@@ -1357,25 +1379,32 @@ impl S3Remote {
             }
             self.transport.fetch_objects_inner(
                 requests,
-                |_, _| Ok(()),
+                |_, declared| {
+                    // All raw headers in this batch are charged before the
+                    // corresponding response bodies are consumed.
+                    let mut admitted = bytes.get();
+                    self.charge_repository_bytes(&mut admitted, declared)?;
+                    bytes.set(admitted);
+                    Ok(())
+                },
                 ObjectReadMode::Repository,
                 |id, kind, data| {
                     let data = match data {
                         FetchedBody::Buffered(data) => data,
                         FetchedBody::RawStream(response) => {
                             let (size, reader) = self.transport.raw_blob_reader(*response)?;
-                            budget(&mut bytes, size)?;
                             repo.pool().put_blob_expected(reader, size, id)?;
                             received.insert(id, kind);
                             return Ok(());
                         }
                         FetchedBody::Segmented => {
-                            self.install_repository_segments(repo, id, &mut bytes, stage)?;
+                            let mut admitted = bytes.get();
+                            self.install_repository_segments(repo, id, &mut admitted, stage)?;
+                            bytes.set(admitted);
                             received.insert(id, kind);
                             return Ok(());
                         }
                     };
-                    budget(&mut bytes, data.len() as u64)?;
                     let stored = if kind == Kind::Blob {
                         repo.pool()
                             .put_blob_expected(data.as_slice(), data.len() as u64, id)?
@@ -1443,7 +1472,7 @@ impl S3Remote {
             tip.head,
             base,
             received.len(),
-            bytes,
+            bytes.get(),
         ))
     }
 }
@@ -1649,6 +1678,57 @@ mod tests {
             .is_err()
         );
         assert_eq!(decode::<String>(br#""small""#).unwrap(), "small");
+    }
+
+    #[test]
+    fn standalone_repository_budget_is_independent_for_upload_and_receive() {
+        let t = tempfile::tempdir().unwrap();
+        let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let mut remote = S3Remote::create_with_profile(transport(&objects), SegmentProfile::Wide)
+            .unwrap()
+            .with_repository_byte_budget(Some(1));
+        let main = "main".parse().unwrap();
+        let incoming = "incoming".parse().unwrap();
+        let source = new_repo(t.path(), "budget-source");
+        let tip = commit(&source, &vec![42; 128 << 10]);
+        assert!(
+            remote
+                .push(&source, &Revision::Current, &main, None)
+                .is_err()
+        );
+        assert!(remote.head(&main).unwrap().is_none());
+        remote = remote.with_repository_byte_budget(None);
+        let pushed = remote
+            .push(&source, &Revision::Current, &main, None)
+            .unwrap();
+        let exact = pushed.payload_bytes;
+        assert_eq!(remote.head(&main).unwrap(), Some(tip));
+
+        let target = new_repo(t.path(), "budget-target");
+        let destination = t.path().join("budget-clone");
+        remote = remote.with_repository_byte_budget(Some(exact - 1));
+        assert!(
+            remote
+                .fetch_at(&main, &target, &incoming, None, Some(tip))
+                .is_err()
+        );
+        assert!(target.read_branch(&incoming).unwrap().is_none());
+        assert!(remote.clone_to_at(&main, Some(tip), &destination).is_err());
+        assert!(!destination.exists());
+        assert_eq!(remote.head(&main).unwrap(), Some(tip));
+        assert_eq!(remote.segment_profile(), SegmentProfile::Wide);
+
+        remote = remote.with_repository_byte_budget(Some(exact));
+        let read = remote
+            .fetch_at(&main, &target, &incoming, None, Some(tip))
+            .unwrap();
+        assert_eq!(read.payload_bytes, exact);
+        assert_eq!(target.read_branch(&incoming).unwrap(), Some(tip));
+        let cloned = remote.clone_to_at(&main, Some(tip), &destination).unwrap();
+        assert_eq!(cloned.payload_bytes, exact);
+        let native = Repository::open(&destination).unwrap();
+        assert_eq!(native.read_branch(&main).unwrap(), Some(tip));
+        assert!(native.verify(true).unwrap().deep);
     }
 
     #[test]

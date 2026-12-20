@@ -1493,6 +1493,7 @@ mod tests {
         use std::io::Write;
         let remote = S3Remote {
             profile: SegmentProfile::Standard,
+            repository_byte_budget: None,
             transport: Transport {
                 store: Box::new(InMemory::new()),
                 runtime: tokio::runtime::Builder::new_current_thread()
@@ -1612,6 +1613,7 @@ mod tests {
     fn project_upload_shares_owned_body_and_still_requires_exact_remote_bytes() {
         let remote = S3Remote {
             profile: SegmentProfile::Standard,
+            repository_byte_budget: None,
             transport: Transport {
                 store: Box::new(InMemory::new()),
                 runtime: tokio::runtime::Builder::new_current_thread()
@@ -1830,6 +1832,7 @@ mod tests {
     fn large_raw_bank_record_requires_declared_length_presence_and_full_identity() {
         let remote = S3Remote {
             profile: SegmentProfile::Standard,
+            repository_byte_budget: None,
             transport: Transport {
                 store: Box::new(InMemory::new()),
                 runtime: tokio::runtime::Builder::new_current_thread()
