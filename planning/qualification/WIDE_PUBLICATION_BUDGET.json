@@ -1,0 +1,22 @@
+{
+  "admitted_commit_seconds": 36.568,
+  "branch_and_tag": {
+    "active_tip_unchanged": true,
+    "exact_tip": "bb34e960b16fc4bb779f6fc7893bd28cc7f438766d31c6e204a8557f32055514",
+    "new_branch_seconds": 40.479,
+    "new_tag_seconds": 37.391,
+    "object_budget": 2000000
+  },
+  "deep_recheck_seconds": 36.916,
+  "deep_verification": {
+    "blobs": 1001279,
+    "commits": 383,
+    "tags": 0,
+    "trees": 1256
+  },
+  "default_refusal_seconds": 33.162,
+  "default_refused_without_moving_tip": true,
+  "explicit_object_budget": 2000000,
+  "new_tip": "bb34e960b16fc4bb779f6fc7893bd28cc7f438766d31c6e204a8557f32055514",
+  "old_tip": "5500abae516106fc2a20b7d5b08fb82571745bbb629f8031778e4112ae132b9f"
+}

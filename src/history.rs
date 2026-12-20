@@ -87,6 +87,19 @@ impl Repository {
         author: Identity,
         message: Vec<u8>,
     ) -> io::Result<ObjectId> {
+        self.commit_staged_with_object_budget(branch, author, message, None)
+    }
+
+    /// The same deep publication proof with an explicit operator graph
+    /// budget. No integrity or concurrency check is skipped.
+    pub fn commit_staged_with_object_budget(
+        &self,
+        branch: &BranchName,
+        author: Identity,
+        message: Vec<u8>,
+        object_budget: Option<usize>,
+    ) -> io::Result<ObjectId> {
+        let object_budget = crate::verify::graph_budget(object_budget)?;
         if author.name.is_empty() || author.email.is_empty() || message.is_empty() {
             return invalid("author name, author email and commit message are required");
         }
@@ -121,7 +134,12 @@ impl Repository {
             author,
             message,
         }))?;
-        self.verify_commit_closure(id)?;
+        crate::verify::walk_with_object_budget(
+            self,
+            vec![(Kind::Commit, id)],
+            object_budget,
+            true,
+        )?;
         let txn = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error)?;

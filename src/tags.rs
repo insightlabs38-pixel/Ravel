@@ -142,11 +142,22 @@ impl Repository {
         target: ObjectId,
         annotated: Option<(Identity, Vec<u8>)>,
     ) -> io::Result<TagRef> {
+        self.create_tag_with_object_budget(name, target, annotated, None)
+    }
+
+    /// Create a Commit tag after a complete proof within the given object budget.
+    pub fn create_tag_with_object_budget(
+        &self,
+        name: &TagName,
+        target: ObjectId,
+        annotated: Option<(Identity, Vec<u8>)>,
+        object_budget: Option<usize>,
+    ) -> io::Result<TagRef> {
         let mut db = database(&self.info().root.join(".ravel"), false)?;
         if read_id(&db, name)?.is_some() {
             return Err(duplicate());
         }
-        self.verify_commit_closure(target)?;
+        self.verify_commit_closure_with_object_budget(target, object_budget)?;
         let annotation = annotated.map(|(tagger, message)| Tag {
             target_kind: Kind::Commit,
             target,

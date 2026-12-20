@@ -8,6 +8,15 @@ The owner controls the video merge, public releases and submission.
 H12 and H33 supplement v2.2. Work from evidence, not prompt labels.
 
 ## Qualified checkpoints
+- **Duet integration on Linux** `f4a6a23`: 727 passed, no failures, 94
+  dedicated ignores; 1 MiB CLI, protected Project, coherent rollout and
+  exact thin restore. Later fixes have their own focused evidence.
+- **Wide publication:** one staged file committed above 1 million
+  historical Blobs, then an exact branch and tag were created with the
+  explicit graph budget. The default still refuses without moving the tip;
+  every successful operation keeps complete verification.
+  [Disposable proof](qualification/WIDE_PUBLICATION_BUDGET.json).
+
 - **Duet integration on Linux** `379dd32`: 724 passed, no failures,
   93 dedicated ignores; 1 MiB stack, protected Project and exact thin
   restore held. Later task cache and transfer changes have focused receipts.

@@ -155,6 +155,9 @@ enum LocalCommand {
         author_name: Option<String>,
         #[arg(long)]
         author_email: Option<String>,
+        /// Logical object limit for the complete deep proof. Defaults to one million.
+        #[arg(long)]
+        object_budget: Option<usize>,
     },
     /// Compare the current commit, staged index, and working tree.
     Status {
@@ -217,6 +220,9 @@ enum LocalCommand {
         /// An existing branch, tag:NAME, commit:FULL_ID, or @ for the current tip.
         #[arg(long, value_parser = parse_branch_source)]
         from: Option<ravel::selector::Revision>,
+        /// Logical object limit for the complete deep proof.
+        #[arg(long, requires = "name")]
+        object_budget: Option<usize>,
     },
     /// Rename a committed branch under an exact-tip guard, without moving working files.
     BranchRename {
@@ -813,6 +819,9 @@ struct TagArgs {
     after: Option<ravel::tags::TagName>,
     #[arg(long, requires = "name")]
     target: Option<ravel::selector::Revision>,
+    /// Logical object limit for complete target verification.
+    #[arg(long, requires = "name")]
+    object_budget: Option<usize>,
     /// Create an annotated tag instead of a lightweight tag.
     #[arg(long, short, requires = "name")]
     message: Option<String>,
@@ -1003,11 +1012,13 @@ fn main() -> ExitCode {
             message,
             author_name,
             author_email,
+            object_budget,
         }) => commit(
             &cli,
             message,
             author_name.as_deref(),
             author_email.as_deref(),
+            *object_budget,
         ),
         Command::Local(LocalCommand::Log {
             limit,
@@ -1101,9 +1112,11 @@ fn main() -> ExitCode {
             theirs,
             keyed_array,
         }) => merge_json_plan(&cli, path, base, ours, theirs, keyed_array),
-        Command::Local(LocalCommand::Branch { name, from }) => {
-            branch(&cli, name.as_ref(), from.as_ref())
-        }
+        Command::Local(LocalCommand::Branch {
+            name,
+            from,
+            object_budget,
+        }) => branch(&cli, name.as_ref(), from.as_ref(), *object_budget),
         Command::Local(LocalCommand::BranchRename { old, new, expect }) => {
             rename_branch(&cli, old, new, *expect)
         }
@@ -1613,11 +1626,22 @@ fn identity(name: Option<&str>, email: Option<&str>) -> io::Result<ravel::format
     })
 }
 
-fn commit(cli: &Cli, message: &str, name: Option<&str>, email: Option<&str>) -> io::Result<()> {
+fn commit(
+    cli: &Cli,
+    message: &str,
+    name: Option<&str>,
+    email: Option<&str>,
+    object_budget: Option<usize>,
+) -> io::Result<()> {
     let repo = repository_at(cli)?;
     let branch = repo.current_branch()?;
     let who = identity(name, email)?;
-    let id = repo.commit_staged(&branch, who, message.as_bytes().to_vec())?;
+    let id = repo.commit_staged_with_object_budget(
+        &branch,
+        who,
+        message.as_bytes().to_vec(),
+        object_budget,
+    )?;
     let mut out = io::stdout().lock();
     if cli.json {
         writeln!(out, "{}", json!({"schema":1,"commit":id.to_string()}))
@@ -1661,7 +1685,15 @@ fn tag(cli: &Cli, args: &TagArgs) -> io::Result<()> {
                 ))
             })
             .transpose()?;
-        (vec![repo.create_tag(name, target, annotated)?], None)
+        (
+            vec![repo.create_tag_with_object_budget(
+                name,
+                target,
+                annotated,
+                args.object_budget,
+            )?],
+            None,
+        )
     } else if let Some(limit) = args.limit {
         let page = repo.tag_page(args.after.as_ref(), limit)?;
         (page.tags, page.next_after)
@@ -3756,6 +3788,7 @@ fn branch(
     cli: &Cli,
     name: Option<&ravel::refs::BranchName>,
     from: Option<&ravel::selector::Revision>,
+    object_budget: Option<usize>,
 ) -> io::Result<()> {
     use ravel::refs::RefUpdate;
     let repo = repository_at(cli)?;
@@ -3773,7 +3806,9 @@ fn branch(
             Some(Revision::Branch(source)) => branch_tip(source)?,
             Some(revision) => repo.inspect_revision(revision)?.id,
         };
-        if repo.compare_and_set_branch(name, None, id)? != RefUpdate::Applied {
+        if repo.compare_and_set_branch_with_object_budget(name, None, id, object_budget)?
+            != RefUpdate::Applied
+        {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "branch already exists",

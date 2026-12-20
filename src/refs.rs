@@ -105,7 +105,18 @@ impl Repository {
         expected: Option<ObjectId>,
         proposed: ObjectId,
     ) -> io::Result<RefUpdate> {
-        self.compare_and_set_branch_checked(branch, expected, proposed, None, false)
+        self.compare_and_set_branch_with_object_budget(branch, expected, proposed, None)
+    }
+
+    /// Change a branch with the same complete proof and an operator graph budget.
+    pub fn compare_and_set_branch_with_object_budget(
+        &self,
+        branch: &BranchName,
+        expected: Option<ObjectId>,
+        proposed: ObjectId,
+        object_budget: Option<usize>,
+    ) -> io::Result<RefUpdate> {
+        self.compare_and_set_branch_checked(branch, expected, proposed, None, false, object_budget)
     }
 
     /// Compare same-operation source inventory while independently deep
@@ -117,7 +128,7 @@ impl Repository {
         proposed: ObjectId,
         inventory: &std::collections::BTreeMap<ObjectId, Kind>,
     ) -> io::Result<RefUpdate> {
-        self.compare_and_set_branch_checked(branch, None, proposed, Some(inventory), false)
+        self.compare_and_set_branch_checked(branch, None, proposed, Some(inventory), false, None)
     }
 
     /// Publish a freshly fetched ref, without switching a worktree or admitting
@@ -127,7 +138,7 @@ impl Repository {
         branch: &BranchName,
         proposed: ObjectId,
     ) -> io::Result<RefUpdate> {
-        self.compare_and_set_branch_checked(branch, None, proposed, None, true)
+        self.compare_and_set_branch_checked(branch, None, proposed, None, true, None)
     }
 
     /// Advance a native inactive branch without invoking worktree/index updates.
@@ -137,7 +148,7 @@ impl Repository {
         expected: ObjectId,
         proposed: ObjectId,
     ) -> io::Result<RefUpdate> {
-        self.compare_and_set_branch_checked(branch, Some(expected), proposed, None, true)
+        self.compare_and_set_branch_checked(branch, Some(expected), proposed, None, true, None)
     }
 
     fn compare_and_set_branch_checked(
@@ -147,6 +158,7 @@ impl Repository {
         proposed: ObjectId,
         inventory: Option<&std::collections::BTreeMap<ObjectId, Kind>>,
         require_inactive: bool,
+        object_budget: Option<usize>,
     ) -> io::Result<RefUpdate> {
         let mut connection = database(&self.info().root.join(".ravel"), false)?;
         let observed = read_branch(&connection, branch)?;
@@ -172,7 +184,7 @@ impl Repository {
                 );
             }
         } else {
-            self.verify_commit_closure(proposed)?;
+            self.verify_commit_closure_with_object_budget(proposed, object_budget)?;
         }
         let txn = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -318,7 +330,17 @@ impl Repository {
 
     /// Verify every reachable typed object before making a new root authoritative.
     pub fn verify_commit_closure(&self, commit: ObjectId) -> io::Result<()> {
-        crate::verify::walk(self, vec![(Kind::Commit, commit)], true).map(|_| ())
+        self.verify_commit_closure_with_object_budget(commit, None)
+    }
+
+    pub(crate) fn verify_commit_closure_with_object_budget(
+        &self,
+        commit: ObjectId,
+        object_budget: Option<usize>,
+    ) -> io::Result<()> {
+        let budget = crate::verify::graph_budget(object_budget)?;
+        crate::verify::walk_with_object_budget(self, vec![(Kind::Commit, commit)], budget, true)
+            .map(|_| ())
     }
 }
 
