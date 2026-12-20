@@ -26,6 +26,9 @@ to repeat a prompt label; prioritize integrated gaps and their evidence.
   [hosted RustFS](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50599807665)
   recovered selected outputs even with a damaged source capsule. Full
   recovery still refused it. A projection grants no source or Run authority.
+  A fresh offline rebuild matches archived service artifacts or reports
+  differences without authorizing promotion. The real QOI codec matched;
+  the control detected a service that baked in its working directory.
 - **Build outputs:** local capture and export passed at 520 MiB logical;
   real S3 restored a 528 MiB fixture from 8.25 MiB of distinct uploaded
   body data, and a single 513 MiB Blob directly into its output tree without
@@ -40,6 +43,10 @@ to repeat a prompt label; prioritize integrated gaps and their evidence.
   with independent strict fsck. Latin-1 message encoding and 219 opaque
   signed objects composed in a separate 380-Commit QOI restore. Git remains
   strict by default; Ravel is not evaluating imported signature trust.
+  The selected QEMU v2.10.0 history retained 55,397 exact Commits from
+  327,331 Git objects and used 2.50 GB native allocation. Deep native
+  verification, exact offline reverse ancestry and strict Git fsck passed.
+  [Exact QEMU receipt](research/exchange/GIT_QEMU_V210_EXACT.json).
   [Git workflows](subsystems/exchange/GIT_EXCHANGE.md).
 - **Remote large Blobs:** verify or compare the complete Blob once to pin
   a segmented layout ID. Subsequent exact range reads fetch only touched

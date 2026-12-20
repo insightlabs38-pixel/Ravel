@@ -701,3 +701,24 @@ transferred with the Git sender offline. Independent Git returned the
 exact bytes and passed strict fsck. A rerun after packing the receiver
 found the exact same tip and installed nothing. Reproduce with
 `scripts/git-bridge-large-holdout.sh RAVEL PAYLOAD SCRATCH sha256`.
+
+### Full QEMU branch at release-build scale
+
+The exact QEMU v2.10.0 tip
+`1ab5eb4efb91a3d4569b0df6e824cc08ab4bd8ec` round-tripped all 55,397
+Commits reachable from the selected branch and 327,331 Git objects.
+Optimized Ravel `1e45e69` imported with compact Blobs, grouped metadata
+and explicit historical Git preservation. Native deep verification
+passed. With the original Git source detached from the workflow, the
+bare re-export reproduced every ordered parent and passed independent
+strict Git fsck. No working tree was materialized.
+
+The native pool occupied 2.50 GB allocated, including directories.
+The run retained 2,015 embedded merge tags, 35 signed Commits and 18
+otherwise valid Windows device-name occurrences as history only. The
+first group stored 65,536 metadata objects; remaining metadata stayed
+loose. Earlier debug attempts that did not publish a complete repo are
+not equivalent size or timing baselines.
+[Exact receipt](../../research/exchange/GIT_QEMU_V210_EXACT.json).
+Reproduce with `bash scripts/git-scale-exact-roundtrip.sh RAVEL QEMU_GIT
+EXACT_TIP NEW_SCRATCH --compact-blobs --group-metadata`.

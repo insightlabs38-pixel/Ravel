@@ -59,3 +59,8 @@ reconstructed the same rows as unpaged native history and independent
 [Git first-parent log](https://git-scm.com/docs/git-log). The sparse Ravel
 path included 17 empty pages. Reproduce with
 `scripts/history-page-holdout.py RAVEL GIT_REPO REVISION PATH SCRATCH`.
+
+On the full imported QEMU v2.10.0 branch, 41 pages examined all 20,945
+first-parent Commits for `VERSION`. They returned the same 169 matches
+in the same order as independent Git, including continuation across 16
+empty pages. [Exact receipt](../../research/vcs/HISTORY_QEMU_FIRST_PARENT.json).
