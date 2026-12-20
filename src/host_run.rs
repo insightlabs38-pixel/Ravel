@@ -920,23 +920,32 @@ fn live_task_group(pgid: i32) -> io::Result<bool> {
         {
             continue;
         }
-        match std::fs::read(entry.path().join("stat")) {
-            Ok(stat) => {
-                if task_group_stat(&stat).is_some_and(|(state, group)| {
-                    group == pgid && !matches!(state, b'Z' | b'X' | b'x')
-                }) {
-                    return Ok(true);
-                }
-            }
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
-                ) => {}
-            Err(error) => return Err(error),
+        if live_group_member(std::fs::read(entry.path().join("stat")), pgid)? {
+            return Ok(true);
         }
     }
     Ok(false)
+}
+
+#[cfg(target_os = "linux")]
+fn live_group_member(observed: io::Result<Vec<u8>>, pgid: i32) -> io::Result<bool> {
+    match observed {
+        Ok(stat) => Ok(task_group_stat(&stat)
+            .is_some_and(|(state, group)| group == pgid && !matches!(state, b'Z' | b'X' | b'x'))),
+        // The observed entry is not our pinned leader. An unrelated
+        // process can exit between readdir, open and read of procfs stat.
+        // Linux reports either ENOENT or ESRCH depending on the cut.
+        Err(error)
+            if error.raw_os_error() == Some(rustix::io::Errno::SRCH.raw_os_error())
+                || matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+                ) =>
+        {
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -967,6 +976,20 @@ fn stop(child: &mut std::process::Child) {
 #[cfg(test)]
 mod launch_tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn vanished_proc_entries_do_not_mask_live_members_or_other_io_errors() {
+        use rustix::io::Errno;
+        for error in [Errno::NOENT, Errno::SRCH] {
+            assert!(!live_group_member(Err(error.into()), 12).unwrap());
+        }
+        let unexpected = live_group_member(Err(Errno::IO.into()), 12).unwrap_err();
+        assert_eq!(unexpected.raw_os_error(), Some(Errno::IO.raw_os_error()));
+        assert!(live_group_member(Ok(b"13 (command) S 1 12 1".to_vec()), 12).unwrap());
+        assert!(!live_group_member(Ok(b"13 (command) Z 1 12 1".to_vec()), 12).unwrap());
+        assert!(!live_group_member(Ok(b"13 (command) S 1 14 1".to_vec()), 12).unwrap());
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
