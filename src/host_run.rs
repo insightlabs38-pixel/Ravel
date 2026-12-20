@@ -170,6 +170,22 @@ impl RunStore {
         )
     }
 
+    pub(crate) fn run_archive_rebuild(
+        &self,
+        plan: &PipelinePlan,
+        archive: crate::object::ObjectId,
+        materialize: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> io::Result<RunReceipt> {
+        self.run_tasks(
+            plan,
+            RunScope::ArchiveRebuild(archive),
+            None,
+            None,
+            None,
+            materialize,
+        )
+    }
+
     pub(crate) fn run_composition(
         &self,
         plan: &PipelinePlan,

@@ -270,3 +270,30 @@ Project fixture activated a 528 MiB logical site from 8.25 MiB of
 distinct assets, served the exact index, refused a one-byte-short
 rollout budget, then restored verified source from a compact release archive with both
 original repositories offline.
+
+### Rebuild an offline static release
+
+`ravel --json project rebuild-release-archive ARCHIVE --expect ARCHIVE_ID
+--component APP --pipeline pipeline.toml --trusted-host` restores exact
+historical source and verifies the archived static outputs before running
+anything. The selected component and config path must resolve to the
+same pipeline/config identities as the archived Run. Use `--docker`
+instead only for a matching trusted local OCI provider. Choose the
+provider explicitly: an archive ID, by itself, does not authorize
+executing someone else's source.
+
+The command uses a fresh private workspace and Run ledger. It reports
+expected and observed artifact IDs per service, including a missing or
+different output; check the JSON `matches` result. It does not start a
+rollout, install an artifact in another Runtime, or authorize protected
+publication. The fresh Run does not replace the recorded archived Run.
+Use separate `--artifact-budget` and `--output-budget` values when the
+archived payloads and newly captured task outputs require them.
+
+[Real rebuild evidence](../../research/deployment/HISTORICAL_ARCHIVE_REBUILD_QOI.jsonl):
+a two-repository Project compiled and exercised the actual QOI codec.
+With both source repositories and the old Runtime offline, a fresh
+build matched both service artifacts. A second archive deliberately
+captured its ephemeral build directory in one service. The rebuilt codec
+still matched and only that environment-dependent service differed.
+Reproduce with `scripts/release-rebuild-holdout.sh`.

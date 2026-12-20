@@ -29,7 +29,13 @@ use uuid::Uuid;
 mod bank;
 pub use bank::{OutputProof, export_outputs};
 mod preview;
+#[cfg(any(unix, all(windows, feature = "windows-host")))]
+mod rebuild;
 pub use preview::{ArchivePreview, ArchivePreviewProof, preview_static_generation_archive};
+#[cfg(any(unix, all(windows, feature = "windows-host")))]
+pub use rebuild::{
+    ArchiveRebuild, ArchiveRebuildReceipt, ArchiveRebuiltService, rebuild_static_generation_archive,
+};
 
 const MANIFEST: &str = "REPRODUCTION.json";
 const SOURCE: &str = "source.rvp";

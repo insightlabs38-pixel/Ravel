@@ -26,6 +26,8 @@ pub(crate) enum RunScope<'a> {
     Projected(ObjectId),
     Composition(ObjectId),
     ProposalPreview(Uuid),
+    #[cfg(any(unix, all(windows, feature = "windows-host")))]
+    ArchiveRebuild(ObjectId),
     #[cfg(any(test, all(windows, feature = "windows-host")))]
     WindowsProjectSnapshot(ObjectId),
 }
@@ -331,6 +333,10 @@ impl RunStore {
             RunScope::Projected(id) => Some(projected_scope(id).to_string()),
             RunScope::Composition(id) => {
                 Some(serde_json::json!({"composition_experiment":id.to_string()}).to_string())
+            }
+            #[cfg(any(unix, all(windows, feature = "windows-host")))]
+            RunScope::ArchiveRebuild(archive) => {
+                Some(serde_json::json!({"archive_rebuild": archive.to_string()}).to_string())
             }
             RunScope::ProposalPreview(operation) => {
                 Some(serde_json::json!({"proposal_preview": operation.to_string()}).to_string())

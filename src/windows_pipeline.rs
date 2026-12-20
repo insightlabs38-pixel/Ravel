@@ -139,6 +139,15 @@ impl RunStore {
         )
     }
 
+    pub(crate) fn run_archive_rebuild(
+        &self,
+        plan: &PipelinePlan,
+        archive: crate::object::ObjectId,
+        materialize: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> io::Result<RunReceipt> {
+        self.run_windows_scoped(plan, RunScope::ArchiveRebuild(archive), None, materialize)
+    }
+
     fn run_windows_scoped(
         &self,
         plan: &PipelinePlan,

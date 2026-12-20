@@ -173,6 +173,25 @@ pub(super) enum ProjectCommand {
         #[arg(long)]
         artifact_budget: Option<u64>,
     },
+    /// Rebuild an independently pinned offline static release and compare its task outputs.
+    #[cfg(any(unix, all(windows, feature = "windows-host")))]
+    RebuildReleaseArchive {
+        archive: PathBuf,
+        #[arg(long)]
+        expect: ObjectId,
+        #[arg(long)]
+        component: String,
+        #[arg(long)]
+        pipeline: ravel::path::RepoPath,
+        #[arg(long, conflicts_with = "docker", required_unless_present = "docker")]
+        trusted_host: bool,
+        #[arg(long)]
+        docker: bool,
+        #[arg(long)]
+        artifact_budget: Option<u64>,
+        #[arg(long)]
+        output_budget: Option<u64>,
+    },
     /// Build and serve a private preview of an exact prepared proposal.
     #[cfg(any(unix, all(windows, feature = "windows-host")))]
     PreviewProposal {
@@ -470,6 +489,57 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
             )?;
         return crate::cli_rollout::print_release_archive(cli, &mut out, &receipt);
     }
+    #[cfg(any(unix, all(windows, feature = "windows-host")))]
+    if let ProjectCommand::RebuildReleaseArchive {
+        archive,
+        expect,
+        component,
+        pipeline,
+        trusted_host: _,
+        docker,
+        artifact_budget,
+        output_budget,
+    } = command
+    {
+        let report = ravel::release_archive::rebuild_static_generation_archive(
+            archive,
+            *expect,
+            ravel::release_archive::ArchiveRebuild {
+                component,
+                pipeline_path: pipeline,
+                docker: *docker,
+                artifact_budget: *artifact_budget,
+                output_budget: *output_budget,
+            },
+        )?;
+        if cli.json {
+            writeln!(out, "{}", json!({"schema":1, "archive_rebuild":report}))?;
+        } else {
+            for service in &report.services {
+                writeln!(
+                    out,
+                    "{}: {}",
+                    service.service,
+                    if service.matches {
+                        "exact output"
+                    } else {
+                        "output differs or is missing"
+                    }
+                )?;
+            }
+            writeln!(
+                out,
+                "Rebuild outputs {} (Run {}; non-authoritative).",
+                if report.matches {
+                    "match"
+                } else {
+                    "do not match"
+                },
+                report.rebuilt.state,
+            )?;
+        }
+        return Ok(());
+    }
     if let ProjectCommand::PreviewReleaseArchive {
         archive,
         expect,
@@ -579,6 +649,10 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
     }
     let project = project_at(&at)?;
     match command {
+        #[cfg(any(unix, all(windows, feature = "windows-host")))]
+        ProjectCommand::RebuildReleaseArchive { .. } => {
+            Err(invalid("expected an offline release archive"))
+        }
         ProjectCommand::Init { .. }
         | ProjectCommand::Archive(ArchiveCommand::Restore { .. })
         | ProjectCommand::Archive(ArchiveCommand::BundleDelta { .. })

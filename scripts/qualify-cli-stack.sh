@@ -20,9 +20,13 @@ ulimit -s 1024
 "$binary" project workspace materialize --help >/dev/null
 "$binary" pipeline run --help >/dev/null
 "$binary" pipeline preview --help >/dev/null
+"$binary" project preview-proposal --help >/dev/null
+"$binary" project rebuild-release-archive --help >/dev/null
+"$binary" log --help >/dev/null
 "$binary" project rollout trace-artifact --help >/dev/null
 "$binary" dev status --help >/dev/null
 "$binary" git import --help >/dev/null
+"$binary" git bridge-push --help >/dev/null
 "$binary" git compare --help >/dev/null
 "$binary" remote project-push --help >/dev/null
 if "$binary" remote --help | grep -qE '^  s3([[:space:]]|$)'; then

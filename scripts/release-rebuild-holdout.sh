@@ -1,0 +1,103 @@
+#!/usr/bin/env bash
+# Build actual QOI code in a two-repository Project, then remove its original checkout.
+set -euo pipefail
+test "$#" -eq 5 || { echo 'Usage: release-rebuild-holdout.sh RAVEL RAVEL_GIT RAVEL_PIN QOI_GIT QOI_PIN' >&2; exit 2; }
+bin=$(realpath "$1")
+engine=$(realpath "$2")
+engine_pin=$(git -C "$engine" rev-parse "$3^{commit}")
+companion=$(realpath "$4")
+companion_pin=$(git -C "$companion" rev-parse "$5^{commit}")
+d=$(mktemp -d)
+trap 'rm -rf -- "$d"' EXIT
+r() { local context="$1"; shift; "$bin" --json --at "$d/$context" "$@"; }
+j() { python3 -c 'import json,sys
+row=json.load(sys.stdin)
+for key in sys.argv[1].split("."): row=row[key]
+print(row)' "$1"; }
+for arm in equal varied; do
+    mkdir "$d"/{engine,companion,project}
+    git -C "$engine" show "$engine_pin:Cargo.toml" >"$d/engine/Cargo.toml"
+    git -C "$companion" show "$companion_pin:qoi.h" >"$d/companion/qoi.h"
+    cat >"$d/engine/codec.c" <<'C'
+#define QOI_IMPLEMENTATION
+#include "qoi.h"
+#include <stdio.h>
+#include <string.h>
+int main(void) {
+    unsigned char pixels[32 * 32 * 3];
+    for (size_t i = 0; i < sizeof pixels; i++) pixels[i] = (unsigned char)(i / 7);
+    qoi_desc shape = {32, 32, 3, 0}, returned = {0};
+    int bytes = 0;
+    void *encoded = qoi_encode(pixels, &shape, &bytes);
+    if (!encoded) return 1;
+    void *decoded = qoi_decode(encoded, bytes, &returned, 3);
+    int ok = decoded && returned.width == 32 && returned.height == 32
+        && memcmp(decoded, pixels, sizeof pixels) == 0;
+    free(decoded);
+    free(encoded);
+    if (!ok) return 2;
+    printf("<p>QOI encoded %zu bytes as %d bytes and returned exact RGB.</p>\n", sizeof pixels, bytes);
+    return 0;
+}
+C
+    variant='printf stable'
+    if [[ "$arm" == varied ]]; then variant='pwd'; fi
+    cat >"$d/engine/pipeline.toml" <<TOML
+schema=1
+name='historical-build'
+[[tasks]]
+name='already-built'
+argv=['/bin/sh','-ec','test -s engine/Cargo.toml && cc -std=c11 -O2 -I companion engine/codec.c -o qoi-roundtrip && ./qoi-roundtrip > index.html']
+outputs=['index.html','qoi-roundtrip']
+[[tasks]]
+name='environment'
+needs=['already-built']
+argv=['/bin/sh','-ec','$variant > index.html']
+outputs=['index.html']
+TOML
+    cat >"$d/routes.toml" <<'TOML'
+schema=1
+migration='none'
+[[services]]
+name='codec'
+task='already-built'
+[[services]]
+name='environment'
+task='environment'
+TOML
+    r engine init >/dev/null
+    r engine add Cargo.toml codec.c pipeline.toml >/dev/null
+    r companion init >/dev/null
+    r companion add qoi.h >/dev/null
+    for repo in engine companion; do
+        r "$repo" commit -m "Pinned historical $repo" --author-name Fixture --author-email fixture@example.test >/dev/null
+    done
+    r project project init release-rebuild >/dev/null
+    r project project component add engine --repo "$d/engine" --mount engine >/dev/null
+    r project project component add companion --repo "$d/companion" --mount companion >/dev/null
+    snapshot=$(r project project snapshot create | j snapshot.id)
+    run=$(r project pipeline run pipeline.toml --snapshot "$snapshot" --component engine --trusted-host | j run.id)
+    r project project rollout init local --port 27548 >/dev/null
+    r project project rollout promote local "$d/routes.toml" --snapshot "$snapshot" --run "$run" >/dev/null
+    generation=$(r project project rollout status local | j rollout.desired)
+    archive=$(r project project rollout export-generation local --generation "$generation" --body-bank --into "$d/archive" | j release_archive.id)
+    for repo in engine companion project; do mv "$d/$repo" "$d/$arm-$repo-offline"; done
+    "$bin" --json project rebuild-release-archive "$d/archive" --expect "$archive" --component engine --pipeline pipeline.toml --trusted-host >"$d/proof.json"
+    python3 - "$d/proof.json" "$arm" "$engine_pin" "$companion_pin" <<'PY'
+import json, sys
+from pathlib import Path
+report = json.loads(Path(sys.argv[1]).read_text())["archive_rebuild"]
+arm = sys.argv[2]
+services = {service["service"]: service["matches"] for service in report["services"]}
+assert report["rebuilt"]["state"] == "succeeded"
+assert not report["publication_eligible"] and not report["rebuilt"]["full_coverage"]
+assert report["rebuilt"]["id"] != report["archive"]["run"]
+assert services == {"codec": True, "environment": arm == "equal"}
+assert report["matches"] == (arm == "equal")
+print(json.dumps({"arm": arm, "archive": report["archive"]["id"], "engine_commit": sys.argv[3],
+                  "qoi_commit": sys.argv[4], "source_offline": True, "fresh_non_authoritative": True,
+                  "archived_source_bytes": report["archive"]["source_bytes"],
+                  "rebuilt_service_matches": services}, sort_keys=True))
+PY
+    mv "$d/archive" "$d/archive-$arm"
+done

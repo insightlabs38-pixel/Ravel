@@ -992,6 +992,70 @@ fn archive_fixture(use_s3: bool, wide: bool, body_bank: bool) {
     assert_eq!(fs::read(text.join("lib/text")).unwrap(), b"old lib\n");
 
     let expected: ObjectId = receipt["id"].as_str().unwrap().parse().unwrap();
+    if !wide {
+        let before_manifest = fs::read(archive.join("REPRODUCTION.json")).unwrap();
+        let before_source = fs::read(archive.join("source.rvp")).unwrap();
+        let rebuild = |expected: &str, component: &str, trust: bool, output_budget: &str| {
+            let mut command = call(d.path());
+            command
+                .args(["project", "rebuild-release-archive"])
+                .arg(&archive)
+                .args([
+                    "--expect",
+                    expected,
+                    "--component",
+                    component,
+                    "--pipeline",
+                    "pipeline.toml",
+                    "--output-budget",
+                    output_budget,
+                ]);
+            if trust {
+                command.arg("--trusted-host");
+            }
+            command.output().unwrap()
+        };
+        let exact = expected.to_string();
+        assert!(!rebuild(&exact, "app", false, "1024").status.success());
+        assert!(
+            !rebuild(&"0".repeat(64), "app", true, "1024")
+                .status
+                .success()
+        );
+        assert!(!rebuild(&exact, "lib", true, "1024").status.success());
+        let result = rebuild(&exact, "app", true, "1024");
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let result: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        let proof = &result["archive_rebuild"];
+        assert_eq!(proof["archive"], *receipt);
+        assert_eq!(proof["matches"], true);
+        assert_eq!(proof["publication_eligible"], false);
+        assert_ne!(proof["rebuilt"]["id"], proof["archive"]["run"]);
+        assert_eq!(proof["rebuilt"]["full_coverage"], false);
+        assert_eq!(proof["rebuilt"]["impact"]["archive_rebuild"], exact);
+        assert_eq!(proof["services"].as_array().unwrap().len(), 2);
+        for service in proof["services"].as_array().unwrap() {
+            assert_eq!(service["matches"], true);
+            assert_eq!(service["expected_artifact"], service["rebuilt_artifact"]);
+        }
+        let too_small = rebuild(&exact, "app", true, "1");
+        assert!(too_small.status.success());
+        let failed: serde_json::Value = serde_json::from_slice(&too_small.stdout).unwrap();
+        let failed = &failed["archive_rebuild"];
+        assert_eq!(failed["matches"], false);
+        assert_eq!(failed["rebuilt"]["state"], "failed");
+        assert_eq!(failed["publication_eligible"], false);
+        assert_eq!(
+            fs::read(archive.join("REPRODUCTION.json")).unwrap(),
+            before_manifest
+        );
+        assert_eq!(fs::read(archive.join("source.rvp")).unwrap(), before_source);
+        assert!(!revived.join(".ravel-project/runtime").exists());
+    }
     let artifact = fs::read_dir(archive.join("artifacts"))
         .unwrap()
         .next()
