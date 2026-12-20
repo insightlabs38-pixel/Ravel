@@ -17,9 +17,10 @@ README, install/command guides and demo belong to the release phase.
 - **Release anchors:** inspect one native tag or page by exact name; create
   a branch from `tag:NAME` or `commit:FULL_ID` without switching. The
   [263-Commit workflow](subsystems/vcs/TAG_INVENTORY.md) passed deep verification.
-- **Known-good package: `05c4845`.** Full Linux: 532 passed, zero failed,
-  66 dedicated ignores. Installed proofs include exact filesystem
-  ancestry, offline pool rebinding and stale frozen-root refusal.
+- **Known-good package: `37b6560`.** Full Linux: 534 passed, zero failed,
+  66 dedicated ignores. An independent 355-Commit fixture confirmed
+  stale pinned pull refusal and exact verified update. The Git migration
+  census matched a separate Git scan on real ripgrep history.
   [Exact digest and checked builds](qualification/LOCAL_PACKAGE.md).
 - **Remote workspace:** verified local/S3 plain Project workspace export
   materializes selected exact pins with optional dependencies; the
@@ -39,28 +40,17 @@ README, install/command guides and demo belong to the release phase.
 
 ## Next
 
-The R45 Project bisect freezes named endpoints, verifies only the exact
-inclusive bracket and verifies each Run. Adjacent boundaries now also
-report exact published manifest changes separately from changed native pins.
-Project queries now select exact published Change Set endpoints. Continue
-original storage lifecycle, portability and backup work before stretches.
-Atomic CI artifact export and memory-bounded selected S3 downloads are qualified. The optional ZeroS3 path passed exact Project restore across a normal restart.
-Runtime artifact usage now reports exact Run references and observed physical
-footprint; it authorizes no removal. Checkout-free warm replay was held
-after matched real DAG tests. Large fresh filesystem packed clones now
-group native metadata and declare a new-reader floor. The exact CLI
-controls, four native platforms and installed offline Project restore
-passed. Initial packed-clone publication now matches exact inventory
-during the full verification walk. Writable Project proof reuse was held
-after the paired controls showed higher peak memory. Bound-pool
-diagnostics are now available from doctor --storage and qualified in
-the private package. Development startup logs are attempt-bound;
-[real Compose](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50555554909/job/155994058850)
-qualified fresh and replacement failures. The
-private metadata-index reconstruction proved exact recovery without
-changing live formats; small-record read coalescing was held. H60:
-reassess candidate, real platforms/providers and defects. H66: aim for
-verified clean deliverables and accurate judging docs.
+- Qualify the ordinary fresh-clone inventory fold and dense diff-stat
+  allocation independently. Keep the existing engine unless paired real
+  workflows agree and the small/large controls do not regress.
+- Keep the default Git translation strict. The migration census reports
+  bounded metadata observations and does not strip unsupported metadata.
+- Continue original exchange, storage lifecycle, and platform gaps before
+  any X stretch. No live reclamation, implicit remote faulting, in-place
+  Windows topology, or unqualified native sandbox support.
+- At H60 (21 Dec 06:00 UTC), assess the exact candidate, remaining defects,
+  native packages and provider proofs. At H66 (12:00 UTC), target clean
+  deliverables and concise judging docs. Stop judged work by 18:00 UTC.
 
 Run `bash scripts/qualify-local.sh --full`; use
 `bash scripts/package-local.sh REV NEW_ARCHIVE.tar.gz full` for a private

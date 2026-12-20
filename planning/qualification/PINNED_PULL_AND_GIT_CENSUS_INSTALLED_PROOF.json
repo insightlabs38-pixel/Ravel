@@ -1,0 +1,56 @@
+{
+  "build": {
+    "arch": "x86_64",
+    "features": [
+      "backend",
+      "s3",
+      "signing"
+    ],
+    "os": "linux",
+    "revision": "37b65600d75b93f5ece348156eb3e23c708750e37aa738dc179232b02beffb92",
+    "schema": 1,
+    "version": "0.1.0"
+  },
+  "archive": {
+    "bytes": 10217114,
+    "sha256": "e11e48b9470d132aa3464df019e585ad556cefac7826cad9621eed349c8a9f9e"
+  },
+  "linux_gate": {
+    "passed": 534,
+    "failed": 0,
+    "dedicated_ignores": 66,
+    "reported_test_groups": 79,
+    "strict_lint": true,
+    "protected_project_workflow": true,
+    "one_mib_stack": true,
+    "no_default_check": true
+  },
+  "installed_local_exact_remote_guard": {
+    "absent_named_branch_returned_null": true,
+    "applied_exact_head_and_verified_worktree": true,
+    "exact_matched_legs": 3,
+    "git_fixture": "71018a3e02d402313719e7084872696acadbfc46275ba58c91722aa4f68102f9",
+    "named_head_read_with_missing_payload": "0c64b56b8981cdae02b5ba7d63ec0f5a3b3fbb4ae3e5a593e382363afda17b52",
+    "source_commits": 355,
+    "stale_destinations_and_staging_unchanged": true,
+    "stale_pull_unchanged_with_payload_parked": true,
+    "stale_ref_refused_before_missing_payload": true,
+    "verified_clone_commits": 356
+  },
+  "installed_migration_blocker_census": {
+    "blob_headers": 570,
+    "compatible_tip": "4ee6dbe422f05025a26388a8a863ba4b99e43bb7",
+    "compatible_tip_census_empty": true,
+    "declared_blob_bytes": 7723181,
+    "first_blocking_commit": "3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f",
+    "full_roundtrip_separately_checked": true,
+    "full_tip": "3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f",
+    "full_tip_census": {
+      "signature metadata": 982
+    },
+    "full_tip_metadata_and_blob_header_objects": 14262,
+    "independently_counted_full_tip_commits": 2381,
+    "inspected_objects": 1428,
+    "no_scratch_or_source_writes": true
+  }
+}

@@ -18,6 +18,21 @@ script from that revision rather than expect an unstamped binary to qualify.
 
 ## Current private full build
 
+Exact Linux x86-64 source `37b65600d75b93f5ece348156eb3e23c708750e37aa738dc179232b02beffb92`:
+10,217,114 bytes, SHA-256 `e11e48b9470d132aa3464df019e585ad556cefac7826cad9621eed349c8a9f9e`.
+Full Linux qualification passed **534 tests, zero failures**, with
+66 dedicated ignores, strict lint, a 1 MiB CLI stack check and the
+protected Project workflow. The independently unpacked binary refused
+a stale exact pull with the source payload withheld, then applied the
+pinned 356-Commit revision and deeply verified its checkout. It also
+matched an independent Git census across the full 2,381-Commit ripgrep
+history without changing selected refs, verifying Blob contents, or treating
+signature metadata as trusted.
+[Exact installed receipts](PINNED_PULL_AND_GIT_CENSUS_INSTALLED_PROOF.json).
+Private build only; no public release.
+
+## Previous ancestry and shared-retention build
+
 Exact Linux x86-64 source `05c48454cd87d4fe73af0103a218cc7f8b8b47237dcb0813daeb9cb21424eb37`:
 10,219,978 bytes, SHA-256 `ca7ebbbd05470e0fe6c27c11fc04efe7dc30834170e9500b9ea505a247d4c461`.
 Full Linux qualification passed **532 tests, zero failures**, with
