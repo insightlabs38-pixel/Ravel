@@ -123,3 +123,12 @@ The [native Windows portability job](https://github.com/insightlabs38-pixel/Rave
 ran this exact case successfully in both directions. The original checkout
 retained its files, active branch and refs; the fresh directory held the
 intended target. Linux x86-64/ARM64 and macOS passed the same checkpoint.
+
+For an independent writable fallback on Linux, macOS and Windows, write
+a named-ref backup with `ravel bundle write-refs --into history.ravel` and
+run `ravel bundle restore-refs history.ravel --into NEW --checkout`. This
+verifies and restores every archived branch and tag, materializes the
+archived active tip, and installs the whole new directory at once. It
+does not replay the old index or dirty files, change the old workspace,
+or loosen in-place Windows topology guards. Add `--packed` to retain
+historical Blobs in the verified pack.

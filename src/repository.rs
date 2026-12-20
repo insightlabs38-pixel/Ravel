@@ -110,10 +110,20 @@ impl Repository {
 
     /// Fail closed if the transient guard was removed or READY already exists.
     pub(crate) fn require_pending_git_import(&self) -> io::Result<()> {
+        self.require_pending_initialization(Initialization::GitImport)
+    }
+
+    pub(crate) fn require_pending_bundle_restore(&self) -> io::Result<()> {
+        self.require_pending_initialization(Initialization::BundleRestore)
+    }
+
+    fn require_pending_initialization(&self, initialization: Initialization) -> io::Result<()> {
         let metadata = self.info().root.join(".ravel");
-        let (guard, _, _) = Initialization::GitImport.guard().expect("Git import guard");
+        let (guard, _, _) = initialization
+            .guard()
+            .expect("private initialization guard");
         if !fs::symlink_metadata(metadata.join(guard))?.is_file() {
-            return invalid("private materialization requires a pending Git import");
+            return invalid("private materialization requires its pending initialization");
         }
         match fs::symlink_metadata(metadata.join("READY")) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),

@@ -264,8 +264,17 @@ impl Repository {
 
     /// Populate only the private, guarded root of a new repository before READY.
     pub(crate) fn materialize_pending_import(&self, commit: ObjectId) -> io::Result<Materialized> {
-        let root = &self.info().root;
         self.require_pending_git_import()?;
+        self.materialize_unpublished_worktree(commit)
+    }
+
+    pub(crate) fn materialize_pending_archive(&self, commit: ObjectId) -> io::Result<Materialized> {
+        self.require_pending_bundle_restore()?;
+        self.materialize_unpublished_worktree(commit)
+    }
+
+    fn materialize_unpublished_worktree(&self, commit: ObjectId) -> io::Result<Materialized> {
+        let root = &self.info().root;
         let tree = crate::history::load_commit(self, commit)?.root;
         let manifest = Manifest::collect(self, tree, None)?;
         write_materialized(

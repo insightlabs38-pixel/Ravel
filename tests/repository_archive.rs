@@ -276,3 +276,109 @@ fn named_repo_backup_preserves_exact_history_tags_and_scope_without_workspace_by
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     assert!(Repository::initialize(&absent).is_err());
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[test]
+fn named_history_can_restore_directly_to_an_independent_writable_structural_checkout() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let original = root.join("original");
+    fs::create_dir(&original).unwrap();
+    let repo = Repository::initialize(&original).unwrap();
+    let main = "main".parse().unwrap();
+    let side = "expanded".parse().unwrap();
+    let identity = || Identity {
+        name: b"Archive editor".to_vec(),
+        email: b"editor@example.test".to_vec(),
+        seconds: 31,
+        offset_minutes: 0,
+    };
+    fs::write(original.join("shape"), b"file on the default branch").unwrap();
+    repo.stage_files(vec!["shape".parse().unwrap()]).unwrap();
+    let base = repo
+        .commit_staged(&main, identity(), b"ordinary leaf".to_vec())
+        .unwrap();
+    repo.compare_and_set_branch(&side, None, base).unwrap();
+    assert!(repo.switch_identical(&side).unwrap());
+    repo.stage_removals(&side, vec!["shape".parse().unwrap()])
+        .unwrap();
+    repo.commit_staged(&side, identity(), b"remove the prior file".to_vec())
+        .unwrap();
+    fs::remove_file(original.join("shape")).unwrap();
+    fs::create_dir(original.join("shape")).unwrap();
+    fs::write(original.join("shape/nested"), b"committed nested contents").unwrap();
+    repo.stage_files(vec!["shape/nested".parse().unwrap()])
+        .unwrap();
+    let tip = repo
+        .commit_staged(&side, identity(), b"replace file with directory".to_vec())
+        .unwrap();
+    repo.create_tag(&"before-expand".parse().unwrap(), base, None)
+        .unwrap();
+    fs::write(original.join("unstaged"), b"private untracked").unwrap();
+    fs::write(
+        original.join("shape/nested"),
+        b"dirty source must not be captured",
+    )
+    .unwrap();
+    let archive = root.join("history.ravel");
+    repo.archive_refs_compact(&archive).unwrap();
+    let saved_identity = repo.info().id;
+    drop(repo);
+    let offline = root.join("original-offline");
+    fs::rename(&original, &offline).unwrap();
+
+    for (label, packed) in [("new-loose", false), ("new-packed", true)] {
+        let new = root.join(label);
+        let mut args = vec![
+            "restore-refs",
+            archive.to_str().unwrap(),
+            "--into",
+            new.to_str().unwrap(),
+            "--checkout",
+        ];
+        if packed {
+            args.push("--packed");
+        }
+        let receipt = cli(root, &args, true);
+        assert_eq!(receipt["archive"]["repository"], saved_identity.to_string());
+        assert_eq!(receipt["checkout"]["commit"], tip.to_string());
+        assert_eq!(receipt["checkout"]["files"], 1);
+        assert_eq!(receipt["pack"].is_object(), packed);
+        let restored = Repository::open(&new).unwrap();
+        assert_eq!(restored.current_branch().unwrap(), side);
+        assert_eq!(restored.read_branch(&main).unwrap(), Some(base));
+        assert_eq!(restored.tags().unwrap()[0].target, base);
+        assert!(restored.workspace_status(true).unwrap().is_empty());
+        assert!(!new.join("unstaged").exists());
+        assert_eq!(
+            fs::read(new.join("shape/nested")).unwrap(),
+            b"committed nested contents"
+        );
+        fs::write(new.join("shape/nested"), b"independent revision").unwrap();
+        restored
+            .stage_files(vec!["shape/nested".parse().unwrap()])
+            .unwrap();
+        let edit = restored
+            .commit_staged(&side, identity(), b"independent local edit".to_vec())
+            .unwrap();
+        assert_ne!(edit, tip);
+        assert!(restored.workspace_status(true).unwrap().is_empty());
+        restored.verify(true).unwrap();
+        cli(root, &args, false);
+        assert_eq!(
+            fs::read(new.join("shape/nested")).unwrap(),
+            b"independent revision"
+        );
+    }
+    assert_eq!(
+        fs::read(offline.join("shape/nested")).unwrap(),
+        b"dirty source must not be captured"
+    );
+    assert_eq!(
+        Repository::open(&offline)
+            .unwrap()
+            .read_branch(&side)
+            .unwrap(),
+        Some(tip)
+    );
+}

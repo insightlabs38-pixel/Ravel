@@ -12,6 +12,23 @@ over isolated optimizations. Keep `main` stable for the owner’s video merge.
 
 ## Current checkpoint
 
+- **Post-audit private candidate `865f9eb`:** 566 passed, zero failed,
+  75 designated ignores; 1 MiB main stack, protected CI, signed Git round
+  trips and exact offline release recovery. Backup restore requires both
+  named branch roles to exist; loopback static and mixed routes share
+  one strict Host policy; static release imports check their cumulative
+  serving budget before reading payloads. [Hosted CI](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50587299436)
+  and [real OCI](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50587299433)
+  passed on this SHA. It is not a public release.
+- **Git interoperability:** approved linked worktree and shallow-donor
+  import, explicit oversized Blob streaming, and typed offline submodule
+  pins. Espressif's 1,473-Commit history and 26 Gitlinks matched independent
+  Git after reverse export with the source offline.
+  [Exact commands and scope](subsystems/exchange/GIT_EXCHANGE.md).
+- **Scalable native exchange:** explicit wide S3 prefixes keep the existing
+  total transfer budget, branch pages keep memory bounded past 1,024
+  refs, and a named-ref archive can populate an independent writable
+  checkout without touching the old workspace.
 - **Self-hosted fixture:** an exact Ravel revision built through native
   two-component Project CI, passing its own selected tests. The second Run
   replayed only the 44 MB build artifact and freshly ran companion
@@ -64,11 +81,6 @@ over isolated optimizations. Keep `main` stable for the owner’s video merge.
 - **Release anchors:** inspect one native tag or page by exact name; create
   a branch from `tag:NAME` or `commit:FULL_ID` without switching. The
   [263-Commit workflow](subsystems/vcs/TAG_INVENTORY.md) passed deep verification.
-- **Qualified private Linux build: `f5bd4da`.** 539 passed, zero failed,
-  67 dedicated ignores, plus protected CLI dogfood. The installed package
-  fetched the five-Commit Git-history suffixes for Ravel and ripgrep
-  with 821,632 copied bytes against a 52,563,189-byte initial bank.
-  631 selected file contents and modes matched independent Git offline.
 - **Signed Git migration:** same-format opt-in restoration preserves
   object IDs and opaque signature headers. Independent Git verified real SSH
   signatures on both formats. A full 2,381-Commit ripgrep branch preserved
@@ -92,15 +104,13 @@ over isolated optimizations. Keep `main` stable for the owner’s video merge.
 
 ## Next
 
-- Qualify the combined exact implementation after rollout, artifact
-  recovery, and CI replay milestones. Rehearse the two-repository protected
-  reconciliation through one verified local route; record exact provider
-  coverage rather than inferring it from local mocks.
-- Keep the default Git translation strict. The migration census reports
-  bounded metadata observations and does not strip unsupported metadata.
-- Continue original exchange, storage lifecycle, and platform gaps before
-  any X stretch. No live reclamation, implicit remote faulting, in-place
-  Windows topology, or unqualified native sandbox support.
+- Continue focused scalable exchange and exact Git migration. Qualify the
+  next combined checkpoint before replacing the private candidate and
+  rehearse the same two-repository offline release workflow.
+- Keep Git translation strict by default. Record native portability and real
+  provider evidence for the exact claim, not a previous green revision.
+- No live reclamation, implicit remote fetch, in-place Windows topology,
+  or unqualified native sandbox support.
 - At H60 (21 Dec 06:00 UTC), assess the exact candidate, remaining defects,
   native packages and provider proofs. At H66 (12:00 UTC), target clean
   deliverables and concise judging docs. Stop judged work by 18:00 UTC.

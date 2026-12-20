@@ -55,6 +55,9 @@ pub(super) enum BundleCommand {
         /// Keep the exact restored branch and tag histories in a verified Blob pack.
         #[arg(long)]
         packed: bool,
+        /// Materialize the archived active branch into the new editable repository.
+        #[arg(long)]
+        checkout: bool,
     },
     /// Rehearse restoring every archived native ref in disposable scratch.
     VerifyRefs {
@@ -101,7 +104,32 @@ pub(super) fn run(cli: &crate::Cli, command: &BundleCommand) -> io::Result<()> {
     if let BundleCommand::RestoreRefs {
         input,
         into,
+        packed,
+        checkout: true,
+    } = command
+    {
+        let receipt = ravel::repository_archive::restore_refs_checkout(input, into, *packed)?;
+        let mut out = io::stdout().lock();
+        return if cli.json {
+            let mut result = serde_json::to_value(&receipt).map_err(io::Error::other)?;
+            result["schema"] = json!(1);
+            writeln!(out, "{result}")
+        } else {
+            writeln!(
+                out,
+                "Repository {}: restored {} named refs and {} files from {}.",
+                receipt.archive.repository,
+                receipt.archive.refs.len(),
+                receipt.checkout.files,
+                receipt.archive.active_branch
+            )
+        };
+    }
+    if let BundleCommand::RestoreRefs {
+        input,
+        into,
         packed: true,
+        checkout: false,
     } = command
     {
         let receipt = ravel::repository_archive::restore_refs_packed(input, into)?;

@@ -300,7 +300,39 @@ fn write_archive_body(
 }
 
 pub fn restore_refs(input: &Path, into: &Path) -> io::Result<RepositoryArchive> {
-    restore_refs_layout(input, into, false).map(|(archive, _)| archive)
+    restore_refs_layout(input, into, false, false).map(|result| result.archive)
+}
+
+#[derive(Debug, Serialize)]
+pub struct CheckedOutRepositoryArchive {
+    pub archive: RepositoryArchive,
+    pub checkout: crate::materialize::Materialized,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pack: Option<crate::pool::PackAttachment>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub minimum_repository_schema: Option<u32>,
+}
+
+pub fn restore_refs_checkout(
+    input: &Path,
+    into: &Path,
+    packed: bool,
+) -> io::Result<CheckedOutRepositoryArchive> {
+    if !cfg!(any(target_os = "linux", target_os = "macos", windows)) {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "archive checkout requires atomic new-directory publication",
+        ));
+    }
+    let result = restore_refs_layout(input, into, packed, true)?;
+    Ok(CheckedOutRepositoryArchive {
+        archive: result.archive,
+        checkout: result
+            .checkout
+            .ok_or_else(|| invalid("archive checkout lost its receipt"))?,
+        pack: result.pack,
+        minimum_repository_schema: packed.then_some(bundle::PACKED_RESTORE_SCHEMA),
+    })
 }
 
 pub fn restore_refs_packed(input: &Path, into: &Path) -> io::Result<PackedRepositoryArchive> {
@@ -310,19 +342,28 @@ pub fn restore_refs_packed(input: &Path, into: &Path) -> io::Result<PackedReposi
             "packed restore requires atomic new-directory publication",
         ));
     }
-    let (archive, pack) = restore_refs_layout(input, into, true)?;
+    let result = restore_refs_layout(input, into, true, false)?;
     Ok(PackedRepositoryArchive {
-        archive,
-        pack: pack.ok_or_else(|| invalid("named-ref packed restore lost its receipt"))?,
+        archive: result.archive,
+        pack: result
+            .pack
+            .ok_or_else(|| invalid("named-ref packed restore lost its receipt"))?,
         minimum_repository_schema: bundle::PACKED_RESTORE_SCHEMA,
     })
+}
+
+struct RestoreLayout {
+    archive: RepositoryArchive,
+    pack: Option<crate::pool::PackAttachment>,
+    checkout: Option<crate::materialize::Materialized>,
 }
 
 fn restore_refs_layout(
     input: &Path,
     into: &Path,
     packed: bool,
-) -> io::Result<(RepositoryArchive, Option<crate::pool::PackAttachment>)> {
+    with_checkout: bool,
+) -> io::Result<RestoreLayout> {
     let mut reader = HashReader::new(compact::Input::open(
         crate::io::open_regular_nofollow(input)?,
         COMPACT_LIMITS,
@@ -349,6 +390,7 @@ fn restore_refs_layout(
         |target| {
             let mut bytes = 0;
             let mut attachment = None;
+            let mut checkout = None;
             Repository::initialize_bundle_restore(target, Some(header.repository), |repo| {
                 let (actual, builder) = if packed {
                     let (records, builder) =
@@ -384,12 +426,26 @@ fn restore_refs_layout(
                     bundle::fence_reader(repo)?;
                 }
                 install_refs(repo, &header)?;
+                if with_checkout {
+                    let active: BranchName =
+                        header.active_branch.parse().map_err(io::Error::other)?;
+                    let tip = repo
+                        .read_branch(&active)?
+                        .ok_or_else(|| invalid("archive checkout has no active branch tip"))?;
+                    bundle::restore_cut("refs-before-checkout");
+                    checkout = Some(repo.materialize_pending_archive(tip)?);
+                    bundle::restore_cut("refs-after-checkout");
+                }
                 if packed {
                     bundle::restore_cut("packed-refs-before-ready");
                 }
                 Ok(())
             })?;
-            Ok((header.receipt(count, bytes), attachment))
+            Ok(RestoreLayout {
+                archive: header.receipt(count, bytes),
+                pack: attachment,
+                checkout,
+            })
         },
         || {},
     )
@@ -496,7 +552,11 @@ mod packed_tests {
             return;
         };
         let output = std::env::var_os("RAVEL_TEST_PACKED_REFS_OUTPUT").unwrap();
-        restore_refs_packed(Path::new(&input), Path::new(&output)).unwrap();
+        if std::env::var_os("RAVEL_TEST_CHECKOUT_REFS").is_some() {
+            restore_refs_checkout(Path::new(&input), Path::new(&output), true).unwrap();
+        } else {
+            restore_refs_packed(Path::new(&input), Path::new(&output)).unwrap();
+        }
         panic!("expected named packed restore process cut");
     }
 
@@ -551,6 +611,25 @@ mod packed_tests {
                 .output()
                 .unwrap();
             assert_eq!(result.status.code(), Some(exit), "{boundary}: {result:?}");
+            assert!(!output.exists());
+        }
+        for boundary in [
+            "refs-before-checkout",
+            "refs-after-checkout",
+            "before-directory",
+        ] {
+            let result = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "repository_archive::packed_tests::packed_named_cut_child",
+                ])
+                .env("RAVEL_TEST_PACKED_REFS_INPUT", &input)
+                .env("RAVEL_TEST_PACKED_REFS_OUTPUT", &output)
+                .env("RAVEL_TEST_CHECKOUT_REFS", "1")
+                .env("RAVEL_TEST_BUNDLE_CUT", boundary)
+                .output()
+                .unwrap();
+            assert_eq!(result.status.code(), Some(81), "{boundary}: {result:?}");
             assert!(!output.exists());
         }
         let result = restore_refs_packed(&input, &output).unwrap();
