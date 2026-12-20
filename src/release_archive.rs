@@ -109,11 +109,7 @@ impl Archive {
         {
             return invalid("release archive artifact membership does not match its release");
         }
-        for artifact in &self.artifacts {
-            artifact.validate_manifest()?;
-            crate::artifacts::require_output_modes(artifact)?;
-        }
-        Ok(())
+        validate_static_inventory(&self.evidence, &self.artifacts)
     }
     fn receipt(&self, bytes: &[u8]) -> ReleaseArchiveReceipt {
         let mut hash = blake3::Hasher::new_derive_key("ravel static release archive v1");
@@ -131,6 +127,29 @@ impl Archive {
             source_bytes: self.source_bytes,
         }
     }
+}
+
+fn validate_static_inventory(evidence: &ReleaseEvidence, artifacts: &[Artifact]) -> io::Result<()> {
+    let mut manifests = BTreeMap::new();
+    for artifact in artifacts {
+        artifact.validate_manifest()?;
+        crate::artifacts::require_output_modes(artifact)?;
+        manifests.insert(artifact.id.as_str(), artifact);
+    }
+    // Use the same logical budget as preparing a live static release.
+    // Multiple routes sharing an artifact are charged just as at activation.
+    let mut remaining = crate::preview::MAX_SITE;
+    for entry in &evidence.services {
+        let artifact = manifests
+            .get(entry.artifact.as_str())
+            .ok_or_else(|| io::Error::other("static release is missing a declared artifact"))?;
+        crate::preview::charge(
+            &mut remaining,
+            artifact,
+            "release archive exceeds the static release byte budget",
+        )?;
+    }
+    Ok(())
 }
 
 impl Project {
@@ -188,6 +207,11 @@ impl Project {
             .iter()
             .map(|row| row.artifact.parse().map_err(io::Error::other))
             .collect::<io::Result<_>>()?;
+        let manifests = ids
+            .iter()
+            .map(|&id| store.artifact(id))
+            .collect::<io::Result<Vec<_>>>()?;
+        validate_static_inventory(&evidence, &manifests)?;
         crate::bundle::restore_new(
             into,
             |stage| {
@@ -589,5 +613,55 @@ pub(crate) fn open_wire_file(cap: &Dir, path: &str) -> io::Result<std::fs::File>
             ordinary_file(&crate::restore::open_parent(cap.try_clone()?, dir)?, name)
         }
         None => ordinary_file(cap, path),
+    }
+}
+
+#[cfg(test)]
+mod static_budget_tests {
+    use super::*;
+    use crate::{artifacts::ArtifactEntry, project_release::ReleaseService};
+
+    #[test]
+    fn static_inventory_charges_aggregate_and_repeated_routes_without_payload_io() {
+        let artifact = |bytes, marker| {
+            let entries = vec![ArtifactEntry {
+                path: "index.html".into(),
+                bytes,
+                mode: 1,
+                blob: ObjectId([marker; 32]).to_string(),
+            }];
+            Artifact {
+                id: crate::artifacts::identity(&entries).unwrap().to_string(),
+                entries,
+            }
+        };
+        let route = |name: &str, value: &Artifact| ReleaseService {
+            name: name.into(),
+            task: "build".into(),
+            attempt: 1,
+            artifact: value.id.clone(),
+            requires: Vec::new(),
+            #[cfg(feature = "backend")]
+            backend: None,
+        };
+        let half = crate::preview::MAX_SITE / 2;
+        let first = artifact(half, 1);
+        let other = artifact(half + 1, 2);
+        let mut evidence = ReleaseEvidence {
+            schema: 1,
+            project: Uuid::new_v4(),
+            snapshot: String::new(),
+            content: String::new(),
+            run: Uuid::new_v4(),
+            pipeline: String::new(),
+            config: String::new(),
+            migration: Migration::None,
+            services: vec![route("app", &first), route("help", &first)],
+        };
+        assert!(validate_static_inventory(&evidence, std::slice::from_ref(&first)).is_ok());
+        evidence.services[1] = route("help", &other);
+        assert!(validate_static_inventory(&evidence, &[first.clone(), other.clone()]).is_err());
+        evidence.services[0] = route("app", &other);
+        assert!(validate_static_inventory(&evidence, &[other]).is_err());
     }
 }

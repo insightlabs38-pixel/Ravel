@@ -651,33 +651,18 @@ fn checked_local_read<'a>(
     port: u16,
     forwarded: Option<&'a str>,
 ) -> Result<(&'a str, reqwest::Method), (u16, &'static str)> {
-    let hosts = request
-        .headers()
-        .iter()
-        .filter(|h| h.field.equiv("Host"))
-        .collect::<Vec<_>>();
-    let valid_host = hosts.len() == 1 && {
-        let host = hosts[0].value.as_str();
-        host == "localhost"
-            || host == "127.0.0.1"
-            || host == format!("localhost:{port}")
-            || host == format!("127.0.0.1:{port}")
-    };
+    let mut headers = crate::local_http::LocalHeaders::default();
     let raw = request.url();
     let path = forwarded.unwrap_or(raw);
-    if !valid_host
-        || !raw.starts_with('/')
-        || raw.starts_with("//")
-        || raw.len() > 4096
-        || raw.contains(['\\', '\r', '\n', '#'])
-        || !path.starts_with('/')
-        || path.starts_with("//")
-        || path.len() > 4096
-        || path.contains(['\\', '\r', '\n', '#'])
-        || request
-            .headers()
-            .iter()
-            .any(|h| h.field.equiv("Transfer-Encoding"))
+    if !request.headers().iter().all(|header| {
+        headers.observe(
+            header.field.as_str().as_str(),
+            header.value.as_str().as_bytes(),
+            port,
+        )
+    }) || !headers.finish()
+        || !crate::local_http::is_origin_path(raw)
+        || !crate::local_http::is_origin_path(path)
         || request.body_length().is_some_and(|size| size > 0)
     {
         return Err((400, "Invalid local backend request"));

@@ -1,6 +1,11 @@
 //! Loopback-only static preview of an immutable verified artifact.
 use crate::{
-    artifacts::Artifact, object::ObjectId, path::RepoPath, pool::LoosePool, run_store::RunStore,
+    artifacts::Artifact,
+    local_http::{LocalHeaders, is_origin_path},
+    object::ObjectId,
+    path::RepoPath,
+    pool::LoosePool,
+    run_store::RunStore,
 };
 use std::{
     collections::BTreeMap,
@@ -184,7 +189,7 @@ impl StaticSite {
         stream.set_write_timeout(Some(Duration::from_secs(2)))?;
         let deadline = Instant::now() + Duration::from_secs(2);
         let mut raw = [0; MAX_REQUEST];
-        let len = match read_header(&mut raw, |chunk| {
+        let (len, total) = match read_header(&mut raw, |chunk| {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 return Err(io::ErrorKind::TimedOut.into());
@@ -192,7 +197,7 @@ impl StaticSite {
             stream.set_read_timeout(Some(remaining))?;
             stream.read(chunk)
         })? {
-            Header::Complete(len) => len,
+            Header::Complete(len, total) => (len, total),
             Header::Closed => return Ok(()),
             Header::Limit => {
                 return reply(
@@ -205,8 +210,8 @@ impl StaticSite {
                 );
             }
         };
-        let first = raw[..len].split(|b| *b == b'\r').next().unwrap_or_default();
-        let Ok(line) = std::str::from_utf8(first) else {
+        let parsed = parse_read_headers(&raw[..len], stream.local_addr()?.port());
+        let Some((method, url)) = parsed.filter(|_| len == total) else {
             return reply(
                 stream,
                 400,
@@ -216,29 +221,6 @@ impl StaticSite {
                 false,
             );
         };
-        let mut parts = line.split(' ');
-        let (Some(method), Some(url), Some(version), None) =
-            (parts.next(), parts.next(), parts.next(), parts.next())
-        else {
-            return reply(
-                stream,
-                400,
-                "Bad Request",
-                "text/plain",
-                b"bad request\n",
-                false,
-            );
-        };
-        if !matches!(version, "HTTP/1.0" | "HTTP/1.1") {
-            return reply(
-                stream,
-                400,
-                "Bad Request",
-                "text/plain",
-                b"unsupported HTTP request\n",
-                false,
-            );
-        }
         let head = method == "HEAD";
         if method != "GET" && !head {
             return reply(
@@ -259,9 +241,47 @@ impl StaticSite {
 
 #[derive(Debug, PartialEq, Eq)]
 enum Header {
-    Complete(usize),
+    Complete(usize, usize),
     Closed,
     Limit,
+}
+
+fn parse_read_headers(raw: &[u8], port: u16) -> Option<(&str, &str)> {
+    let raw = raw.strip_suffix(b"\r\n\r\n")?;
+    let mut lines = raw.split(|&byte| byte == b'\n').peekable();
+    let first = lines.next()?;
+    let first = if lines.peek().is_some() {
+        first.strip_suffix(b"\r")?
+    } else {
+        first
+    };
+    let mut parts = std::str::from_utf8(first).ok()?.split(' ');
+    let (Some(method), Some(url), Some(version), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return None;
+    };
+    if !matches!(version, "HTTP/1.0" | "HTTP/1.1")
+        || !is_origin_path(url)
+        || !crate::local_http::field_name(method)
+    {
+        return None;
+    }
+    let mut headers = LocalHeaders::default();
+    while let Some(line) = lines.next() {
+        let line = if lines.peek().is_some() {
+            line.strip_suffix(b"\r")?
+        } else {
+            line
+        };
+        let colon = line.iter().position(|&byte| byte == b':')?;
+        let name = std::str::from_utf8(&line[..colon]).ok()?;
+        if !headers.observe(name, &line[colon + 1..], port) {
+            return None;
+        }
+    }
+
+    headers.finish().then_some((method, url))
 }
 
 fn read_header(
@@ -283,13 +303,17 @@ fn read_header(
             .windows(4)
             .position(|w| w == b"\r\n\r\n")
         {
-            return Ok(Header::Complete(start + end + 4));
+            return Ok(Header::Complete(start + end + 4, used));
         }
     }
     Ok(Header::Limit)
 }
 
-fn charge(remaining: &mut u64, artifact: &Artifact, message: &'static str) -> io::Result<()> {
+pub(crate) fn charge(
+    remaining: &mut u64,
+    artifact: &Artifact,
+    message: &'static str,
+) -> io::Result<()> {
     for entry in &artifact.entries {
         *remaining = remaining
             .checked_sub(entry.bytes)
@@ -883,6 +907,29 @@ mod limits {
     }
 
     #[test]
+    fn parsed_local_reads_require_one_matching_host_and_no_body_framing() {
+        for valid in [
+            &b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"[..],
+            b"HEAD /?item=1 HTTP/1.0\r\nhOsT: 127.0.0.1:8000\r\nContent-Length: 0\r\n\r\n",
+            b"GET /a HTTP/1.1\r\nHost: LOCALHOST:8000\r\nX-Note: \xff\r\n\r\n",
+        ] {
+            assert!(parse_read_headers(valid, 8000).is_some());
+        }
+        for invalid in [
+            "GET / HTTP/1.1\r\n\r\n",
+            "GET / HTTP/1.1\r\nHost: example.invalid\r\n\r\n",
+            "GET / HTTP/1.1\r\nHost: localhost:8001\r\n\r\n",
+            "GET / HTTP/1.1\r\nHost: localhost\r\nhost: localhost\r\n\r\n",
+            "GET / HTTP/1.1\r\nHost : localhost\r\n\r\n",
+            "GET / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r\n\r\n",
+            "GET / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n",
+            "GET / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n",
+        ] {
+            assert!(parse_read_headers(invalid.as_bytes(), 8000).is_none());
+        }
+    }
+
+    #[test]
     fn request_header_is_bounded_and_handles_split_terminators() {
         use std::io::Cursor;
         let request = b"HEAD / HTTP/1.1\r\nHost: localhost\r\n\r\n";
@@ -893,7 +940,10 @@ mod limits {
             reads += 1;
             source.read(chunk)
         });
-        assert_eq!(exact.unwrap(), Header::Complete(request.len()));
+        assert_eq!(
+            exact.unwrap(),
+            Header::Complete(request.len(), request.len())
+        );
         assert_eq!(reads, 1);
         for split in 1..request.len() {
             let mut source = Cursor::new(request);
@@ -904,7 +954,11 @@ mod limits {
                 source.read(&mut chunk[..limit])
             })
             .unwrap();
-            assert_eq!(result, Header::Complete(request.len()), "{split}");
+            assert_eq!(
+                result,
+                Header::Complete(request.len(), request.len()),
+                "{split}"
+            );
             assert_eq!(&buffer[..request.len()], request);
         }
 
@@ -912,7 +966,7 @@ mod limits {
         edge[MAX_REQUEST - 4..].copy_from_slice(b"\r\n\r\n");
         assert_eq!(
             read_header(&mut buffer, |chunk| Cursor::new(edge).read(chunk)).unwrap(),
-            Header::Complete(MAX_REQUEST)
+            Header::Complete(MAX_REQUEST, MAX_REQUEST)
         );
         edge[MAX_REQUEST - 1] = b'x';
         assert_eq!(

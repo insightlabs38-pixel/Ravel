@@ -158,6 +158,8 @@ impl Header {
             .parse::<BranchName>()
             .map_err(io::Error::other)?;
         let mut previous = None;
+        let mut has_default = false;
+        let mut has_active = false;
         let mut roots = Vec::with_capacity(self.refs.len());
         for row in &self.refs {
             row.name.parse::<BranchName>().map_err(io::Error::other)?;
@@ -168,7 +170,16 @@ impl Header {
                 ));
             }
             previous = Some(name);
+            if row.kind == RefKind::Branch {
+                has_default |= row.name == self.default_branch;
+                has_active |= row.name == self.active_branch;
+            }
             roots.push((row.kind.native(), row.id.parse().map_err(io::Error::other)?));
+        }
+        if !has_default || !has_active {
+            return Err(invalid(
+                "repository archive default and active branches must name archived branch refs",
+            ));
         }
         Ok(roots)
     }
@@ -551,5 +562,35 @@ mod packed_tests {
         assert_eq!(fresh.read_branch(&side).unwrap(), Some(tip));
         assert_eq!(fresh.tags().unwrap()[0].id, tag.id);
         fresh.verify(true).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod header_tests {
+    use super::*;
+
+    #[test]
+    fn archive_roles_can_only_reference_present_branch_rows() {
+        let row = |name: &str, kind| NamedRef {
+            name: name.into(),
+            kind,
+            id: ObjectId([7; 32]).to_string(),
+        };
+        let mut header = Header {
+            schema: 1,
+            repository: Uuid::new_v4(),
+            default_branch: "main".into(),
+            active_branch: "work".into(),
+            refs: vec![row("main", RefKind::Branch), row("work", RefKind::Branch)],
+        };
+        assert_eq!(header.roots().unwrap().len(), 2);
+        header.refs[1].kind = RefKind::LightweightTag;
+        assert!(header.roots().is_err());
+        header.refs[1].kind = RefKind::Branch;
+        header.default_branch = "absent".into();
+        assert!(header.roots().is_err());
+        header.default_branch = "main".into();
+        header.active_branch = "main".into();
+        assert_eq!(header.roots().unwrap().len(), 2);
     }
 }

@@ -38,6 +38,7 @@ mod isolated_tasks;
 pub mod journal;
 pub mod json_diff;
 pub mod json_merge;
+mod local_http;
 mod local_project_remote;
 pub mod local_remote;
 pub mod materialize;

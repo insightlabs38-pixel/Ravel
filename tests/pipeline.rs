@@ -442,23 +442,31 @@ fn identical_artifacts_reuse_content_but_keep_each_run_provenance() {
         let server = StaticSite::load(&store, parsed).unwrap();
         let listener = StaticSite::listen(([127, 0, 0, 1], 0).into()).unwrap();
         let address = listener.local_addr().unwrap();
-        let worker = std::thread::spawn(move || server.serve(listener, Some(3)).unwrap());
-        let request = |line: &str| {
+        let worker = std::thread::spawn(move || server.serve(listener, Some(4)).unwrap());
+        let request = |line: &str, include_host: bool| {
             let mut stream = std::net::TcpStream::connect(address).unwrap();
+            let host = if include_host {
+                "Host: localhost\r\n"
+            } else {
+                ""
+            };
             stream
-                .write_all(format!("{line}\r\nHost: localhost\r\n\r\n").as_bytes())
+                .write_all(format!("{line}\r\n{host}\r\n").as_bytes())
                 .unwrap();
             let mut response = String::new();
             stream.read_to_string(&mut response).unwrap();
             response
         };
-        let get = request("GET / HTTP/1.1");
+        let get = request("GET / HTTP/1.1", true);
         assert!(get.starts_with("HTTP/1.1 200"));
         assert!(get.ends_with("<h1>verified</h1>"));
-        let head = request("HEAD /index.html HTTP/1.1");
+        let head = request("HEAD /index.html HTTP/1.1", true);
         assert!(head.starts_with("HTTP/1.1 200"));
         assert!(head.ends_with("\r\n\r\n"));
-        assert!(request("GET /absent HTTP/1.1").starts_with("HTTP/1.1 404"));
+        assert!(request("GET /absent HTTP/1.1", true).starts_with("HTTP/1.1 404"));
+        let refused = request("GET / HTTP/1.1", false);
+        assert!(refused.starts_with("HTTP/1.1 400"));
+        assert!(!refused.contains("<h1>verified</h1>"));
         worker.join().unwrap();
     }
 
