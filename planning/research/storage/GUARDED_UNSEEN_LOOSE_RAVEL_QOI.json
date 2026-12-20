@@ -1,0 +1,69 @@
+{
+  "git_sources": {
+    "engine_old": "85a3066977ec224b52875b67d8b657814a92214fb35cd9ba56fb38e2a2f0ffe3",
+    "engine_new": "9783725750e4cd01ec65b090b9398d1b580dcafb152cf6fec1b7183ba699beb3",
+    "qoi": "ffb2d2cb74a1de60819b21b939f7209aa53e91c1"
+  },
+  "native_pins": [
+    "9a17308fc5148a2662a9654a8ce383d394e10272d30714f3c4b985c04de0172e",
+    "b37ac13f19bc755bc39ba34c17dfaa474b41220833280b6ebe2750704f77b27c",
+    "1d893f9d0e114a395097a7b8249f9bf4021ee5748ec7c3080a416465fb12af95"
+  ],
+  "loose_namespace_allocated_bytes": {
+    "before": 40378368,
+    "after": 34451456
+  },
+  "compaction": {
+    "already_packed": 0,
+    "applied": true,
+    "pack": "1d833fd038d3290a4bc202b1ccbd7388110a0595106310b6067e9f6926661f5f",
+    "pool": "5ff982ee-8920-43a0-b85b-306948eb1eca",
+    "redundant_loose_bytes": 5404865,
+    "redundant_loose_files": 226,
+    "removed_loose_files": 226,
+    "root_set": "9a49ad96ca2e73ed2b01065f007bc755b83d90bf2f90beb5919fea0f737c4be4",
+    "selected": 226
+  },
+  "quarantine": null,
+  "archived_pack_compatibly_reattached": false,
+  "same_roots": true,
+  "two_readers_verified": true,
+  "old_and_new_trees_exact": true,
+  "retained_unique_staged_data": true,
+  "verified_offline_snapshot": "99236fe9c5173a240309b13924fb6b296c33ca743a84b1e484523f1805689c92",
+  "reversible_unseen_quarantine": {
+    "orphan": "06608806a3a28c8b94a4fe7f174c0263cf2b218e412957c6d73d58c1cb095c81",
+    "logical_bytes": 33554432,
+    "applied": {
+      "active_loose_names": 0,
+      "applied": true,
+      "archived_names": 1,
+      "plan": "26c9b81d3841a3d125aeaed1ee9d53db3f8218b4629b31be6b7a2222c0229395",
+      "pool": "5ff982ee-8920-43a0-b85b-306948eb1eca",
+      "restored": false,
+      "root_set": "9a49ad96ca2e73ed2b01065f007bc755b83d90bf2f90beb5919fea0f737c4be4",
+      "selected": 1
+    },
+    "restored": {
+      "active_loose_names": 1,
+      "applied": true,
+      "archived_names": 1,
+      "plan": "26c9b81d3841a3d125aeaed1ee9d53db3f8218b4629b31be6b7a2222c0229395",
+      "pool": "5ff982ee-8920-43a0-b85b-306948eb1eca",
+      "restored": true,
+      "root_set": "9a49ad96ca2e73ed2b01065f007bc755b83d90bf2f90beb5919fea0f737c4be4",
+      "selected": 1
+    },
+    "exact_loose_record": true,
+    "staged_member_guard": true,
+    "previous_reader_passed": true
+  },
+  "old_reader": "c117053",
+  "native_process_cuts": [
+    "intent",
+    "copies",
+    "unlink",
+    "restore-intent",
+    "restore-link"
+  ]
+}

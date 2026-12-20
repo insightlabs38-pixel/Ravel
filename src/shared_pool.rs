@@ -38,6 +38,10 @@ mod checkpoint;
 mod loose_compaction;
 #[cfg(unix)]
 pub use loose_compaction::LooseCompaction;
+#[cfg(unix)]
+mod loose_quarantine;
+#[cfg(unix)]
+pub use loose_quarantine::LooseQuarantine;
 pub(crate) mod maintenance;
 pub use checkpoint::{
     PoolCheckpoint, PoolCheckpointOptions, PoolRecoveryCheck, PoolRecoveryOptions,

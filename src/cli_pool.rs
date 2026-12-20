@@ -77,6 +77,29 @@ pub(super) enum PoolCommand {
         #[arg(long)]
         expect_plan: Option<ravel::object::ObjectId>,
     },
+    /// Reversibly quarantine exact loose Blobs absent from every guarded root (Unix).
+    #[cfg(unix)]
+    QuarantineLoose {
+        path: PathBuf,
+        #[arg(long)]
+        expect_pool: uuid::Uuid,
+        #[arg(long)]
+        expect_root_set: ravel::object::ObjectId,
+        #[arg(long, required = true)]
+        blob: Vec<ravel::object::ObjectId>,
+        /// Apply only this exact selection. Omit to preview.
+        #[arg(long)]
+        expect_plan: Option<ravel::object::ObjectId>,
+    },
+    /// Restore the exact loose names from a guarded quarantine (Unix).
+    #[cfg(unix)]
+    RestoreLooseQuarantine {
+        path: PathBuf,
+        #[arg(long)]
+        expect_pool: uuid::Uuid,
+        #[arg(long)]
+        plan: ravel::object::ObjectId,
+    },
     /// List repository enrollments without changing any objects or refs.
     Status { path: PathBuf },
     /// Rebind the selected repository to its same relocated shared pool; never removes storage.
@@ -209,6 +232,48 @@ pub(super) fn run(cli: &crate::Cli, command: &PoolCommand) -> io::Result<()> {
                 )
             }
         };
+    }
+
+    #[cfg(unix)]
+    {
+        let affected = match command {
+            PoolCommand::QuarantineLoose {
+                path,
+                expect_pool,
+                expect_root_set,
+                blob,
+                expect_plan,
+            } => Some(SharedPool::quarantine_unseen_loose_blobs(
+                path,
+                *expect_pool,
+                *expect_root_set,
+                blob.clone(),
+                *expect_plan,
+            )?),
+            PoolCommand::RestoreLooseQuarantine {
+                path,
+                expect_pool,
+                plan,
+            } => Some(SharedPool::restore_quarantined_loose_blobs(
+                path,
+                *expect_pool,
+                *plan,
+            )?),
+            _ => None,
+        };
+        if let Some(receipt) = affected {
+            let mut out = io::stdout().lock();
+            return if cli.json {
+                writeln!(out, "{}", json!({"schema":1,"loose_quarantine":receipt}))
+            } else {
+                writeln!(out, "Exact loose quarantine plan: {}", receipt.plan)?;
+                writeln!(
+                    out,
+                    "{} selected, {} live loose names, {} archived names",
+                    receipt.selected, receipt.active_loose_names, receipt.archived_names
+                )
+            };
+        }
     }
 
     #[cfg(unix)]
@@ -674,7 +739,9 @@ pub(super) fn run(cli: &crate::Cli, command: &PoolCommand) -> io::Result<()> {
         #[cfg(unix)]
         PoolCommand::CompactLoose { .. }
         | PoolCommand::QuarantinePack { .. }
-        | PoolCommand::ReleaseQuarantine { .. } => unreachable!(),
+        | PoolCommand::ReleaseQuarantine { .. }
+        | PoolCommand::QuarantineLoose { .. }
+        | PoolCommand::RestoreLooseQuarantine { .. } => unreachable!(),
         PoolCommand::Audit { .. }
         | PoolCommand::Rebind { .. }
         | PoolCommand::Checkpoint { .. }

@@ -517,3 +517,32 @@ Project Snapshot recovered with its original members and pool offline.
 [Exact holdout](../../research/storage/GUARDED_QUARANTINE_RELEASE_RAVEL_QOI.json).
 Reproduce with `RAVEL_TEST_QUARANTINE=1 RAVEL_TEST_RELEASE_QUARANTINE=1`
 and `scripts/guarded-loose-compaction-holdout.sh`.
+
+### Reversible quarantine of explicitly selected, unreachable loose Blobs
+
+Preview with `pool quarantine-loose BANK --expect-pool ID --expect-root-set ROOTS
+--blob BLOB`. Repeat `--blob` to select multiple exact IDs. Apply only
+with the returned `--expect-plan`. The guarded lease excludes every
+compatible member handle. A deep walk of all enrolled roots must
+finish before copying a name, and any selected retained Blob causes a
+whole-request refusal. The operation never scans for or chooses
+unrequested garbage.
+
+An intent and all archive links are durable before any live name is
+unlinked. `pool restore-loose-quarantine BANK --expect-pool ID --plan PLAN`
+restores verified loose names without replacing another file. It can
+restore an interrupted operation without requiring the current roots to
+match the old preview. A restore intent prevents an old quarantine plan
+from removing a restored name again. The archive remains on disk; this
+does not automatically recover physical space or purge a logical Blob.
+Runtime, Project object banks, unguarded pools, and uncooperative raw
+filesystem changes are outside this scope.
+
+The Ravel + QOI holdout staged and unstaged an actual 32 MiB file. An
+independent member's staged Blob was rejected, the eligible native
+record was restored byte-for-byte. The prior reader still verified
+the live members, and the Project archive verified independently with
+the original pool offline.
+[Exact evidence](../../research/storage/GUARDED_UNSEEN_LOOSE_RAVEL_QOI.json).
+Reproduce with `RAVEL_TEST_QUARANTINE_UNSEEN=1` and
+`scripts/guarded-loose-compaction-holdout.sh`.

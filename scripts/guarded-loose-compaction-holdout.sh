@@ -2,6 +2,7 @@
 # Disposable guarded pool with real Ravel and QOI source histories.
 # RAVEL_TEST_QUARANTINE=1 also checks safe quarantine of a superseded pack.
 # RAVEL_TEST_RELEASE_QUARANTINE=1 additionally tests reclaiming the archive name.
+# RAVEL_TEST_QUARANTINE_UNSEEN=1 qualifies reversible quarantine of an unstaged Blob.
 set -euo pipefail
 if [[ "$#" != 8 ]]; then
     echo 'Usage: guarded-loose-compaction-holdout.sh NEW_RAVEL OLD_RAVEL SCRATCH RAVEL_GIT OLD_PIN NEW_PIN QOI_GIT QOI_PIN' >&2
@@ -45,6 +46,36 @@ extra=$(run companion add loose-only | jq -er '.staged[0].object')
 mapfile -t ids < <(jq -r '.staged[].object' "$root/first-stage" "$root/next-stage" "$root/companion-stage" | sort -u)
 test "${#ids[@]}" -gt 100
 roots=$(run . pool audit "$root/bank" --deep --freeze-roots | jq -er .audit.frozen_root_capture.root_set)
+printf '%s\n' null >"$root/unseen.json"
+if [[ "${RAVEL_TEST_QUARANTINE_UNSEEN:-0}" == 1 ]]; then
+    # These bytes were used by a real staging command, not placed by
+    # constructing a loose record outside the CLI.
+    head -c 33554432 /dev/zero >"$root/companion/unseen"
+    orphan=$(run companion add unseen | jq -er '.staged[0].object')
+    run companion unstage unseen >/dev/null
+    rm "$root/companion/unseen"
+    test "$(run . pool audit "$root/bank" --deep --freeze-roots | jq -er .audit.frozen_root_capture.root_set)" = "$roots"
+    original="$root/bank/objects/${orphan:0:2}/${orphan:2}"
+    cp "$original" "$root/original-loose"
+    if run . pool quarantine-loose "$root/bank" --expect-pool "$pool" --expect-root-set "$roots" --blob "$extra" --blob "$orphan" >"$root/blocked" 2>&1; then
+        echo 'A staged Blob was incorrectly approved for quarantine.' >&2
+        exit 1
+    fi
+    test ! -e "$root/bank/loose-quarantine"
+    plan=$(run . pool quarantine-loose "$root/bank" --expect-pool "$pool" --expect-root-set "$roots" --blob "$orphan" | jq -er .loose_quarantine.plan)
+    test -f "$original"
+    run . pool quarantine-loose "$root/bank" --expect-pool "$pool" --expect-root-set "$roots" --blob "$orphan" --expect-plan "$plan" >"$root/unseen-apply.json"
+    test ! -e "$original"
+    cmp "$root/original-loose" "$root/bank/loose-quarantine/$plan/$orphan"
+    test -f "$root/bank/objects/${extra:0:2}/${extra:2}"
+    "$previous" --at "$root/companion" verify --deep >/dev/null
+    run project project doctor --deep "$snapshot" >/dev/null
+    run . pool restore-loose-quarantine "$root/bank" --expect-pool "$pool" --plan "$plan" >"$root/unseen-restore.json"
+    cmp "$root/original-loose" "$original"
+    jq -n --arg orphan "$orphan" --slurpfile applied "$root/unseen-apply.json" --slurpfile restored "$root/unseen-restore.json" \
+      '{orphan:$orphan,logical_bytes:33554432,applied:$applied[0].loose_quarantine,restored:$restored[0].loose_quarantine,
+        exact_loose_record:true,staged_member_guard:true,previous_reader_passed:true}' >"$root/unseen.json"
+fi
 alloc_before=$(du -s -B1 "$root/bank/objects" | cut -f1)
 attach() {
     local path=$1; shift
@@ -135,7 +166,7 @@ run offline project verify-bundle "$root/recovery.rav" --scratch "$root/offline"
 jq -ecn --arg older "$older" --arg newer "$newer" --arg qoi "$qoi_pin" \
   --arg early "$early" --arg late "$late" --arg companion "$video" --arg snapshot "$snapshot" \
   --argjson before "$alloc_before" --argjson after "$alloc_after" --argjson reattached "$reattached" --slurpfile apply "$root/apply" --slurpfile quarantine "$root/quarantine.json" --slurpfile release "$root/release.json" \
-  --argjson archive_blocks "$archive_blocks" '
+  --argjson archive_blocks "$archive_blocks" --slurpfile unseen "$root/unseen.json" '
   {git_sources:{engine_old:$older,engine_new:$newer,qoi:$qoi}, native_pins:[$early,$late,$companion],
    loose_namespace_allocated_bytes:{before:$before,after:$after},
    compaction:$apply[0].loose_compaction,
@@ -144,4 +175,5 @@ jq -ecn --arg older "$older" --arg newer "$newer" --arg qoi "$qoi_pin" \
    verified_offline_snapshot:$snapshot}
    + (if $release[0] == null then {} else
       {quarantine_release:$release[0].pack_quarantine_release,
-       removed_last_archive_name_allocated_bytes:$archive_blocks} end)'
+       removed_last_archive_name_allocated_bytes:$archive_blocks} end)
+   + (if $unseen[0] == null then {} else {reversible_unseen_quarantine:$unseen[0]} end)'
