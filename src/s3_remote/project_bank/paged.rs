@@ -428,3 +428,169 @@ mod tests {
         assert!(root.checked_pages(MAX_CONTROL).is_err());
     }
 }
+
+#[cfg(test)]
+mod native_layout_study {
+    use super::*;
+
+    #[test]
+    #[ignore = "uses independent exact native QEMU and QOI fixtures"]
+    fn model_catalog_page_widths_on_exact_native_histories() {
+        use std::collections::{BTreeMap, BTreeSet};
+        let native = |var: &str| {
+            let path = std::env::var_os(var).expect("real native fixture path");
+            let repo = Repository::open(Path::new(&path)).unwrap();
+            let root = repo
+                .inspect_revision(&crate::selector::Revision::Current)
+                .unwrap()
+                .id;
+            (repo, root)
+        };
+        let (qemu, qemu_tip) = native("RAVEL_MODEL_QEMU_NATIVE");
+        let (qoi, qoi_tip) = native("RAVEL_MODEL_QOI_NATIVE");
+        let mut wire = BTreeMap::new();
+        let mut marks = Vec::<(&str, BTreeSet<ObjectId>)>::new();
+        for (label, repo, root) in [
+            ("qemu_history", &qemu, qemu_tip),
+            ("qoi_history", &qoi, qoi_tip),
+        ] {
+            let mut ids = BTreeSet::new();
+            let mut decoder = crate::pool::MetadataWalkDecoder::default();
+            for (id, kind) in
+                crate::bundle::inventory_from_pool_for_emission(repo.pool(), &[root]).unwrap()
+            {
+                let size = if kind == Kind::Blob {
+                    repo.pool().blob_length(id).unwrap()
+                } else {
+                    repo.pool()
+                        .get_walk_metadata(id, kind, &mut decoder)
+                        .unwrap()
+                        .canonical()
+                        .unwrap()
+                        .len() as u64
+                };
+                assert!(
+                    size <= MAX_OBJECT as u64,
+                    "control must use raw BankRecords"
+                );
+                let row = BankRecord {
+                    id: id.to_string(),
+                    kind: kind as u8,
+                    bytes: size,
+                    // Width of a quoted 32-character ETag; not a provider receipt.
+                    etag: Some("\"11111111111111111111111111111111\"".into()),
+                    version: None,
+                    parts: vec![],
+                };
+                let bytes = serde_json::to_vec(&row).unwrap().len();
+                assert!(wire.insert(id, bytes).is_none_or(|prior| prior == bytes));
+                ids.insert(id);
+            }
+            marks.push((label, ids));
+        }
+        let paths = |repo: &Repository, commit: ObjectId, inputs: &[&str]| {
+            let root = crate::history::load_commit(repo, commit).unwrap().root;
+            let mut marked = BTreeSet::from([commit, root]);
+            for name in inputs {
+                let mut tree = root;
+                let mut parts = name.split('/').peekable();
+                while let Some(part) = parts.next() {
+                    let MetadataObject::Tree(entries) =
+                        repo.pool().get_metadata(tree, Kind::Tree).unwrap()
+                    else {
+                        unreachable!("typed tree");
+                    };
+                    let entry = entries
+                        .into_iter()
+                        .find(|entry| entry.name == part.as_bytes())
+                        .unwrap();
+                    if parts.peek().is_some() {
+                        assert_eq!(entry.mode, Mode::Directory);
+                    }
+                    tree = entry.child;
+                    marked.insert(tree);
+                }
+            }
+            marked
+        };
+        marks.push((
+            "qemu_three_paths",
+            paths(
+                &qemu,
+                qemu_tip,
+                &["VERSION", "include/qemu/osdep.h", "linux-user/syscall.c"],
+            ),
+        ));
+        marks.push(("qoi_header", paths(&qoi, qoi_tip, &["qoi.h"])));
+        let head = crate::history::load_commit(&qoi, qoi_tip).unwrap().root;
+        let mut view = BTreeSet::from([head, qoi_tip]);
+        let mut pending = vec![head];
+        while let Some(tree) = pending.pop() {
+            let MetadataObject::Tree(entries) = qoi.pool().get_metadata(tree, Kind::Tree).unwrap()
+            else {
+                unreachable!("typed tree");
+            };
+            for entry in entries {
+                if view.insert(entry.child) && entry.mode == Mode::Directory {
+                    pending.push(entry.child);
+                }
+            }
+        }
+        marks.push(("qoi_checkout", view));
+        for width in [2048, 1024, 512, 384, 256, 192, 128] {
+            let mut pages = Vec::<(ObjectId, ObjectId, usize, usize)>::new();
+            for (&id, &length) in &wire {
+                let new = pages.last().is_none_or(|page| {
+                    page.0.0[0] != id.0[0] || page.2 == width || page.3 + length + 1 > MAX_PAGE
+                });
+                if new {
+                    pages.push((id, id, 1, 2 + length));
+                } else {
+                    let page = pages.last_mut().unwrap();
+                    page.1 = id;
+                    page.2 += 1;
+                    page.3 += length + 1;
+                }
+            }
+            let directory = pages
+                .iter()
+                .map(|&(first, last, rows, bytes)| {
+                    serde_json::to_vec(&PageRef {
+                        id: ObjectId([0; 32]).to_string(),
+                        first: first.to_string(),
+                        last: last.to_string(),
+                        rows,
+                        bytes,
+                    })
+                    .unwrap()
+                    .len()
+                        + 1
+                })
+                .sum::<usize>()
+                + 1;
+            let body = pages.iter().map(|r| r.3).sum::<usize>();
+            for (scope, reached) in &marks {
+                let admitted: BTreeSet<_> = reached
+                    .iter()
+                    .map(|id| {
+                        let position = pages.partition_point(|page| &page.1 < id);
+                        assert!(pages[position].0 <= *id);
+                        position
+                    })
+                    .collect();
+                let selected = admitted.iter().map(|&i| pages[i].3).sum::<usize>();
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "qemu_tip":qemu_tip.to_string(),"qoi_tip":qoi_tip.to_string(),
+                        "distinct_native_objects":wire.len(),"row_cap":width,"complete_pages":pages.len(),
+                        "existing_shape_admissible":pages.len()<=MAX_PAGES && directory+body<=MAX_CONTROL,
+                        "directory_bytes_excluding_project_header":directory, "all_page_bytes":body,
+                        "scope":scope,"selected_exact_objects":reached.len(),"selected_pages":admitted.len(),
+                        "selected_page_and_directory_bytes":selected+directory
+                    })
+                );
+            }
+        }
+    }
+}
