@@ -70,12 +70,162 @@ pub struct ReleaseService {
     pub backend: Option<crate::backend_config::BackendSpec>,
 }
 
+/// One exact published Snapshot and its recorded deployment-shaped inputs.
+pub struct ReleaseSelection<'a> {
+    pub snapshot: &'a SnapshotSelector,
+    pub run: Uuid,
+    pub spec: &'a ReleaseSpec,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ReleaseComparison {
+    pub before: ReleaseAnchor,
+    pub after: ReleaseAnchor,
+    pub source_changed: bool,
+    pub pipeline_changed: bool,
+    pub pipeline_config_changed: bool,
+    pub migration_before: Migration,
+    pub migration_after: Migration,
+    pub services: Vec<ReleaseServiceChange>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ReleaseAnchor {
+    pub plan: String,
+    pub snapshot: String,
+    pub run: Uuid,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ReleaseServiceChange {
+    pub name: String,
+    pub status: &'static str,
+    pub before_artifact: Option<String>,
+    pub after_artifact: Option<String>,
+    pub changed: Vec<&'static str>,
+    pub affected_by: Vec<String>,
+}
+
+fn compare_plans(before: &ReleasePlan, after: &ReleasePlan) -> ReleaseComparison {
+    let old: BTreeMap<_, _> = before
+        .evidence
+        .services
+        .iter()
+        .map(|s| (s.name.as_str(), s))
+        .collect();
+    let new: BTreeMap<_, _> = after
+        .evidence
+        .services
+        .iter()
+        .map(|s| (s.name.as_str(), s))
+        .collect();
+    let names: BTreeSet<_> = old.keys().chain(new.keys()).copied().collect();
+    let mut services = Vec::with_capacity(names.len());
+    let mut directly_affected = Vec::new();
+    for name in names {
+        let (a, b) = (old.get(name), new.get(name));
+        let mut changes = Vec::new();
+        let status = match (a, b) {
+            (None, Some(_)) => {
+                directly_affected.push(name);
+                "added"
+            }
+            (Some(_), None) => {
+                directly_affected.push(name);
+                "removed"
+            }
+            (Some(a), Some(b)) => {
+                if a.artifact != b.artifact {
+                    changes.push("artifact");
+                }
+                if a.requires != b.requires {
+                    changes.push("dependencies");
+                }
+                #[cfg(feature = "backend")]
+                if a.backend != b.backend {
+                    changes.push("backend");
+                }
+                // A different producing task is evidence, not by itself a
+                // different runtime input if the actual artifact is identical.
+                if !changes.is_empty() {
+                    directly_affected.push(name);
+                }
+                if a.task != b.task {
+                    changes.push("producing_task");
+                }
+                if changes.is_empty() {
+                    "unchanged"
+                } else {
+                    "changed"
+                }
+            }
+            (None, None) => unreachable!("name comes from one checked release"),
+        };
+        services.push(ReleaseServiceChange {
+            name: name.into(),
+            status,
+            before_artifact: a.map(|s| s.artifact.clone()),
+            after_artifact: b.map(|s| s.artifact.clone()),
+            changed: changes,
+            affected_by: Vec::new(),
+        });
+    }
+    let mut inverse: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for service in before
+        .evidence
+        .services
+        .iter()
+        .chain(&after.evidence.services)
+    {
+        for dependency in &service.requires {
+            inverse.entry(dependency).or_default().insert(&service.name);
+        }
+    }
+    // Use both endpoint dependency graphs. A removed or retargeted edge
+    // still explains impact from the old generation. Union can contain a
+    // cycle although the two plans are each DAGs, so visit each node once.
+    for direct in directly_affected {
+        let mut visited = BTreeSet::from([direct]);
+        let mut pending = vec![direct];
+        while let Some(name) = pending.pop() {
+            if let Some(dependents) = inverse.get(name) {
+                pending.extend(dependents.iter().copied().filter(|n| visited.insert(*n)));
+            }
+        }
+        for other in visited.into_iter().filter(|&name| name != direct) {
+            if let Ok(i) = services.binary_search_by(|s| s.name.as_str().cmp(other)) {
+                services[i].affected_by.push(direct.into());
+            }
+        }
+    }
+    let anchor = |plan: &ReleasePlan| ReleaseAnchor {
+        plan: plan.id.clone(),
+        snapshot: plan.evidence.snapshot.clone(),
+        run: plan.evidence.run,
+    };
+    ReleaseComparison {
+        before: anchor(before),
+        after: anchor(after),
+        source_changed: before.evidence.content != after.evidence.content,
+        pipeline_changed: before.evidence.pipeline != after.evidence.pipeline,
+        pipeline_config_changed: before.evidence.config != after.evidence.config,
+        migration_before: before.evidence.migration,
+        migration_after: after.evidence.migration,
+        services,
+    }
+}
+
 impl ReleaseSpec {
     pub(crate) fn validate_automatic(&self) -> io::Result<()> {
         if self.migration != Migration::None {
             return invalid("automatic Project rollout follow does not handle manual migrations");
         }
         self.ordered().map(|_| ())
+    }
+
+    pub fn read_file(path: &std::path::Path) -> io::Result<Self> {
+        let bytes = crate::io::read_bounded(crate::io::open_regular_nofollow(path)?, 64 << 10)?;
+        Self::parse(std::str::from_utf8(&bytes).map_err(io::Error::other)?)
     }
 
     pub fn parse(text: &str) -> io::Result<Self> {
@@ -139,6 +289,19 @@ impl ReleaseSpec {
 }
 
 impl Project {
+    /// Read exact recorded Project Run and artifact identities, and explain the
+    /// impact of differences. Does not read output bodies or grant authority.
+    pub fn compare_recorded_releases(
+        &self,
+        before: ReleaseSelection<'_>,
+        after: ReleaseSelection<'_>,
+    ) -> io::Result<ReleaseComparison> {
+        let store = RunStore::open_read_only(&self.info().root.join(METADATA))?;
+        let before = self.plan_recorded_with(&store, before.snapshot, before.run, before.spec)?;
+        let after = self.plan_recorded_with(&store, after.snapshot, after.run, after.spec)?;
+        Ok(compare_plans(&before, &after))
+    }
+
     pub fn release_plan(
         &self,
         selector: &SnapshotSelector,
@@ -294,4 +457,120 @@ impl ReleaseEvidence {
 
 fn invalid<T>(message: &str) -> io::Result<T> {
     Err(io::Error::new(io::ErrorKind::InvalidData, message))
+}
+
+#[cfg(test)]
+mod comparison_tests {
+    use super::*;
+
+    fn service(name: &str, artifact: &str, task: &str, dependencies: &[&str]) -> ReleaseService {
+        ReleaseService {
+            name: name.into(),
+            task: task.into(),
+            attempt: 1,
+            artifact: artifact.into(),
+            requires: dependencies.iter().map(|s| (*s).into()).collect(),
+            #[cfg(feature = "backend")]
+            backend: None,
+        }
+    }
+    fn plan(
+        project: Uuid,
+        version: &str,
+        migration: Migration,
+        services: Vec<ReleaseService>,
+    ) -> ReleasePlan {
+        ReleasePlan {
+            id: version.into(),
+            evidence: ReleaseEvidence {
+                schema: 1,
+                project,
+                snapshot: version.into(),
+                content: version.into(),
+                run: Uuid::new_v4(),
+                pipeline: "same pipeline".into(),
+                config: "same config".into(),
+                migration,
+                services,
+            },
+        }
+    }
+
+    #[test]
+    fn comparison_distinguishes_provenance_from_runtime_changes_and_follows_dependencies() {
+        let project = Uuid::new_v4();
+        let before = plan(
+            project,
+            "before",
+            Migration::None,
+            vec![
+                service("app", "old", "app", &[]),
+                service("gateway", "same gateway", "gateway", &["app"]),
+                service("frontend", "same front", "frontend", &["gateway"]),
+                service("docs", "same docs", "old task", &[]),
+                service("retired", "old service", "retired", &[]),
+            ],
+        );
+        let after = plan(
+            project,
+            "after",
+            Migration::Manual,
+            vec![
+                service("app", "new", "app", &[]),
+                service("gateway", "same gateway", "gateway", &["app"]),
+                service("frontend", "same front", "frontend", &["gateway"]),
+                service("docs", "same docs", "new task", &[]),
+                service("new", "added service", "new", &[]),
+            ],
+        );
+        let compared = compare_plans(&before, &after);
+        assert!(
+            compared.source_changed
+                && !compared.pipeline_changed
+                && !compared.pipeline_config_changed
+        );
+        assert_eq!(compared.migration_after, Migration::Manual);
+        let row = |name| {
+            compared
+                .services
+                .iter()
+                .find(|row| row.name == name)
+                .unwrap()
+        };
+        assert_eq!(row("app").changed, ["artifact"]);
+        assert_eq!(row("gateway").affected_by, ["app"]);
+        assert_eq!(row("frontend").status, "unchanged");
+        assert_eq!(row("frontend").affected_by, ["app"]);
+        assert_eq!(row("docs").changed, ["producing_task"]);
+        assert!(row("docs").affected_by.is_empty());
+        assert_eq!(row("retired").status, "removed");
+        assert_eq!(row("new").status, "added");
+    }
+
+    #[test]
+    fn comparison_of_endpoint_dags_handles_reversed_dependencies_without_cycles_or_self_impact() {
+        let project = Uuid::new_v4();
+        let before = plan(
+            project,
+            "before",
+            Migration::None,
+            vec![
+                service("a", "same", "a", &[]),
+                service("b", "same", "b", &["a"]),
+            ],
+        );
+        let after = plan(
+            project,
+            "after",
+            Migration::None,
+            vec![
+                service("b", "same", "b", &[]),
+                service("a", "same", "a", &["b"]),
+            ],
+        );
+        let compared = compare_plans(&before, &after);
+        assert_eq!(compared.services[0].changed, ["dependencies"]);
+        assert_eq!(compared.services[0].affected_by, ["b"]);
+        assert_eq!(compared.services[1].affected_by, ["a"]);
+    }
 }

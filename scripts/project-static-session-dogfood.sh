@@ -27,6 +27,14 @@ name='build'
 argv=['/bin/sh','-c','test "$(cat app/page)" != failed && { test "$(cat app/page)" != slow || sleep 2; } && cp app/page index.html']
 outputs=['index.html']
 TOML
+if [[ "${RAVEL_RELEASE_COMPARISON_PROOF:-0}" == 1 ]]; then
+    cat >>"$d/app/pipeline.toml" <<'TOML'
+[[tasks]]
+name='fixed'
+argv=['/bin/sh','-c','printf fixed > policy.txt']
+outputs=['policy.txt']
+TOML
+fi
 cat >"$d/release.toml" <<'TOML'
 schema=1
 migration='none'
@@ -99,11 +107,46 @@ await_promotion "$second_run"
 test "$(get)" = second
 healthy="$(r project project rollout status local | j rollout.serving)"
 
+if [[ "${RAVEL_RELEASE_COMPARISON_PROOF:-0}" == 1 ]]; then
+    cat "$d/release.toml" >"$d/comparison.toml"
+    cat >>"$d/comparison.toml" <<'TOML'
+[[services]]
+name='policy'
+task='fixed'
+requires=['site']
+[[services]]
+name='help'
+task='fixed'
+TOML
+    r project project release-compare "$d/comparison.toml" "$d/comparison.toml" \
+        --before-snapshot "$first" --before-run "$first_run" --after-snapshot "$second" --after-run "$second_run" \
+        >"$d/comparison.json"
+    python3 - "$d/comparison.json" <<'PY_COMPARE'
+import json,sys
+x=json.load(open(sys.argv[1]))
+assert x["deployed"] is False and x["payload_read"] is False
+comp=x["release_compare"]
+assert comp["source_changed"] is True and comp["pipeline_changed"] is False
+rows={row["name"]:row for row in comp["services"]}
+assert rows["site"]["changed"] == ["artifact"]
+assert rows["policy"]["status"] == "unchanged" and rows["policy"]["affected_by"] == ["site"]
+assert rows["help"]["status"] == "unchanged" and not rows["help"]["affected_by"]
+print(json.dumps(x, sort_keys=True))
+PY_COMPARE
+    test "$(r project project rollout status local | j rollout.serving)" = "$healthy"
+fi
+
 printf 'failed\n' >"$d/app/page"
 commit page
 third="$(r project project snapshot create --expect "$second" --pin app=@ | j snapshot.id)"
 bad_run="$(await_run "$third" failed)"
 test "$bad_run" != "$second_run"
+if [[ "${RAVEL_RELEASE_COMPARISON_PROOF:-0}" == 1 ]]; then
+    if r project project release-compare "$d/comparison.toml" "$d/comparison.toml" \
+        --before-snapshot "$second" --before-run "$second_run" --after-snapshot "$third" --after-run "$bad_run" \
+        >"$d/refused-comparison" 2>&1; then exit 1; fi
+    grep -q 'successful full Run' "$d/refused-comparison"
+fi
 test "$(get)" = second
 wait "$pid"
 pid=''

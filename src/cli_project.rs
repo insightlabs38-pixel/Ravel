@@ -191,6 +191,22 @@ pub(super) struct ProjectDoctorArgs {
     storage: bool,
 }
 
+#[derive(clap::Args)]
+pub(super) struct ProjectReleaseCompareArgs {
+    /// Prior release specification.
+    before: PathBuf,
+    /// New release specification.
+    after: PathBuf,
+    #[arg(long)]
+    before_snapshot: ravel::snapshots::SnapshotSelector,
+    #[arg(long)]
+    before_run: uuid::Uuid,
+    #[arg(long)]
+    after_snapshot: ravel::snapshots::SnapshotSelector,
+    #[arg(long)]
+    after_run: uuid::Uuid,
+}
+
 #[derive(Subcommand)]
 pub(super) enum ProjectCommand {
     /// Initialize a Project without converting any repository.
@@ -277,6 +293,8 @@ pub(super) enum ProjectCommand {
         #[arg(long)]
         artifact_budget: Option<u64>,
     },
+    /// Compare recorded release inputs and service dependencies without starting anything.
+    ReleaseCompare(ProjectReleaseCompareArgs),
     /// Exercise exact trusted backend startup without activating a rollout.
     #[cfg(all(feature = "backend", unix))]
     ReleasePreflight {
@@ -727,6 +745,53 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
             )
         };
     }
+    if let ProjectCommand::ReleaseCompare(args) = command {
+        use ravel::project_release::{ReleaseSelection, ReleaseSpec};
+        let root = Roots::discover_project(&at)?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no enclosing Ravel Project"))?;
+        let before = ReleaseSpec::read_file(&args.before)?;
+        let after = ReleaseSpec::read_file(&args.after)?;
+        let report = Project::open_read_only(&root)?.compare_recorded_releases(
+            ReleaseSelection {
+                snapshot: &args.before_snapshot,
+                run: args.before_run,
+                spec: &before,
+            },
+            ReleaseSelection {
+                snapshot: &args.after_snapshot,
+                run: args.after_run,
+                spec: &after,
+            },
+        )?;
+        if cli.json {
+            return writeln!(
+                out,
+                "{}",
+                json!({"schema":1,"release_compare":report,"payload_read":false,"deployed":false}),
+            );
+        }
+        writeln!(
+            out,
+            "Release {} -> {} (recorded evidence only).",
+            report.before.plan, report.after.plan
+        )?;
+        for row in report.services {
+            if row.status != "unchanged" || !row.affected_by.is_empty() {
+                writeln!(
+                    out,
+                    "  {}: {}; changed: {}; affected by: {}",
+                    row.name,
+                    row.status,
+                    row.changed.join(", "),
+                    row.affected_by.join(", ")
+                )?;
+            }
+        }
+        return writeln!(
+            out,
+            "No artifact payload was read and nothing was deployed."
+        );
+    }
     if let ProjectCommand::ArtifactLineage { id, limit, history } = command {
         let root = Roots::discover_project(&at)?
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no enclosing Ravel Project"))?;
@@ -1112,6 +1177,7 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
                 )
             }
         }
+        ProjectCommand::ReleaseCompare(_) => Err(invalid("release comparison was not dispatched")),
         ProjectCommand::ReleasePlan {
             input,
             snapshot,

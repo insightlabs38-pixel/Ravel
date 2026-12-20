@@ -31,3 +31,18 @@ For an operator-driven rollout, `project rollout promote-latest NAME SPEC --snap
 `project rollout follow NAME SPEC --ref main --pipeline EXACT_PIPELINE --expect CURRENT_GENERATION` explicitly arms automatic unsigned promotion while that rollout's local supervisor is running. The rule retains the validated spec, not a working-file path, and selects the newest full success for the exact published Snapshot on the selected ref. For a rollout with no desired generation yet, omit `--expect`. A focused/cache Run cannot move the rollout. Use `follow-status NAME` to see the last candidate and any admission problem.
 
 Manual promotion or rollback fences the policy when it changes desired state. Re-arm with the new expected generation to resume, or use `unfollow NAME` to stop following without changing either pointer. An unchanged exact release does not create another generation. This is not a signature policy, an implicit service start, or a guarantee that a published Project ref cannot change during admission: the approved candidate is always pinned to a single exact Snapshot.
+
+## Compare exact releases without deploying
+
+`ravel project release-compare BEFORE_SPEC AFTER_SPEC --before-snapshot ID
+--before-run ID --after-snapshot ID --after-run ID` compares two exact,
+published Snapshot and successful full Run pairs. It reads authority and
+artifact identities, not payload bodies or backend environment values.
+The report distinguishes producer changes from changed service artifacts
+and follows both dependency graphs to report downstream effects. It
+does not authorize promotion, start a provider, or change a route.
+
+`RAVEL_RELEASE_COMPARISON_PROOF=1 bash scripts/project-static-session-dogfood.sh`
+verifies a changed service, its affected unchanged dependent, an unrelated
+service, and refusal of a failed Run. The same session checks that the
+last healthy deployment survives failure and restart.
