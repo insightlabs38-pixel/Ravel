@@ -8,11 +8,11 @@ const MAX_WIDE_DESCRIPTOR: usize = 24 << 10;
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Segments {
+pub(super) struct Segments {
     schema: u8,
     id: String,
-    bytes: u64,
-    parts: Vec<String>,
+    pub(super) bytes: u64,
+    pub(super) parts: Vec<String>,
 }
 
 impl Segments {
@@ -119,17 +119,7 @@ impl S3Remote {
         id: ObjectId,
         total: &mut u64,
     ) -> io::Result<(u64, SegmentReader<'a>)> {
-        let result = self
-            .transport
-            .get(
-                &self.repository_segment_key(id)?,
-                self.repository_descriptor_limit(),
-            )?
-            .ok_or_else(|| missing("S3 remote Blob is missing"))?;
-        let descriptor: Segments = decode(&result.bytes)?;
-        if !descriptor.valid(id, self.segmented_blob_budget()) {
-            return Err(invalid("invalid S3 repository segment descriptor"));
-        }
+        let (descriptor, _) = self.read_repository_layout(id)?;
         // Charge logical bytes, including repeated parts, before requesting any of them.
         budget(total, descriptor.bytes)?;
         let len = descriptor.bytes;
@@ -137,6 +127,23 @@ impl S3Remote {
         let reader = SegmentReader::new(self, parts, len, SegmentOwner::Repository)?;
         // Both consumers verify the reconstructed native Blob before publication.
         Ok((len, reader))
+    }
+
+    pub(super) fn read_repository_layout(&self, id: ObjectId) -> io::Result<(Segments, ObjectId)> {
+        let result = self
+            .transport
+            .get(
+                &self.repository_segment_key(id)?,
+                self.repository_descriptor_limit(),
+            )?
+            .ok_or_else(|| missing("S3 segmented repository Blob is missing"))?;
+        let descriptor: Segments = decode(&result.bytes)?;
+        if !descriptor.valid(id, self.segmented_blob_budget()) {
+            return Err(invalid("invalid S3 repository segment descriptor"));
+        }
+        let mut digest = blake3::Hasher::new_derive_key("ravel s3 repository segment layout v1");
+        digest.update(&result.bytes);
+        Ok((descriptor, ObjectId(*digest.finalize().as_bytes())))
     }
 
     fn fetch_part_body(

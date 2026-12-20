@@ -517,6 +517,28 @@ Consecutive identical parts can replay the same verified in-process buffer
 while retaining their full logical byte charges.
 
 
+### Verified ranges from a segmented repository Blob
+
+`remote s3 … blob-layout BLOB_ID` pins a layout only after all part
+identities and the complete native Blob ID verify. With `--local-proof`,
+Ravel compares the descriptor with the locally verified exact Blob
+instead of downloading the remote bodies. The latter does not claim
+those remote bodies are currently available.
+
+Use the independently obtained receipt's layout ID with
+`remote s3 … blob-range BLOB_ID --expect-layout ID --offset N
+--length N --into NEW`. The reader authenticates the complete touched
+parts and atomically publishes only the requested bytes. It checks the
+range and the complete part-read budget before reading any bodies. It
+does not verify a branch or rehash untouched portions of the Blob.
+Ordinary native reads never perform this network operation implicitly.
+
+A real S3-compatible fixture read 17 exact bytes across a part boundary
+using two 8 MiB parts out of a 64 MiB + 137 byte Blob. It refused a wrong
+layout, an out-of-range request, and a one-byte-short budget. A damaged
+final part blocked whole verification and reads of that part, but did
+not block reads of two intact pinned parts or a separate local proof.
+
 ### Branch pages on large prefixes
 
 `remote s3 ... list --limit 128` returns checked branch heads and a

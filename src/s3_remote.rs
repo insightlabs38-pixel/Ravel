@@ -29,6 +29,8 @@ mod project_bank;
 pub use project_bank::ProjectFetchOptions;
 mod ref_page;
 pub use ref_page::S3RefPage;
+mod repository_ranges;
+pub use repository_ranges::{RepositoryBlobLayout, RepositoryBlobRange};
 mod repository_segments;
 mod resume;
 pub use resume::ResumePartStats;

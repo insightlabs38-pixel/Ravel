@@ -659,6 +659,31 @@ enum S3Command {
         #[arg(long, default_value = "main")]
         branch: BranchName,
     },
+    /// Verify one complete segmented Blob before recording its exact layout identity.
+    BlobLayout {
+        id: ObjectId,
+        /// Maximum bytes to read in verifying the whole Blob. Defaults to 512 MiB.
+        #[arg(long)]
+        download_budget: Option<u64>,
+        /// Prove the layout from the local repository's exact Blob, without fetching remote bodies.
+        #[arg(long, conflicts_with = "download_budget")]
+        local_proof: bool,
+    },
+    /// Read exact range bytes under an independently known, verified layout ID.
+    BlobRange {
+        id: ObjectId,
+        #[arg(long)]
+        expect_layout: ObjectId,
+        #[arg(long)]
+        offset: u64,
+        #[arg(long)]
+        length: u64,
+        #[arg(long)]
+        into: PathBuf,
+        /// Maximum complete part bytes to read. Defaults to 64 MiB.
+        #[arg(long)]
+        download_budget: Option<u64>,
+    },
     /// Upload the exact verified closure before advancing the expected remote head.
     Push {
         #[arg(long, default_value = "@")]
@@ -1023,6 +1048,30 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
                 "transferred_descriptor_bytes":descriptor_bytes})
         }
         S3Command::Head { branch } => named_head(branch, remote.head(branch)?),
+        S3Command::BlobLayout {
+            id,
+            download_budget,
+            local_proof,
+        } => {
+            let proof = if *local_proof {
+                remote.verify_repository_layout_from_local(&crate::repository_at(cli)?, *id)?
+            } else {
+                remote.verify_repository_blob_layout(*id, *download_budget)?
+            };
+            json!({"schema":1,"blob_layout":proof})
+        }
+        S3Command::BlobRange {
+            id,
+            expect_layout,
+            offset,
+            length,
+            into,
+            download_budget,
+        } => {
+            json!({"schema":1,"blob_range":remote.export_repository_blob_range(
+                *id,*expect_layout,*offset,*length,into,*download_budget
+            )?})
+        }
         S3Command::List {
             project,
             limit,

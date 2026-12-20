@@ -2579,3 +2579,200 @@ fn actual_s3_wide_artifact_has_independent_push_fetch_and_projection_budgets() {
         assert_eq!(&last, b"end!");
     }
 }
+
+#[test]
+#[ignore = "requires a real isolated endpoint and >64 MiB of temporary data"]
+fn exact_layout_allows_range_reads_without_fetching_an_unrelated_segment() {
+    use object_store::{ObjectStore, aws::AmazonS3Builder, path::Path as S3Path};
+    use ravel::format::{Kind, MetadataObject};
+    use std::io::Write;
+    const PART: usize = 8 << 20;
+    let length = (64 << 20) + 137;
+    let endpoint = std::env::var("RAVEL_S3_TEST_ENDPOINT").unwrap();
+    let bucket = std::env::var("RAVEL_S3_TEST_BUCKET").unwrap();
+    let prefix = format!("ravel-range-fixture/{}", uuid::Uuid::new_v4());
+    let remote = S3Remote::initialize(&S3Config {
+        endpoint: &endpoint,
+        region: "us-east-1",
+        bucket: &bucket,
+        prefix: &prefix,
+    })
+    .unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("source");
+    fs::create_dir(&root).unwrap();
+    let repo = Repository::initialize(&root).unwrap();
+    let mut data = fs::File::create(root.join("payload")).unwrap();
+    for marker in 0..8u8 {
+        data.write_all(&vec![marker; PART]).unwrap();
+    }
+    data.write_all(&[8; 137]).unwrap();
+    drop(data);
+    let main = "main".parse().unwrap();
+    repo.stage_files(vec!["payload".parse().unwrap()]).unwrap();
+    let head = repo
+        .commit_staged(
+            &main,
+            Identity {
+                name: b"Fixture".to_vec(),
+                email: b"fixture@example.test".to_vec(),
+                seconds: 1,
+                offset_minutes: 0,
+            },
+            b"segmented".to_vec(),
+        )
+        .unwrap();
+    let commit = repo
+        .inspect_revision(&Revision::Commit(head))
+        .unwrap()
+        .commit;
+    let MetadataObject::Tree(entries) = repo.pool().get_metadata(commit.root, Kind::Tree).unwrap()
+    else {
+        panic!("expected the exact fixture Tree");
+    };
+    let blob = entries[0].child;
+    remote
+        .push(&repo, &Revision::Commit(head), &main, None)
+        .unwrap();
+    let failed = remote
+        .verify_repository_blob_layout(blob, Some(length - 1))
+        .unwrap_err();
+    assert!(failed.to_string().contains("byte budget"));
+    let layout = remote
+        .verify_repository_blob_layout(blob, Some(length))
+        .unwrap();
+    assert_eq!(layout.parts, 9);
+    let digest = layout.layout.parse().unwrap();
+    let impossible = temp.path().join("must-not-exist");
+    assert!(
+        remote
+            .export_repository_blob_range(blob, blob, 0, 1, &impossible, None)
+            .is_err()
+    );
+    assert!(
+        remote
+            .export_repository_blob_range(blob, digest, u64::MAX, 17, &impossible, None)
+            .is_err()
+    );
+    assert!(
+        remote
+            .export_repository_blob_range(blob, digest, length, 1, &impossible, None)
+            .is_err()
+    );
+    assert!(!impossible.exists());
+    let tail = temp.path().join("end");
+    let short = remote
+        .export_repository_blob_range(blob, digest, length - 17, 17, &tail, None)
+        .unwrap();
+    assert_eq!(short.fetched_body_bytes, 137);
+    assert_eq!(fs::read(&tail).unwrap(), [8; 17]);
+
+    // This is our disposable fixture prefix. Change only the unrelated final
+    // part; the receiver must still read the independently pinned early range.
+    let body = ravel::object::blob_id(&[8; 137]);
+    let key = S3Path::parse(format!("{prefix}/project-object-parts/v1/{body}")).unwrap();
+    let client = AmazonS3Builder::from_env()
+        .with_endpoint(&endpoint)
+        .with_bucket_name(&bucket)
+        .with_region("us-east-1")
+        .with_allow_http(endpoint.starts_with("http://"))
+        .build()
+        .unwrap();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(client.put(&key, vec![7; 137].into()))
+        .unwrap();
+    assert!(remote.verify_repository_blob_layout(blob, None).is_err());
+    let proof = std::process::Command::new(env!("CARGO_BIN_EXE_ravel"))
+        .args(["--json", "--at"])
+        .arg(&root)
+        .args([
+            "remote",
+            "s3",
+            "--endpoint",
+            &endpoint,
+            "--bucket",
+            &bucket,
+            "--prefix",
+            &prefix,
+            "blob-layout",
+            &blob.to_string(),
+            "--local-proof",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        proof.status.success(),
+        "{}",
+        String::from_utf8_lossy(&proof.stderr)
+    );
+    let proof: serde_json::Value = serde_json::from_slice(&proof.stdout).unwrap();
+    assert_eq!(proof["blob_layout"]["layout"], layout.layout);
+    assert_eq!(proof["blob_layout"]["verification"], "complete_local_blob");
+    assert!(
+        remote
+            .export_repository_blob_range(blob, digest, length - 17, 17, &impossible, None)
+            .is_err()
+    );
+    let offset = PART as u64 - 7;
+    let undersized = remote
+        .export_repository_blob_range(
+            blob,
+            digest,
+            offset,
+            17,
+            &impossible,
+            Some(2 * PART as u64 - 1),
+        )
+        .unwrap_err();
+    assert!(undersized.to_string().contains("byte budget"));
+    assert!(!impossible.exists());
+
+    fs::rename(&root, temp.path().join("original-offline")).unwrap();
+    let result = temp.path().join("range");
+    let cmd = std::process::Command::new(env!("CARGO_BIN_EXE_ravel"))
+        .args([
+            "--json",
+            "remote",
+            "s3",
+            "--endpoint",
+            &endpoint,
+            "--bucket",
+            &bucket,
+            "--prefix",
+            &prefix,
+            "blob-range",
+            &blob.to_string(),
+            "--expect-layout",
+            &layout.layout,
+            "--offset",
+            &offset.to_string(),
+            "--length",
+            "17",
+            "--download-budget",
+            &(2 * PART).to_string(),
+            "--into",
+        ])
+        .arg(&result)
+        .output()
+        .unwrap();
+    assert!(
+        cmd.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cmd.stderr)
+    );
+    let proof: serde_json::Value = serde_json::from_slice(&cmd.stdout).unwrap();
+    assert_eq!(proof["blob_range"]["fetched_body_bytes"], 2 * PART);
+    assert_eq!(proof["blob_range"]["fetched_parts"], 2);
+    assert_eq!(
+        fs::read(&result).unwrap(),
+        [[0; 7].as_slice(), [1; 10].as_slice()].concat()
+    );
+    assert!(
+        remote
+            .export_repository_blob_range(blob, digest, 0, 1, &result, None)
+            .is_err()
+    );
+}
