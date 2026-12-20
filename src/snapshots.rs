@@ -1116,8 +1116,18 @@ impl Project {
             return Err(stale("Snapshot intent was aborted"));
         }
         if intent.phase == SnapshotPhase::Published {
-            return read_snapshot(&snapshot, intent.snapshot.id)?
-                .ok_or_else(|| invalid("published Snapshot is missing"));
+            let published = read_snapshot(&snapshot, intent.snapshot.id)?
+                .ok_or_else(|| invalid("published Snapshot is missing"))?;
+            let local = bindings(&snapshot).ok();
+            snapshot.commit().map_err(sql_error)?;
+            if let Some(local) = local {
+                for pin in &published.pins {
+                    if let Ok(repo) = bound_repository(&local, pin.component, pin.repository) {
+                        let _ = repo.release_pending_project_pins(self.info().id, operation);
+                    }
+                }
+            }
+            return Ok(published);
         }
         if load_current(&snapshot)?.id != intent.snapshot.manifest
             || read_ref(&snapshot, &intent.reference)? != intent.expected
@@ -1158,8 +1168,13 @@ impl Project {
         match durable.phase {
             SnapshotPhase::Aborted => return Err(stale("Snapshot intent was aborted")),
             SnapshotPhase::Published => {
-                return read_snapshot(&tx, durable.snapshot.id)?
-                    .ok_or_else(|| invalid("published Snapshot missing"));
+                let published = read_snapshot(&tx, durable.snapshot.id)?
+                    .ok_or_else(|| invalid("published Snapshot missing"))?;
+                tx.commit().map_err(sql_error)?;
+                for repo in &held {
+                    let _ = repo.release_pending_project_pins(self.info().id, operation);
+                }
+                return Ok(published);
             }
             SnapshotPhase::Prepared => (),
         }
