@@ -12,6 +12,7 @@ mod cli_pool;
 mod cli_project;
 mod cli_remote;
 mod cli_replay;
+mod cli_rollout;
 #[cfg(feature = "signing")]
 mod cli_signature;
 mod cli_snapshot;

@@ -1,0 +1,462 @@
+//! The foreground, archival and read-only Project rollout CLI.
+use clap::Subcommand;
+use ravel::{context::Roots, object::ObjectId, project::Project};
+use serde_json::json;
+use std::{
+    fs::File,
+    io::{self, Write},
+    path::{Path, PathBuf},
+};
+
+#[derive(Subcommand)]
+pub(super) enum RolloutCommand {
+    Init {
+        name: String,
+        #[arg(long)]
+        port: u16,
+    },
+    /// Register a coherent local OCI Project rollout on a loopback port.
+    #[cfg(all(feature = "backend", unix))]
+    InitBackend {
+        name: String,
+        #[arg(long)]
+        port: u16,
+    },
+    Status {
+        name: String,
+    },
+    /// Archive an exact static generation's native source, pipeline and verified outputs.
+    ExportGeneration {
+        name: String,
+        #[arg(long)]
+        generation: uuid::Uuid,
+        #[arg(long)]
+        into: PathBuf,
+    },
+    /// Explain the exact source pins and task outputs of recorded generations.
+    Trace {
+        name: String,
+        #[arg(long)]
+        generation: Option<uuid::Uuid>,
+        /// Read and verify retained artifact payload bytes.
+        #[arg(long)]
+        deep: bool,
+    },
+    /// Recheck the exact failed desired generation without creating another generation.
+    Retry {
+        name: String,
+        #[arg(long)]
+        expect: uuid::Uuid,
+    },
+    Promote {
+        name: String,
+        input: PathBuf,
+        #[arg(long)]
+        snapshot: ravel::snapshots::SnapshotSelector,
+        #[arg(long)]
+        run: uuid::Uuid,
+        #[arg(long)]
+        expect: Option<uuid::Uuid>,
+    },
+    /// Promote the newest full success for one exact Snapshot and explicitly selected pipeline.
+    PromoteLatest {
+        name: String,
+        input: PathBuf,
+        #[arg(long)]
+        snapshot: ravel::snapshots::SnapshotSelector,
+        #[arg(long)]
+        pipeline: ObjectId,
+        #[arg(long)]
+        expect: Option<uuid::Uuid>,
+    },
+    /// Follow one published Project ref and exact pipeline while the supervisor is running.
+    Follow {
+        name: String,
+        input: PathBuf,
+        #[arg(long = "ref", default_value = "main")]
+        reference: ravel::refs::BranchName,
+        #[arg(long)]
+        pipeline: ObjectId,
+        #[arg(long)]
+        expect: Option<uuid::Uuid>,
+    },
+    FollowStatus {
+        name: String,
+    },
+    /// Stop automatic promotion without changing the desired or serving generation.
+    Unfollow {
+        name: String,
+    },
+    /// Promote only after verifying the exact release against an explicit key or local trust policy.
+    #[cfg(feature = "signing")]
+    PromoteSigned {
+        name: String,
+        input: PathBuf,
+        #[arg(long)]
+        snapshot: ravel::snapshots::SnapshotSelector,
+        #[arg(long)]
+        run: uuid::Uuid,
+        #[arg(long)]
+        expect: Option<uuid::Uuid>,
+        #[command(flatten)]
+        verifier: crate::cli_signature::VerifierArgs,
+    },
+    Rollback {
+        name: String,
+        #[arg(long)]
+        expect: uuid::Uuid,
+        #[arg(long)]
+        to: uuid::Uuid,
+    },
+    Serve {
+        name: String,
+        #[arg(long)]
+        requests: Option<usize>,
+    },
+    /// Run a followed rollout and its exact trusted CI watch together.
+    #[cfg(unix)]
+    Supervise {
+        name: String,
+        path: ravel::path::RepoPath,
+        #[arg(long)]
+        component: String,
+        #[arg(long, conflicts_with = "docker", required_unless_present = "docker")]
+        trusted_host: bool,
+        #[arg(long)]
+        docker: bool,
+        /// Use the configured digest-pinned OCI backend; never auto-detect trusted execution.
+        #[cfg(feature = "backend")]
+        #[arg(long)]
+        trusted_docker_backend: bool,
+        /// Stop after this many HTTP requests and drain the current Run.
+        #[arg(long)]
+        requests: Option<usize>,
+    },
+    /// Run all backends together behind one loopback listener.
+    #[cfg(all(feature = "backend", unix))]
+    ServeBackend {
+        name: String,
+        #[arg(long)]
+        trusted_docker: bool,
+        #[arg(long)]
+        requests: Option<usize>,
+    },
+}
+
+pub(super) fn run(cli: &crate::Cli, at: &Path, command: &RolloutCommand) -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    if let RolloutCommand::Trace {
+        name,
+        generation,
+        deep,
+    } = command
+    {
+        let root = Roots::discover_project(at)?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no enclosing Ravel Project"))?;
+        let trace = Project::open_read_only(&root)?.rollout_trace(name, *generation, *deep)?;
+        if cli.json {
+            return writeln!(out, "{}", json!({"schema":1,"trace":trace}));
+        }
+        print_rollout(cli, &mut out, &trace.rollout)?;
+        if let Some(tip) = &trace.observed_follow_tip {
+            writeln!(out, "Observed followed Snapshot: {tip}")?;
+        }
+        for row in trace.generations {
+            writeln!(
+                out,
+                "{}: Snapshot {} / Run {}",
+                row.id, row.snapshot, row.run
+            )?;
+            for pin in row.pins {
+                writeln!(out, "  {} at {}: {}", pin.name, pin.mount, pin.commit)?;
+            }
+            for service in row.services {
+                writeln!(
+                    out,
+                    "  {}: {} attempt {} → {} ({:?})",
+                    service.name, service.task, service.attempt, service.artifact, service.payload
+                )?;
+            }
+        }
+        return Ok(());
+    }
+    let project = crate::cli_project::project_at(at)?;
+    match command {
+        RolloutCommand::Init { name, port } => {
+            let status = project.rollout_init(name, *port)?;
+            print_rollout(cli, &mut out, &status)
+        }
+        #[cfg(all(feature = "backend", unix))]
+        RolloutCommand::InitBackend { name, port } => {
+            let status = project.rollout_init_backend(name, *port)?;
+            print_rollout(cli, &mut out, &status)
+        }
+        RolloutCommand::Status { name } => {
+            let status = project.rollout_status(name)?;
+            print_rollout(cli, &mut out, &status)
+        }
+        RolloutCommand::ExportGeneration {
+            name,
+            generation,
+            into,
+        } => {
+            let receipt = project.export_static_generation(name, *generation, into)?;
+            print_release_archive(cli, &mut out, &receipt)
+        }
+        RolloutCommand::Trace { .. } => Err(invalid("expected a readable rollout trace")),
+        RolloutCommand::Retry { name, expect } => {
+            let status = project.rollout_retry(name, *expect)?;
+            print_rollout(cli, &mut out, &status)
+        }
+        RolloutCommand::Promote {
+            name,
+            input,
+            snapshot,
+            run,
+            expect,
+        } => {
+            let bytes = ravel::io::read_bounded(File::open(input)?, 64 << 10)?;
+            let text = std::str::from_utf8(&bytes).map_err(io::Error::other)?;
+            let spec = ravel::project_release::ReleaseSpec::parse(text)?;
+            let generation = project.rollout_promote(name, *expect, snapshot, *run, &spec)?;
+            print_generation(cli, &mut out, &generation)
+        }
+        RolloutCommand::PromoteLatest {
+            name,
+            input,
+            snapshot,
+            pipeline,
+            expect,
+        } => {
+            let raw = ravel::io::read_bounded(File::open(input)?, 64 << 10)?;
+            let spec = ravel::project_release::ReleaseSpec::parse(
+                std::str::from_utf8(&raw).map_err(io::Error::other)?,
+            )?;
+            let (generation, run) =
+                project.rollout_promote_latest(name, *expect, snapshot, *pipeline, &spec)?;
+            if cli.json {
+                writeln!(
+                    out,
+                    "{}",
+                    json!({"schema":1,"generation":generation,"run":run})
+                )
+            } else {
+                print_generation(cli, &mut out, &generation)?;
+                writeln!(out, "Verified full Run {run}")
+            }
+        }
+        RolloutCommand::Follow {
+            name,
+            input,
+            reference,
+            pipeline,
+            expect,
+        } => {
+            let raw = ravel::io::read_bounded(File::open(input)?, 64 << 10)?;
+            let source = std::str::from_utf8(&raw).map_err(io::Error::other)?;
+            let configured = project.follow_rollout(name, reference, *pipeline, source, *expect)?;
+            print_project_follow(cli, &mut out, Some(configured))
+        }
+        RolloutCommand::FollowStatus { name } => {
+            print_project_follow(cli, &mut out, project.rollout_follow_status(name)?)
+        }
+        RolloutCommand::Unfollow { name } => {
+            let removed = project.unfollow_rollout(name)?;
+            if cli.json {
+                writeln!(out, "{}", json!({"schema":1,"removed":removed}))
+            } else if removed {
+                writeln!(
+                    out,
+                    "Stopped following; desired generation was not changed."
+                )
+            } else {
+                writeln!(out, "No Project rollout follow rule.")
+            }
+        }
+        #[cfg(feature = "signing")]
+        RolloutCommand::PromoteSigned {
+            name,
+            input,
+            snapshot,
+            run,
+            expect,
+            verifier,
+        } => {
+            let bytes = ravel::io::read_bounded(File::open(input)?, 64 << 10)?;
+            let text = std::str::from_utf8(&bytes).map_err(io::Error::other)?;
+            let spec = ravel::project_release::ReleaseSpec::parse(text)?;
+            let verified = verifier.verify_release(&project, snapshot, *run, &spec)?;
+            let generation = project.rollout_promote_verified(name, *expect, verified)?;
+            print_generation(cli, &mut out, &generation)
+        }
+        RolloutCommand::Rollback { name, expect, to } => {
+            let generation = project.rollout_rollback(name, *expect, *to)?;
+            print_generation(cli, &mut out, &generation)
+        }
+        #[cfg(unix)]
+        RolloutCommand::Supervise {
+            name,
+            path,
+            component,
+            trusted_host: _,
+            docker,
+            #[cfg(feature = "backend")]
+            trusted_docker_backend,
+            requests,
+        } => {
+            drop(out);
+            let spec = ravel::project_session::ProjectSession {
+                rollout: name,
+                pipeline_path: path.clone(),
+                component: component.clone(),
+                docker: *docker,
+                requests: *requests,
+            };
+            let emit = |event| print_project_session(cli, event);
+            #[cfg(feature = "backend")]
+            if *trusted_docker_backend {
+                return project.supervise_backend_project(spec, emit);
+            }
+            project.supervise_static_project(spec, emit)
+        }
+        RolloutCommand::Serve { name, requests } => {
+            drop(out);
+            project.rollout_serve(name, *requests)
+        }
+        #[cfg(all(feature = "backend", unix))]
+        RolloutCommand::ServeBackend {
+            name,
+            trusted_docker,
+            requests,
+        } => {
+            if !trusted_docker {
+                return Err(invalid(
+                    "Project backend execution requires explicit --trusted-docker",
+                ));
+            }
+            drop(out);
+            project.serve_backend_rollout(name, *requests)
+        }
+    }
+}
+
+#[cfg(unix)]
+fn print_project_session(
+    cli: &crate::Cli,
+    event: ravel::project_session::SessionEvent,
+) -> io::Result<()> {
+    use ravel::project_session::SessionEvent;
+    use ravel::project_watch::WatchEvent;
+    let mut out = io::stdout().lock();
+    if cli.json {
+        writeln!(out, "{}", json!({"schema":1,"session":event}))?;
+    } else {
+        match event {
+            SessionEvent::Watch { event } => match *event {
+                WatchEvent::Observed { receipt, .. } => {
+                    writeln!(out, "Run {}: {}", receipt.id, receipt.state)?
+                }
+                WatchEvent::Recovered { receipt } => {
+                    writeln!(out, "Recovered Run {}.", receipt.id)?
+                }
+                WatchEvent::Blocked { snapshot, reason } => {
+                    writeln!(out, "Blocked Snapshot {snapshot}: {reason}")?
+                }
+                WatchEvent::Waiting => writeln!(out, "Waiting for the followed Project ref.")?,
+            },
+            SessionEvent::WatchStopped { reason } => writeln!(
+                out,
+                "CI watch stopped: {}. Serving remains independent.",
+                reason.escape_debug()
+            )?,
+        }
+    }
+    out.flush()
+}
+
+pub(super) fn print_release_archive(
+    cli: &crate::Cli,
+    out: &mut impl Write,
+    receipt: &ravel::release_archive::ReleaseArchiveReceipt,
+) -> io::Result<()> {
+    if cli.json {
+        writeln!(out, "{}", json!({"schema":1, "release_archive":receipt}))
+    } else {
+        writeln!(
+            out,
+            "Release archive {}: Snapshot {}, {} verified artifact files.",
+            receipt.id, receipt.snapshot, receipt.files
+        )
+    }
+}
+
+fn print_rollout(
+    cli: &crate::Cli,
+    out: &mut impl Write,
+    state: &ravel::project_rollout::ProjectRolloutStatus,
+) -> io::Result<()> {
+    if cli.json {
+        writeln!(out, "{}", json!({"schema":1,"rollout":state}))
+    } else {
+        writeln!(
+            out,
+            "{} ({}) on 127.0.0.1:{}: desired {:?}, serving {:?}",
+            state.name,
+            if state.backend { "backend" } else { "static" },
+            state.port,
+            state.desired,
+            state.serving
+        )?;
+        if let Some(problem) = &state.problem {
+            writeln!(out, "Candidate not activated: {}", problem.escape_debug())?;
+        }
+        Ok(())
+    }
+}
+
+fn print_project_follow(
+    cli: &crate::Cli,
+    out: &mut impl Write,
+    follow: Option<ravel::project_follow::ProjectRolloutFollow>,
+) -> io::Result<()> {
+    if cli.json {
+        return writeln!(out, "{}", json!({"schema":1,"follow":follow}));
+    }
+    let Some(follow) = follow else {
+        return writeln!(out, "No Project rollout follow rule.");
+    };
+    let state = if follow.paused {
+        "paused after an explicit desired-generation change"
+    } else {
+        "armed"
+    };
+    writeln!(
+        out,
+        "{} using pipeline {} ({state})",
+        follow.reference, follow.pipeline
+    )?;
+    if let Some(problem) = follow.problem {
+        writeln!(out, "Candidate not promoted: {}", problem.escape_debug())?;
+    }
+    Ok(())
+}
+
+fn print_generation(
+    cli: &crate::Cli,
+    out: &mut impl Write,
+    generation: &ravel::project_rollout::ProjectGeneration,
+) -> io::Result<()> {
+    if cli.json {
+        writeln!(out, "{}", json!({"schema":1,"generation":generation}))
+    } else {
+        writeln!(
+            out,
+            "Desired generation {} from {}",
+            generation.id, generation.release
+        )
+    }
+}
+
+fn invalid(msg: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, msg)
+}
