@@ -9,6 +9,14 @@ H12 and H33 supplement v2.2. Work from evidence, not prompt labels.
 
 ## Qualified checkpoints
 
+- **Integrated Linux checkpoint** `66e7190`: 682 passed, no failures,
+  88 dedicated ignores; strict qualification, 1 MiB CLI, protected
+  Project, coherent rollout, exact thin restore and last-healthy recovery.
+  Later features are tracked by their focused receipts, not this count.
+- **Wide Windows checkout**: [native Windows 2022 at `04ef6fd`](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50656346723/job/156309030583)
+  checked exact names without enumerating siblings and still refused case
+  aliases and read-only changes. Filesystems without an exact handle
+  spelling retain bounded enumeration.
 - **Video build:** exact private full Linux x86-64 `8e84d38`: 676 passed,
   no failures, 88 dedicated ignores and the 1 MiB CLI gate. The unpacked
   binary independently passed pinned offline Git rehearsal and QOI
@@ -24,10 +32,18 @@ H12 and H33 supplement v2.2. Work from evidence, not prompt labels.
   and all 13 current QEMU Gitlinks matched. Compact catalog 18.01 MB
   versus 46.74 MB for the earlier same-history plain layout. Ref-free
   whole/selected recovery also passed against independent Garage.
+- **Packed S3 placement**: [RustFS](research/exchange/S3_PACKED_PROJECT_PLACEMENT_RUSTFS.json)
+  recovered 10,522 objects with both owners offline, reducing allocated
+  storage from 214.5 MB to 113.5 MB. The selected receiver put a 72 MiB
+  Blob in its own pack at a 2 MiB soft target. A
+  [ref-free Garage mirror](research/exchange/S3_PACKED_PROJECT_PLACEMENT_GARAGE.json)
+  verified whole and selected restores plus the missing-page refusal.
 - **Portable history:** exact archive recovery reached 32,769 native refs
   and 4,203 retained Project Snapshots. A charged 1,002,915-object native
   archive restored in two verified packs with the sender offline.
   [Exchange evidence](subsystems/exchange/BACKUP_VERIFY.md).
+  A separate [million-object Project](research/exchange/WIDE_PACKED_PROJECT_OBJECT_COUNT.json)
+  recovered 1,012,503 typed objects in two independent owners.
 - **Git interop:** exact SHA-1/SHA-256, historical Gitlinks, detached
   relative worktrees, reftable, pinned offline donors and LFS projection.
   A mixed QOI graph over one million objects round-tripped to packed
@@ -44,7 +60,11 @@ H12 and H33 supplement v2.2. Work from evidence, not prompt labels.
   aggregate release output cost is admitted before hashing. Offline
   rebuild and generation comparison distinguish reproducible artifacts
   from process- or working-directory-sensitive outputs and preserve the
-  last healthy deployment. [Qualification map](qualification/QUALIFICATION_MAP.md).
+  last healthy deployment. A [packed offline release](research/deployment/PACKED_RELEASE_SOURCE_RAVEL_QOI.json)
+  verified 10,525 source objects and rebuilt matching output; a
+  [manifest-only inspection](research/deployment/RELEASE_ADMISSION_RAVEL_QOI.json)
+  reports wire and logical admissions without validating payloads.
+  [Qualification map](qualification/QUALIFICATION_MAP.md).
 
 ## Next
 
