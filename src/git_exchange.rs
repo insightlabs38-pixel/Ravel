@@ -576,7 +576,7 @@ fn import_resolved(
                 "Git refs changed during import; no refs were installed",
             ));
         }
-        publish_fresh_import(local, &refs, &map)?;
+        publish_fresh_import(local, &refs, &map, limits.objects)?;
         if checkout {
             let head = map[&refs.branch[refs.head.as_str()]].id;
             local.materialize_pending_import(head)?;
@@ -1052,8 +1052,8 @@ impl<'a> ImportReader<'a, '_> {
                 }
                 continue;
             }
-            if self.map.len() + active.len() >= self.limits.objects
-                || pending.len() >= self.limits.objects
+            if (!finalizing && self.map.len() + active.len() >= self.limits.objects)
+                || pending.len() > self.limits.objects
             {
                 return Err(invalid("Git graph exceeds import work budget"));
             }
@@ -1545,6 +1545,7 @@ fn publish_fresh_import(
     repo: &Repository,
     refs: &SourceRefs,
     map: &HashMap<GitId, Imported>,
+    object_budget: usize,
 ) -> io::Result<()> {
     let mut roots = Vec::with_capacity(refs.branch.len() + refs.tag.len());
     for id in refs.branch.values().chain(refs.tag.values()) {
@@ -1553,7 +1554,7 @@ fn publish_fresh_import(
             .ok_or_else(|| invalid("missing imported root"))?;
         roots.push((imported.kind, imported.id));
     }
-    crate::verify::walk(repo, roots, true)?;
+    crate::verify::walk_with_object_budget(repo, roots, object_budget, true)?;
     let mut db = database(&repo.info().root.join(".ravel"), false)?;
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -1837,6 +1838,8 @@ pub struct GitExportOptions {
     pub algorithm: GitAlgorithm,
     /// Caller-approved number of native refs in the export.
     pub ref_budget: Option<usize>,
+    /// Caller-approved typed graph size and maximum pending frontier.
+    pub object_budget: Option<usize>,
 }
 
 pub fn export(source: &Repository, into: &Path) -> io::Result<GitExport> {
@@ -2002,11 +2005,13 @@ fn export_refs_budgeted(
     if refs.len() > admitted_refs {
         return Err(invalid("native ref count exceeds Git export budget"));
     }
+    let object_budget = crate::verify::graph_budget(options.object_budget)?;
     let roots = refs.iter().map(|row| (row.kind, row.id)).collect();
     if let Some(mut remaining) = large_blob_budget {
-        crate::verify::walk_with_blob_check(
+        crate::verify::walk_with_blob_check_and_budget(
             source,
             roots,
+            object_budget,
             |_, _| Ok(()),
             |id| {
                 let size = source.pool().blob_length(id)?;
@@ -2019,7 +2024,7 @@ fn export_refs_budgeted(
             },
         )?;
     } else {
-        crate::verify::walk(source, roots, true)?;
+        crate::verify::walk_with_object_budget(source, roots, object_budget, true)?;
     }
     if into.file_name().is_none() {
         return Err(invalid("Git export requires a new destination directory"));
@@ -2088,6 +2093,7 @@ fn export_refs_budgeted(
         local: source,
         map: HashMap::new(),
         large_bytes_left: large_blob_budget,
+        object_budget,
     };
     // All edits stay inside an unpublished bare Git repository. Bound
     // simultaneous lock handles for large exports; attest every ref at EOF.
@@ -2173,7 +2179,7 @@ fn export_refs_budgeted(
     // Keep the fast default. Archival callers may flush all Git objects
     // and the final files or reftable layout before making them visible.
     if options.durable {
-        sync_export_tree(&bare, refs.len())?;
+        sync_export_tree(&bare, refs.len(), object_budget)?;
     }
     before_publish();
     fs::remove_file(marker)?;
@@ -2199,7 +2205,7 @@ fn export_refs_budgeted(
     })
 }
 
-fn sync_export_tree(root: &Path, ref_count: usize) -> io::Result<()> {
+fn sync_export_tree(root: &Path, ref_count: usize, object_budget: usize) -> io::Result<()> {
     fn visit(dir: &Path, depth: usize, budget: &mut usize) -> io::Result<()> {
         if depth > 140 {
             return Err(invalid("Git export directory depth exceeds budget"));
@@ -2233,7 +2239,7 @@ fn sync_export_tree(root: &Path, ref_count: usize) -> io::Result<()> {
     }
     // At most 128 components per portable ref name, 256 object shards, and
     // only the known fresh Git administrative skeleton beyond those entries.
-    let mut budget = MAX_OBJECTS + 128 * ref_count + 1024;
+    let mut budget = object_budget.saturating_add(128 * ref_count + 1024);
     visit(root, 0, &mut budget)
 }
 
@@ -2414,6 +2420,7 @@ struct ExportWriter<'a> {
     local: &'a Repository,
     map: HashMap<ObjectId, (GitId, Kind)>,
     large_bytes_left: Option<u64>,
+    object_budget: usize,
 }
 
 impl ExportWriter<'_> {
@@ -2427,7 +2434,9 @@ impl ExportWriter<'_> {
                 }
                 continue;
             }
-            if self.map.len() + active.len() >= MAX_OBJECTS || pending.len() >= MAX_OBJECTS {
+            if (!finalizing && self.map.len() + active.len() >= self.object_budget)
+                || pending.len() > self.object_budget
+            {
                 return Err(invalid("native graph exceeds export work budget"));
             }
             if kind == Kind::Blob {
@@ -2466,7 +2475,7 @@ impl ExportWriter<'_> {
                 }
                 pending.push((id, kind, true));
                 let child = native_children(metadata)?;
-                if pending.len() + child.len() > MAX_OBJECTS {
+                if pending.len() + child.len() > self.object_budget {
                     return Err(invalid("Git export dependency queue exceeds budget"));
                 }
                 pending.extend(child.into_iter().rev().map(|(id, kind)| (id, kind, false)));

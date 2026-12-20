@@ -946,3 +946,29 @@ and unchanged parent, even with the donor offline.
 the exact header from the new QOI pin and strict offline Git fsck.
 Native CLI tests covered SHA-1 and SHA-256, stale pins, an object of the
 wrong kind, an ordinary file, and dirty/staged native work.
+
+### Explicitly admit wider typed graphs
+
+```sh
+ravel git import SOURCE --object-budget 1200000 --compact-blobs --into NATIVE
+ravel --at NATIVE verify --deep --object-budget 1200000
+ravel --at NATIVE git export --object-budget 1200000 --packed --into BARE
+```
+
+Import translation, deep native verification and export accept an
+explicit typed object count and pending work bound. The existing
+one-million default is unchanged. Verification can independently
+apply the budget to one selected revision or tree. A wider setting
+does not relax object integrity, sizes, native tree depth, ref limits,
+retained-root limits or Git administrative-path admission. Prefer a
+packed Git source/receiver for very large inventories. Other operations
+retain their own budgets. This is explicit memory/work admission, not
+an unlimited import or a change to object identities or formats.
+
+The [million-object receipt](../../research/exchange/GIT_MILLION_OBJECT_ROUNDTRIP.json)
+combines real QOI history with 1,001,000 generated distinct Blobs. The
+native pool verified 1,002,915 typed objects, including 219 preserved
+signed Git Commits. The default verifier refused, while widened packed
+reverse export preserved the exact upstream tip and parent and passed
+strict Git fsck with the Git sender offline. This is a capacity proof:
+the full debug export took about ten minutes on the qualified host.

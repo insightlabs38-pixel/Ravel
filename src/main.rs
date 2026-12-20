@@ -80,6 +80,9 @@ enum LocalCommand {
         /// Refuse when a selector no longer resolves to this exact native Commit.
         #[arg(long, requires = "revision")]
         expect_commit: Option<ravel::object::ObjectId>,
+        /// Maximum typed graph work before refusal (default: one million objects).
+        #[arg(long)]
+        object_budget: Option<usize>,
     },
     /// Diagnose repository state without repairing or modifying it.
     Doctor {
@@ -433,6 +436,9 @@ enum GitCommand {
         /// Explicit ref-row admission; the default remains 10,000.
         #[arg(long, value_parser = clap::value_parser!(u32).range(1..=1_000_000))]
         ref_budget: Option<u32>,
+        /// Explicit typed object and dependency-frontier budget (default: one million).
+        #[arg(long)]
+        object_budget: Option<usize>,
     },
     /// Write a JSON manifest of explicitly selected local Git branch and tag object IDs.
     CaptureRefSet {
@@ -569,6 +575,9 @@ enum GitCommand {
         /// Explicit ref-row admission; the default remains 10,000.
         #[arg(long, value_parser = clap::value_parser!(u32).range(1..=1_000_000))]
         ref_budget: Option<u32>,
+        /// Explicit typed object and dependency-frontier budget (default: one million).
+        #[arg(long)]
+        object_budget: Option<usize>,
     },
     /// Preview or fetch a pinned local Git branch into an inactive native branch.
     BridgeFetch {
@@ -797,11 +806,19 @@ fn main() -> ExitCode {
             revision,
             tree_only,
             expect_commit,
+            object_budget,
         }) => {
             if let Some(revision) = revision {
-                verify_revision(&cli, revision, *expect_commit, *deep, *tree_only)
+                verify_revision(
+                    &cli,
+                    revision,
+                    *expect_commit,
+                    *deep,
+                    *tree_only,
+                    *object_budget,
+                )
             } else {
-                verify(&cli, *deep, false)
+                verify(&cli, *deep, false, *object_budget)
             }
         }
         Command::Local(LocalCommand::Doctor {
@@ -809,7 +826,7 @@ fn main() -> ExitCode {
             runtime: false,
             storage,
             ..
-        }) => verify(&cli, *deep, *storage),
+        }) => verify(&cli, *deep, *storage, None),
         Command::Local(LocalCommand::Doctor {
             runtime: true,
             artifact_storage,
@@ -1230,6 +1247,7 @@ fn verify_revision(
     expected: Option<ravel::object::ObjectId>,
     deep: bool,
     tree_only: bool,
+    object_budget: Option<usize>,
 ) -> io::Result<()> {
     use ravel::verify::RevisionVerificationScope;
     let scope = if tree_only {
@@ -1237,7 +1255,13 @@ fn verify_revision(
     } else {
         RevisionVerificationScope::Ancestry
     };
-    let report = repository_at(cli)?.verify_revision(revision, expected, deep, scope)?;
+    let report = repository_at(cli)?.verify_revision_with_object_budget(
+        revision,
+        expected,
+        deep,
+        scope,
+        object_budget,
+    )?;
     let mut out = io::stdout().lock();
     if cli.json {
         writeln!(
@@ -1258,9 +1282,9 @@ fn verify_revision(
     }
 }
 
-fn verify(cli: &Cli, deep: bool, storage: bool) -> io::Result<()> {
+fn verify(cli: &Cli, deep: bool, storage: bool, object_budget: Option<usize>) -> io::Result<()> {
     let repo = repository_at(cli)?;
-    let report = repo.verify(deep)?;
+    let report = repo.verify_with_object_budget(deep, object_budget)?;
     let storage = storage
         .then(|| repo.pool().observe_bound_storage())
         .transpose()?;
@@ -1808,6 +1832,7 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
             from_commit,
             ref_set,
             ref_budget,
+            object_budget,
         } => {
             let options = git_exchange::GitImportOptions {
                 checkout: *checkout,
@@ -1820,6 +1845,7 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
                 group_metadata: *group_metadata,
                 large_blob_budget: *large_blob_budget,
                 ref_budget: ref_budget.map(|n| n as usize),
+                object_budget: *object_budget,
             };
             let report = if *local_partial {
                 let donors = missing_from
@@ -1874,6 +1900,7 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
                 || *compact_blobs
                 || *group_metadata
                 || ref_budget.is_some()
+                || object_budget.is_some()
                 || (*checkout && *preserve_gitlinks)
             {
                 git_exchange::import_preserving_metadata(source, into, branch.as_ref(), options)?
@@ -2160,6 +2187,7 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
             preserve_device_names,
             large_blob_budget,
             ref_budget,
+            object_budget,
         } => {
             let repo = repository_at(cli)?;
             let options = git_exchange::GitExportOptions {
@@ -2168,6 +2196,7 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
                 algorithm: *algorithm,
                 preserve_device_names: *preserve_device_names,
                 ref_budget: ref_budget.map(|n| n as usize),
+                object_budget: *object_budget,
             };
             let report = if *reftable {
                 let default = "main".parse().map_err(io::Error::other)?;

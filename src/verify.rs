@@ -19,6 +19,20 @@ use std::{
 use uuid::Uuid;
 
 const OBJECT_BUDGET: usize = 1_000_000;
+
+/// The number of distinct typed objects (and maximum pending frontier).
+/// This is separate from per-object size, depth and retained-root safety.
+pub(crate) fn graph_budget(explicit: Option<usize>) -> io::Result<usize> {
+    let budget = explicit.unwrap_or(OBJECT_BUDGET);
+    if budget == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "object budget must be positive",
+        ));
+    }
+    Ok(budget)
+}
+
 const TREE_DEPTH: u16 = 256;
 
 #[derive(Clone, Copy, Debug, Default, Serialize)]
@@ -79,6 +93,18 @@ impl Repository {
         deep: bool,
         scope: RevisionVerificationScope,
     ) -> io::Result<RevisionVerification> {
+        self.verify_revision_with_object_budget(revision, expected, deep, scope, None)
+    }
+
+    pub fn verify_revision_with_object_budget(
+        &self,
+        revision: &crate::selector::Revision,
+        expected: Option<ObjectId>,
+        deep: bool,
+        scope: RevisionVerificationScope,
+        object_budget: Option<usize>,
+    ) -> io::Result<RevisionVerification> {
+        let budget = graph_budget(object_budget)?;
         let found = self.inspect_revision(revision)?;
         if expected.is_some_and(|expected| expected != found.id) {
             return Err(io::Error::new(
@@ -90,7 +116,7 @@ impl Repository {
             RevisionVerificationScope::Tree => (Kind::Tree, found.commit.root),
             RevisionVerificationScope::Ancestry => (Kind::Commit, found.id),
         };
-        let objects = walk(self, vec![root], deep)?;
+        let objects = walk_with_object_budget(self, vec![root], budget, deep)?;
         Ok(RevisionVerification {
             commit: found.id.to_string(),
             root: found.commit.root.to_string(),
@@ -101,7 +127,17 @@ impl Repository {
     }
 
     pub fn verify(&self, deep: bool) -> io::Result<Verification> {
-        self.verify_marked(deep, None, |id| self.check_verified_blob(deep, id))
+        self.verify_with_object_budget(deep, None)
+    }
+
+    pub fn verify_with_object_budget(
+        &self,
+        deep: bool,
+        explicit: Option<usize>,
+    ) -> io::Result<Verification> {
+        self.verify_marked(deep, graph_budget(explicit)?, None, |id| {
+            self.check_verified_blob(deep, id)
+        })
     }
 
     fn check_verified_blob(&self, deep: bool, id: ObjectId) -> io::Result<()> {
@@ -122,13 +158,14 @@ impl Repository {
         check: impl FnMut(ObjectId) -> io::Result<()>,
     ) -> io::Result<HashSet<ObjectId>> {
         let mut ids = HashSet::new();
-        self.verify_marked(deep, Some(&mut ids), check)?;
+        self.verify_marked(deep, OBJECT_BUDGET, Some(&mut ids), check)?;
         Ok(ids)
     }
 
     fn verify_marked(
         &self,
         deep: bool,
+        budget: usize,
         mut marks: Option<&mut HashSet<ObjectId>>,
         check_blob: impl FnMut(ObjectId) -> io::Result<()>,
     ) -> io::Result<Verification> {
@@ -136,9 +173,10 @@ impl Repository {
         let tx = db.transaction().map_err(sql_error)?;
         let (roots, mut result) = self.capture_verification_roots(&tx, deep)?;
         tx.commit().map_err(sql_error)?;
-        result.objects = walk_with_blob_check(
+        result.objects = walk_with_blob_check_and_budget(
             self,
             roots,
+            budget,
             |_, id| {
                 if let Some(marks) = marks.as_deref_mut() {
                     marks.insert(id);
@@ -455,6 +493,31 @@ pub(crate) fn walk(
     walk_with(repo, roots, deep, |_, _| Ok(()))
 }
 
+pub(crate) fn walk_with_object_budget(
+    repo: &Repository,
+    roots: Vec<(Kind, ObjectId)>,
+    budget: usize,
+    deep: bool,
+) -> io::Result<VerifiedObjects> {
+    walk_with_blob_check_and_budget(
+        repo,
+        roots,
+        budget,
+        |_, _| Ok(()),
+        |id| repo.check_verified_blob(deep, id),
+    )
+}
+
+pub(crate) fn walk_with_blob_check_and_budget(
+    repo: &Repository,
+    roots: Vec<(Kind, ObjectId)>,
+    budget: usize,
+    visit: impl FnMut(Kind, ObjectId) -> io::Result<()>,
+    check_blob: impl FnMut(ObjectId) -> io::Result<()>,
+) -> io::Result<VerifiedObjects> {
+    walk_in_pool_checked(repo.pool(), roots, budget, visit, check_blob, |_, _| Ok(()))
+}
+
 pub(crate) fn walk_with(
     repo: &Repository,
     roots: Vec<(Kind, ObjectId)>,
@@ -487,7 +550,7 @@ pub(crate) fn walk_in_pool(
     visit: impl FnMut(Kind, ObjectId) -> io::Result<()>,
     check_blob: impl FnMut(ObjectId) -> io::Result<()>,
 ) -> io::Result<VerifiedObjects> {
-    walk_in_pool_checked(pool, roots, visit, check_blob, |_, _| Ok(()))
+    walk_in_pool_checked(pool, roots, OBJECT_BUDGET, visit, check_blob, |_, _| Ok(()))
 }
 
 /// A Project pin's tree is checked when the verified Commit is first decoded,
@@ -500,6 +563,7 @@ pub(crate) fn walk_project_pins(
     walk_in_pool_checked(
         repo.pool(),
         pins.keys().map(|&id| (Kind::Commit, id)).collect(),
+        OBJECT_BUDGET,
         |_, _| Ok(()),
         |id| repo.check_verified_blob(deep, id),
         |id, tree| {
@@ -517,6 +581,7 @@ pub(crate) fn walk_project_pins(
 fn walk_in_pool_checked(
     pool: &crate::pool::LoosePool,
     roots: Vec<(Kind, ObjectId)>,
+    budget: usize,
     visit: impl FnMut(Kind, ObjectId) -> io::Result<()>,
     check_blob: impl FnMut(ObjectId) -> io::Result<()>,
     check_commit_tree: impl FnMut(ObjectId, ObjectId) -> io::Result<()>,
@@ -524,6 +589,7 @@ fn walk_in_pool_checked(
     let mut decoder = crate::pool::MetadataWalkDecoder::default();
     walk_from_metadata_typed(
         roots,
+        budget,
         visit,
         check_blob,
         check_commit_tree,
@@ -544,6 +610,7 @@ pub(crate) fn walk_in_pool_measured(
     let mut decoder = crate::pool::MetadataWalkDecoder::default();
     walk_from_metadata_typed(
         roots,
+        OBJECT_BUDGET,
         visit,
         |id| {
             if deep {
@@ -576,6 +643,7 @@ pub(crate) fn walk_from_metadata(
 ) -> io::Result<VerifiedObjects> {
     walk_from_metadata_typed(
         roots,
+        OBJECT_BUDGET,
         visit,
         check_blob,
         check_commit_tree,
@@ -586,6 +654,7 @@ pub(crate) fn walk_from_metadata(
 
 fn walk_from_metadata_typed(
     roots: Vec<(Kind, ObjectId)>,
+    budget: usize,
     mut visit: impl FnMut(Kind, ObjectId) -> io::Result<()>,
     mut check_blob: impl FnMut(ObjectId) -> io::Result<()>,
     mut check_commit_tree: impl FnMut(ObjectId, ObjectId) -> io::Result<()>,
@@ -601,6 +670,9 @@ fn walk_from_metadata_typed(
         if let Some(parent) = parent {
             parent.height = parent.height.max(height + 1);
         }
+    }
+    if roots.len() > budget {
+        return Err(walk_budget("verification roots exceed the object budget"));
     }
     let mut pending: Vec<_> = roots.into_iter().map(|(kind, id)| (kind, id, 0)).collect();
     // A completed height is valid only for this verified graph walk.
@@ -646,7 +718,7 @@ fn walk_from_metadata_typed(
             continue;
         }
         work += 1;
-        if work > OBJECT_BUDGET || pending.len() > OBJECT_BUDGET {
+        if work > budget || pending.len() > budget {
             return Err(walk_budget("object verification exceeds work budget"));
         }
         visit(kind, id)?;
@@ -659,7 +731,7 @@ fn walk_from_metadata_typed(
             MetadataObject::Commit(commit) => {
                 check_commit_tree(id, commit.root)?;
                 count.commits += 1;
-                if pending.len() + commit.parents.len() + 1 > OBJECT_BUDGET {
+                if pending.len() + commit.parents.len() + 1 > budget {
                     return Err(walk_budget("verification queue exceeds budget"));
                 }
                 for parent in commit.parents {
@@ -668,14 +740,14 @@ fn walk_from_metadata_typed(
                 pending.push((Kind::Tree, commit.root, 1));
             }
             MetadataObject::Tree(tree) => {
-                if pending.len() + tree.len() > OBJECT_BUDGET {
+                if pending.len() + tree.len() > budget {
                     return Err(walk_budget("verification queue exceeds budget"));
                 }
                 let after = pending.len();
                 let mut has_directories = false;
                 for entry in tree {
                     if entry.mode == Mode::Gitlink && checked_gitlinks.insert(entry.child) {
-                        if checked_gitlinks.len() > OBJECT_BUDGET {
+                        if checked_gitlinks.len() > budget {
                             return Err(walk_budget(
                                 "Git submodule pins exceed verification budget",
                             ));

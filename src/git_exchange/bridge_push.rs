@@ -127,6 +127,7 @@ pub fn push_bridge_with_large_blob_budget(
         local: source,
         map: HashMap::new(),
         large_bytes_left: large_blob_budget,
+        object_budget: MAX_OBJECTS,
     };
     let tip = exporter.translate(request.expected_native, Kind::Commit)?;
     if expected.is_some_and(|old| {

@@ -13,6 +13,7 @@ pub struct GitImportOptions {
     pub group_metadata: bool,
     pub large_blob_budget: Option<u64>,
     pub ref_budget: Option<usize>,
+    pub object_budget: Option<usize>,
 }
 
 /// Source-independent import policy; the donor/ref selection stays separate.
@@ -38,6 +39,7 @@ impl GitImportOptions {
             preserve_signed: self.preserve_signed,
             large_blob_budget: self.large_blob_budget,
             refs: ref_budget(self.ref_budget)?,
+            objects: crate::verify::graph_budget(self.object_budget)?,
             ..NORMAL_IMPORT
         })
     }

@@ -4644,3 +4644,79 @@ fn native_gitlink_repin_advances_only_one_inactive_ref_and_roundtrips_both_forma
         git(&export, &["fsck", "--full", "--strict"]);
     }
 }
+
+#[test]
+fn exact_git_migration_and_native_verification_share_explicit_object_admission() {
+    if !external_git() {
+        eprintln!("Git executable unavailable: explicit object-budget migration not exercised.");
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let git = source(home, "object-budget-source");
+    let head = self::git(&git, &["rev-parse", "HEAD"]);
+    let native = home.join("native");
+    let exported = home.join("reverse");
+    let imported = |budget| {
+        Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .args(["--json", "git", "import"])
+            .arg(&git)
+            .args(["--object-budget", budget, "--into"])
+            .arg(&native)
+            .output()
+            .unwrap()
+    };
+    for budget in ["0", "4"] {
+        assert!(!imported(budget).status.success());
+        assert!(!native.exists());
+    }
+    let success = imported("5");
+    assert!(
+        success.status.success(),
+        "{}",
+        String::from_utf8_lossy(&success.stderr)
+    );
+    let import: serde_json::Value = serde_json::from_slice(&success.stdout).unwrap();
+    assert_eq!(import["import"]["mapped_objects"], 5);
+    let verified = cli(&native, &["verify", "--deep", "--object-budget", "5"]);
+    assert_eq!(verified["verification"]["objects"]["blobs"], 2);
+    let tree = cli(
+        &native,
+        &[
+            "verify",
+            "--revision",
+            "@",
+            "--tree-only",
+            "--deep",
+            "--object-budget",
+            "4",
+        ],
+    );
+    assert_eq!(tree["revision_verification"]["objects"]["commits"], 0);
+    let verification = Command::new(env!("CARGO_BIN_EXE_ravel"))
+        .arg("--at")
+        .arg(&native)
+        .args(["verify", "--deep", "--object-budget", "4"])
+        .output()
+        .unwrap();
+    assert!(!verification.status.success());
+    let export = |budget| {
+        Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .arg("--at")
+            .arg(&native)
+            .args(["git", "export", "--object-budget", budget, "--into"])
+            .arg(&exported)
+            .output()
+            .unwrap()
+    };
+    assert!(!export("4").status.success());
+    assert!(!exported.exists());
+    let success = export("5");
+    assert!(
+        success.status.success(),
+        "{}",
+        String::from_utf8_lossy(&success.stderr)
+    );
+    assert_eq!(self::git(&exported, &["rev-parse", "HEAD"]), head);
+    self::git(&exported, &["fsck", "--full", "--strict"]);
+}
