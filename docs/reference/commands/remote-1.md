@@ -19,6 +19,7 @@ Commands:
   pin-backup-import-all     Verify and restore a whole offsite pin set without staging an encoded pack
   pin-backup-seed           Prepare a new portable read-only resume seed without recovering the archive
   pin-backup-inspect        Inspect one exact backup manifest and budget requirements without requesting any parts
+  project-archive-paths     Recover exact mounted paths from a framed offsite Project archive
   release-push              Publish an immutable verified static release archive
   release-inspect           Inspect an exact remote release descriptor without fetching source or output parts
   release-fetch             Recover a verified static release archive into a new directory
@@ -296,6 +297,46 @@ Options:
           Encoded pack plus manifest bytes admitted for transfer (default: 2 GiB)
       --resume-read-only
           Reuse an existing exact --resume-dir without writing to it
+  -h, --help
+          Print help
+```
+
+
+## `ravel remote s3 project-archive-paths`
+
+```text
+Recover exact mounted paths from a framed offsite Project archive
+
+Usage: ravel remote s3 --endpoint <ENDPOINT> --bucket <BUCKET> --prefix <PREFIX> project-archive-paths [OPTIONS] --expect-project <EXPECT_PROJECT> --expect-snapshot <EXPECT_SNAPSHOT> --path <PATHS> --into <INTO> <ARCHIVE_NAME>
+
+Arguments:
+  <ARCHIVE_NAME>  A framed archive object under the prefix's archive-backups directory
+
+Options:
+      --at <AT>
+          Directory from which to resolve repository and project context
+      --expect-project <EXPECT_PROJECT>
+          
+      --expect-snapshot <EXPECT_SNAPSHOT>
+          
+      --json
+          Emit versioned JSON instead of human-readable output
+      --path <PATHS>
+          Select an exact path in the Project's composed workspace
+      --into <INTO>
+          
+      --resume-read-only
+          Reuse an existing exact --resume-dir without writing to it
+      --transfer-byte-budget <TRANSFER_BYTE_BUDGET>
+          Admit this many transferred bytes instead of 2 GiB
+      --decode-byte-budget <DECODE_BYTE_BUDGET>
+          Limit decoded frame and directory work separately from transfer
+      --byte-budget <BYTE_BUDGET>
+          Limit checked typed body payload bytes, default 2 GiB
+      --object-budget <OBJECT_BUDGET>
+          
+      --metadata-budget <METADATA_BUDGET>
+          
   -h, --help
           Print help
 ```
@@ -669,80 +710,6 @@ Options:
           
       --resume-read-only
           Reuse an existing exact --resume-dir without writing to it
-  -h, --help
-          Print help
-```
-
-
-## `ravel remote s3 project-clone-component`
-
-```text
-Restore one exact Project component without fetching sibling objects
-
-Usage: ravel remote s3 --endpoint <ENDPOINT> --bucket <BUCKET> --prefix <PREFIX> project-clone-component [OPTIONS] --project <PROJECT> --component <COMPONENT> --into <INTO>
-
-Options:
-      --at <AT>
-          Directory from which to resolve repository and project context
-      --project <PROJECT>
-          
-      --branch <BRANCH>
-          [default: main]
-      --json
-          Emit versioned JSON instead of human-readable output
-      --component <COMPONENT>
-          
-      --expect-snapshot <EXPECT_SNAPSHOT>
-          Refuse before reading objects if the named Project ref has advanced
-      --into <INTO>
-          
-      --resume-read-only
-          Reuse an existing exact --resume-dir without writing to it
-      --byte-budget <BYTE_BUDGET>
-          Explicitly admit this many decoded Project object bytes
-      --packed
-          Stream the selected component into a verified packed native repository
-      --pack-target-bytes <PACK_TARGET_BYTES>
-          Soft per-pack stored-data target. One wider Blob may occupy a pack by itself
-      --resume-dir <RESUME_DIR>
-          Resume checked segmented parts in an independent private Unix directory
-      --resume-byte-budget <RESUME_BYTE_BUDGET>
-          Limit verified part cache storage; defaults to 512 MiB
-      --sparse-catalog
-          Read only paged catalog ranges needed by this component, not the whole bank
-      --bank <BANK>
-          Recover from this exact immutable bank without reading a remote ref
-  -h, --help
-          Print help
-```
-
-
-## `ravel remote s3 project-export-paths`
-
-```text
-Export selected paths from one exact published Project component
-
-Usage: ravel remote s3 --endpoint <ENDPOINT> --bucket <BUCKET> --prefix <PREFIX> project-export-paths [OPTIONS] --project <PROJECT> --component <COMPONENT> --select <PATHS> --into <INTO>
-
-Options:
-      --at <AT>
-          Directory from which to resolve repository and project context
-      --project <PROJECT>
-          
-      --branch <BRANCH>
-          [default: main]
-      --json
-          Emit versioned JSON instead of human-readable output
-      --component <COMPONENT>
-          
-      --select <PATHS>
-          
-      --expect-snapshot <EXPECT_SNAPSHOT>
-          Refuse before reading objects if the named Project ref has advanced
-      --resume-read-only
-          Reuse an existing exact --resume-dir without writing to it
-      --into <INTO>
-          
   -h, --help
           Print help
 ```

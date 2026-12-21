@@ -2,6 +2,80 @@
 
 [All `remote` reference sections](remote.md)
 
+## `ravel remote s3 project-clone-component`
+
+```text
+Restore one exact Project component without fetching sibling objects
+
+Usage: ravel remote s3 --endpoint <ENDPOINT> --bucket <BUCKET> --prefix <PREFIX> project-clone-component [OPTIONS] --project <PROJECT> --component <COMPONENT> --into <INTO>
+
+Options:
+      --at <AT>
+          Directory from which to resolve repository and project context
+      --project <PROJECT>
+          
+      --branch <BRANCH>
+          [default: main]
+      --json
+          Emit versioned JSON instead of human-readable output
+      --component <COMPONENT>
+          
+      --expect-snapshot <EXPECT_SNAPSHOT>
+          Refuse before reading objects if the named Project ref has advanced
+      --into <INTO>
+          
+      --resume-read-only
+          Reuse an existing exact --resume-dir without writing to it
+      --byte-budget <BYTE_BUDGET>
+          Explicitly admit this many decoded Project object bytes
+      --packed
+          Stream the selected component into a verified packed native repository
+      --pack-target-bytes <PACK_TARGET_BYTES>
+          Soft per-pack stored-data target. One wider Blob may occupy a pack by itself
+      --resume-dir <RESUME_DIR>
+          Resume checked segmented parts in an independent private Unix directory
+      --resume-byte-budget <RESUME_BYTE_BUDGET>
+          Limit verified part cache storage; defaults to 512 MiB
+      --sparse-catalog
+          Read only paged catalog ranges needed by this component, not the whole bank
+      --bank <BANK>
+          Recover from this exact immutable bank without reading a remote ref
+  -h, --help
+          Print help
+```
+
+
+## `ravel remote s3 project-export-paths`
+
+```text
+Export selected paths from one exact published Project component
+
+Usage: ravel remote s3 --endpoint <ENDPOINT> --bucket <BUCKET> --prefix <PREFIX> project-export-paths [OPTIONS] --project <PROJECT> --component <COMPONENT> --select <PATHS> --into <INTO>
+
+Options:
+      --at <AT>
+          Directory from which to resolve repository and project context
+      --project <PROJECT>
+          
+      --branch <BRANCH>
+          [default: main]
+      --json
+          Emit versioned JSON instead of human-readable output
+      --component <COMPONENT>
+          
+      --select <PATHS>
+          
+      --expect-snapshot <EXPECT_SNAPSHOT>
+          Refuse before reading objects if the named Project ref has advanced
+      --resume-read-only
+          Reuse an existing exact --resume-dir without writing to it
+      --into <INTO>
+          
+  -h, --help
+          Print help
+```
+
+
 ## `ravel remote s3 project-export-workspace`
 
 ```text
@@ -282,6 +356,7 @@ Commands:
   pin-backup-import-all     Verify and restore a whole offsite pin set without staging an encoded pack
   pin-backup-seed           Prepare a new portable read-only resume seed without recovering the archive
   pin-backup-inspect        Inspect one exact backup manifest and budget requirements without requesting any parts
+  project-archive-paths     Recover exact mounted paths from a framed offsite Project archive
   release-push              Publish an immutable verified static release archive
   release-inspect           Inspect an exact remote release descriptor without fetching source or output parts
   release-fetch             Recover a verified static release archive into a new directory
@@ -565,6 +640,46 @@ Options:
 ```
 
 
+## `ravel remote zeros3 project-archive-paths`
+
+```text
+Recover exact mounted paths from a framed offsite Project archive
+
+Usage: ravel remote zeros3 --program <PROGRAM> --endpoint <ENDPOINT> --bucket <BUCKET> --prefix <PREFIX> project-archive-paths [OPTIONS] --expect-project <EXPECT_PROJECT> --expect-snapshot <EXPECT_SNAPSHOT> --path <PATHS> --into <INTO> <ARCHIVE_NAME>
+
+Arguments:
+  <ARCHIVE_NAME>  A framed archive object under the prefix's archive-backups directory
+
+Options:
+      --at <AT>
+          Directory from which to resolve repository and project context
+      --expect-project <EXPECT_PROJECT>
+          
+      --expect-snapshot <EXPECT_SNAPSHOT>
+          
+      --json
+          Emit versioned JSON instead of human-readable output
+      --path <PATHS>
+          Select an exact path in the Project's composed workspace
+      --into <INTO>
+          
+      --transfer-byte-budget <TRANSFER_BYTE_BUDGET>
+          Admit this many transferred bytes instead of 2 GiB
+      --decode-byte-budget <DECODE_BYTE_BUDGET>
+          Limit decoded frame and directory work separately from transfer
+      --resume-read-only
+          Reuse an existing exact --resume-dir without writing to it
+      --byte-budget <BYTE_BUDGET>
+          Limit checked typed body payload bytes, default 2 GiB
+      --object-budget <OBJECT_BUDGET>
+          
+      --metadata-budget <METADATA_BUDGET>
+          
+  -h, --help
+          Print help
+```
+
+
 ## `ravel remote zeros3 release-push`
 
 ```text
@@ -620,120 +735,6 @@ Options:
           Emit versioned JSON instead of human-readable output
       --resume-read-only
           Reuse an existing exact --resume-dir without writing to it
-  -h, --help
-          Print help
-```
-
-
-## `ravel remote zeros3 release-fetch`
-
-```text
-Recover a verified static release archive into a new directory
-
-Usage: ravel remote zeros3 --program <PROGRAM> --endpoint <ENDPOINT> --bucket <BUCKET> --prefix <PREFIX> release-fetch [OPTIONS] --into <INTO> <ID>
-
-Arguments:
-  <ID>  
-
-Options:
-      --at <AT>
-          Directory from which to resolve repository and project context
-      --into <INTO>
-          
-      --artifact-budget <ARTIFACT_BUDGET>
-          Explicit logical artifact admission before requesting any payload
-      --json
-          Emit versioned JSON instead of human-readable output
-      --resume-dir <RESUME_DIR>
-          Keep independently verified parts in this private Unix directory
-      --resume-byte-budget <RESUME_BYTE_BUDGET>
-          Limit verified part cache storage; defaults to 512 MiB
-      --source-byte-budget <SOURCE_BYTE_BUDGET>
-          Admit this many decoded historical source object bytes (default: 2 GiB)
-      --resume-read-only
-          Reuse an existing exact --resume-dir without writing to it
-      --source-wire-budget <SOURCE_WIRE_BUDGET>
-          Admit this many encoded sealed source archive bytes (default: 3 GiB)
-      --source-object-budget <SOURCE_OBJECT_BUDGET>
-          Independently admit typed source objects across all pinned repositories
-      --transfer-byte-budget <TRANSFER_BYTE_BUDGET>
-          Bound S3 payload bytes independently of source and logical artifact admission
-      --packed-source
-          Verify the sealed source in private packed repositories, without changing the archive
-  -h, --help
-          Print help
-```
-
-
-## `ravel remote zeros3 release-fetch-source`
-
-```text
-Restore only the native Project source of an exact release, without fetching outputs
-
-Usage: ravel remote zeros3 --program <PROGRAM> --endpoint <ENDPOINT> --bucket <BUCKET> --prefix <PREFIX> release-fetch-source [OPTIONS] --into <INTO> <ID>
-
-Arguments:
-  <ID>  
-
-Options:
-      --at <AT>
-          Directory from which to resolve repository and project context
-      --into <INTO>
-          
-      --json
-          Emit versioned JSON instead of human-readable output
-      --packed-source
-          Restore native source using independent packed repositories
-      --resume-dir <RESUME_DIR>
-          
-      --resume-byte-budget <RESUME_BYTE_BUDGET>
-          
-      --transfer-byte-budget <TRANSFER_BYTE_BUDGET>
-          
-      --resume-read-only
-          Reuse an existing exact --resume-dir without writing to it
-      --source-byte-budget <SOURCE_BYTE_BUDGET>
-          Admit this many decoded historical source object bytes (default: 2 GiB)
-      --source-wire-budget <SOURCE_WIRE_BUDGET>
-          Admit this many encoded sealed source archive bytes (default: 3 GiB)
-      --source-object-budget <SOURCE_OBJECT_BUDGET>
-          Independently admit typed source objects across all pinned repositories
-  -h, --help
-          Print help
-```
-
-
-## `ravel remote zeros3 release-fetch-outputs`
-
-```text
-Recover exact selected release outputs without downloading their source capsule
-
-Usage: ravel remote zeros3 --program <PROGRAM> --endpoint <ENDPOINT> --bucket <BUCKET> --prefix <PREFIX> release-fetch-outputs [OPTIONS] --artifact <ARTIFACT> --into <INTO> <ID>
-
-Arguments:
-  <ID>  
-
-Options:
-      --artifact <ARTIFACT>
-          
-      --at <AT>
-          Directory from which to resolve repository and project context
-      --into <INTO>
-          
-      --json
-          Emit versioned JSON instead of human-readable output
-      --select <PATHS>
-          Recover only this exact output path; repeat for more
-      --artifact-budget <ARTIFACT_BUDGET>
-          Maximum logical bytes across the selected outputs
-      --resume-dir <RESUME_DIR>
-          Keep independently verified parts in this private Unix directory
-      --resume-byte-budget <RESUME_BYTE_BUDGET>
-          Limit verified part cache storage; defaults to 512 MiB
-      --resume-read-only
-          Reuse an existing exact --resume-dir without writing to it
-      --transfer-byte-budget <TRANSFER_BYTE_BUDGET>
-          Bound S3 payload bytes independently of source and logical artifact admission
   -h, --help
           Print help
 ```

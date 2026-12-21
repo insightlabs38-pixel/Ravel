@@ -2,6 +2,120 @@
 
 [All `remote` reference sections](remote.md)
 
+## `ravel remote zeros3 release-fetch`
+
+```text
+Recover a verified static release archive into a new directory
+
+Usage: ravel remote zeros3 --program <PROGRAM> --endpoint <ENDPOINT> --bucket <BUCKET> --prefix <PREFIX> release-fetch [OPTIONS] --into <INTO> <ID>
+
+Arguments:
+  <ID>  
+
+Options:
+      --at <AT>
+          Directory from which to resolve repository and project context
+      --into <INTO>
+          
+      --artifact-budget <ARTIFACT_BUDGET>
+          Explicit logical artifact admission before requesting any payload
+      --json
+          Emit versioned JSON instead of human-readable output
+      --resume-dir <RESUME_DIR>
+          Keep independently verified parts in this private Unix directory
+      --resume-byte-budget <RESUME_BYTE_BUDGET>
+          Limit verified part cache storage; defaults to 512 MiB
+      --source-byte-budget <SOURCE_BYTE_BUDGET>
+          Admit this many decoded historical source object bytes (default: 2 GiB)
+      --resume-read-only
+          Reuse an existing exact --resume-dir without writing to it
+      --source-wire-budget <SOURCE_WIRE_BUDGET>
+          Admit this many encoded sealed source archive bytes (default: 3 GiB)
+      --source-object-budget <SOURCE_OBJECT_BUDGET>
+          Independently admit typed source objects across all pinned repositories
+      --transfer-byte-budget <TRANSFER_BYTE_BUDGET>
+          Bound S3 payload bytes independently of source and logical artifact admission
+      --packed-source
+          Verify the sealed source in private packed repositories, without changing the archive
+  -h, --help
+          Print help
+```
+
+
+## `ravel remote zeros3 release-fetch-source`
+
+```text
+Restore only the native Project source of an exact release, without fetching outputs
+
+Usage: ravel remote zeros3 --program <PROGRAM> --endpoint <ENDPOINT> --bucket <BUCKET> --prefix <PREFIX> release-fetch-source [OPTIONS] --into <INTO> <ID>
+
+Arguments:
+  <ID>  
+
+Options:
+      --at <AT>
+          Directory from which to resolve repository and project context
+      --into <INTO>
+          
+      --json
+          Emit versioned JSON instead of human-readable output
+      --packed-source
+          Restore native source using independent packed repositories
+      --resume-dir <RESUME_DIR>
+          
+      --resume-byte-budget <RESUME_BYTE_BUDGET>
+          
+      --transfer-byte-budget <TRANSFER_BYTE_BUDGET>
+          
+      --resume-read-only
+          Reuse an existing exact --resume-dir without writing to it
+      --source-byte-budget <SOURCE_BYTE_BUDGET>
+          Admit this many decoded historical source object bytes (default: 2 GiB)
+      --source-wire-budget <SOURCE_WIRE_BUDGET>
+          Admit this many encoded sealed source archive bytes (default: 3 GiB)
+      --source-object-budget <SOURCE_OBJECT_BUDGET>
+          Independently admit typed source objects across all pinned repositories
+  -h, --help
+          Print help
+```
+
+
+## `ravel remote zeros3 release-fetch-outputs`
+
+```text
+Recover exact selected release outputs without downloading their source capsule
+
+Usage: ravel remote zeros3 --program <PROGRAM> --endpoint <ENDPOINT> --bucket <BUCKET> --prefix <PREFIX> release-fetch-outputs [OPTIONS] --artifact <ARTIFACT> --into <INTO> <ID>
+
+Arguments:
+  <ID>  
+
+Options:
+      --artifact <ARTIFACT>
+          
+      --at <AT>
+          Directory from which to resolve repository and project context
+      --into <INTO>
+          
+      --json
+          Emit versioned JSON instead of human-readable output
+      --select <PATHS>
+          Recover only this exact output path; repeat for more
+      --artifact-budget <ARTIFACT_BUDGET>
+          Maximum logical bytes across the selected outputs
+      --resume-dir <RESUME_DIR>
+          Keep independently verified parts in this private Unix directory
+      --resume-byte-budget <RESUME_BYTE_BUDGET>
+          Limit verified part cache storage; defaults to 512 MiB
+      --resume-read-only
+          Reuse an existing exact --resume-dir without writing to it
+      --transfer-byte-budget <TRANSFER_BYTE_BUDGET>
+          Bound S3 payload bytes independently of source and logical artifact admission
+  -h, --help
+          Print help
+```
+
+
 ## `ravel remote zeros3 artifact-push`
 
 ```text
@@ -688,163 +802,5 @@ Options:
           Explicit decoded byte budget for the filesystem object-bank transfer
   -h, --help
           Print help
-```
-
-
-## `ravel remote project-describe`
-
-```text
-Describe exact Project component pins without copying any object bodies
-
-Usage: ravel remote project-describe [OPTIONS] --project <PROJECT> <PATH>
-
-Arguments:
-  <PATH>  
-
-Options:
-      --at <AT>            Directory from which to resolve repository and project context
-      --project <PROJECT>  
-      --branch <BRANCH>    [default: main]
-      --json               Emit versioned JSON instead of human-readable output
-  -h, --help               Print help
-```
-
-
-## `ravel remote project-clone-component`
-
-```text
-Restore one exact published component without transferring its siblings
-
-Usage: ravel remote project-clone-component [OPTIONS] --project <PROJECT> --component <COMPONENT> --into <INTO> <PATH>
-
-Arguments:
-  <PATH>  
-
-Options:
-      --at <AT>
-          Directory from which to resolve repository and project context
-      --project <PROJECT>
-          
-      --branch <BRANCH>
-          [default: main]
-      --json
-          Emit versioned JSON instead of human-readable output
-      --component <COMPONENT>
-          
-      --expect-snapshot <EXPECT_SNAPSHOT>
-          Refuse before reading objects if the named Project ref has advanced
-      --into <INTO>
-          
-      --packed
-          Store this exact history in an independent packed native pool
-      --byte-budget <BYTE_BUDGET>
-          Admit this many decoded bytes for the selected component closure
-  -h, --help
-          Print help
-```
-
-
-## `ravel remote project-export-paths`
-
-```text
-Export selected paths from one exact published Project component
-
-Usage: ravel remote project-export-paths [OPTIONS] --project <PROJECT> --component <COMPONENT> --select <PATHS> --into <INTO> <PATH>
-
-Arguments:
-  <PATH>  
-
-Options:
-      --at <AT>
-          Directory from which to resolve repository and project context
-      --project <PROJECT>
-          
-      --branch <BRANCH>
-          [default: main]
-      --json
-          Emit versioned JSON instead of human-readable output
-      --component <COMPONENT>
-          
-      --select <PATHS>
-          
-      --expect-snapshot <EXPECT_SNAPSHOT>
-          Refuse before reading objects if the named Project ref has advanced
-      --into <INTO>
-          
-  -h, --help
-          Print help
-```
-
-
-## `ravel remote project-export-workspace`
-
-```text
-Export exact components or composed paths into one fresh plain workspace
-
-Usage: ravel remote project-export-workspace [OPTIONS] --project <PROJECT> --into <INTO> <PATH>
-
-Arguments:
-  <PATH>  
-
-Options:
-      --at <AT>
-          Directory from which to resolve repository and project context
-      --project <PROJECT>
-          
-      --branch <BRANCH>
-          [default: main]
-      --json
-          Emit versioned JSON instead of human-readable output
-      --component <COMPONENTS>
-          
-      --select <PATHS>
-          Exact mount or path under a mount; repeat to select several paths
-      --include-dependencies
-          
-      --expect-snapshot <EXPECT_SNAPSHOT>
-          
-      --into <INTO>
-          
-  -h, --help
-          Print help
-```
-
-
-## `ravel remote project-refs`
-
-```text
-List the named refs for one Project on a filesystem remote
-
-Usage: ravel remote project-refs [OPTIONS] --project <PROJECT> <PATH>
-
-Arguments:
-  <PATH>  
-
-Options:
-      --at <AT>            Directory from which to resolve repository and project context
-      --project <PROJECT>  
-      --json               Emit versioned JSON instead of human-readable output
-  -h, --help               Print help
-```
-
-
-## `ravel remote push`
-
-```text
-Publish a fast-forward at the expected ref (omit --expect for a new ref)
-
-Usage: ravel remote push [OPTIONS] <PATH>
-
-Arguments:
-  <PATH>  
-
-Options:
-      --at <AT>                    Directory from which to resolve repository and project context
-      --from <FROM>                [default: @]
-      --branch <BRANCH>            [default: main]
-      --json                       Emit versioned JSON instead of human-readable output
-      --expect <EXPECT>            
-      --byte-budget <BYTE_BUDGET>  Admit this many decoded filesystem transfer bytes instead of 2 GiB
-  -h, --help                       Print help
 ```
 

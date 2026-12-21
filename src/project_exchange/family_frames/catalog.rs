@@ -1,9 +1,9 @@
 //! Bounded ordered catalog. It maps exact owner/object identities to transport
 //! extents and is never sufficient evidence for a pin or object body.
-use super::extent::{Extent, ReadBudget, decode_extent};
+use super::extent::{Extent, ReadBudget, SectionSource, decode_extent};
 use crate::{format::Kind, object::ObjectId};
 use std::{
-    io::{self, Cursor, Read, Seek, Write},
+    io::{self, Cursor, Read, Write},
     ops::Range,
 };
 use uuid::Uuid;
@@ -140,7 +140,7 @@ impl Catalog {
 
     pub(super) fn inventory(
         &mut self,
-        file: &mut (impl Read + Seek),
+        file: &mut impl SectionSource,
         budget: &mut ReadBudget,
         max_rows: usize,
     ) -> io::Result<Vec<(Uuid, ObjectId, Location)>> {
@@ -163,7 +163,7 @@ impl Catalog {
 
     fn open_page(
         &mut self,
-        file: &mut (impl Read + Seek),
+        file: &mut impl SectionSource,
         budget: &mut ReadBudget,
         number: usize,
     ) -> io::Result<&[(Key, Location)]> {
@@ -180,7 +180,7 @@ impl Catalog {
 
     pub(super) fn locate(
         &mut self,
-        file: &mut (impl Read + Seek),
+        file: &mut impl SectionSource,
         budget: &mut ReadBudget,
         owner: Uuid,
         id: ObjectId,

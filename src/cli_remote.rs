@@ -1019,6 +1019,35 @@ struct S3BlobRangeArgs {
 }
 
 #[cfg(feature = "s3")]
+#[derive(clap::Args)]
+struct S3ProjectArchivePathsArgs {
+    /// A framed archive object under the prefix's archive-backups directory.
+    archive_name: String,
+    #[arg(long)]
+    expect_project: uuid::Uuid,
+    #[arg(long)]
+    expect_snapshot: ObjectId,
+    /// Select an exact path in the Project's composed workspace.
+    #[arg(long = "path", required = true)]
+    paths: Vec<ravel::path::RepoPath>,
+    #[arg(long)]
+    into: PathBuf,
+    /// Admit this many transferred bytes instead of 2 GiB.
+    #[arg(long)]
+    transfer_byte_budget: Option<u64>,
+    /// Limit decoded frame and directory work separately from transfer.
+    #[arg(long)]
+    decode_byte_budget: Option<u64>,
+    /// Limit checked typed body payload bytes, default 2 GiB.
+    #[arg(long)]
+    byte_budget: Option<u64>,
+    #[arg(long)]
+    object_budget: Option<usize>,
+    #[arg(long)]
+    metadata_budget: Option<u64>,
+}
+
+#[cfg(feature = "s3")]
 #[derive(Subcommand)]
 enum S3Command {
     /// Use a disposable object to diagnose conditional write compatibility; publish nothing.
@@ -1043,6 +1072,8 @@ enum S3Command {
     PinBackupSeed(S3PinBackupSeedArgs),
     /// Inspect one exact backup manifest and budget requirements without requesting any parts.
     PinBackupInspect(S3PinBackupInspectArgs),
+    /// Recover exact mounted paths from a framed offsite Project archive.
+    ProjectArchivePaths(S3ProjectArchivePathsArgs),
     /// Publish an immutable verified static release archive.
     ReleasePush(S3ReleasePushArgs),
     /// Inspect an exact remote release descriptor without fetching source or output parts.
@@ -1377,6 +1408,24 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
         bucket: &args.bucket,
         prefix: &args.prefix,
     };
+    if let S3Command::ProjectArchivePaths(args) = &args.command {
+        let proof = S3Remote::recover_project_archive_paths(
+            &config,
+            &args.archive_name,
+            &args.into,
+            ravel::project_exchange::ArchiveWorkspaceSelection {
+                project: args.expect_project,
+                snapshot: args.expect_snapshot,
+                paths: &args.paths,
+                byte_budget: args.byte_budget,
+                object_budget: args.object_budget,
+                decode_byte_budget: args.decode_byte_budget,
+                metadata_budget: args.metadata_budget,
+            },
+            args.transfer_byte_budget,
+        )?;
+        return Ok(json!({"schema":1, "project_archive_projection":proof}));
+    }
     if let S3Command::ProbeConditionalWrites = args.command {
         let observation = S3Remote::probe_conditional_writes(&config)?;
         return Ok(json!({"schema":1, "conditional_write_probe":observation}));
@@ -1444,7 +1493,9 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
         .with_resume_byte_budget(resume_budget)
         .with_read_only_resume(args.resume_read_only);
     Ok(match &args.command {
-        S3Command::Init { .. } | S3Command::ProbeConditionalWrites => unreachable!(),
+        S3Command::Init { .. }
+        | S3Command::ProbeConditionalWrites
+        | S3Command::ProjectArchivePaths(_) => unreachable!(),
         S3Command::PinBackupPush(args) => {
             json!({"schema":1,"pin_backup_transfer":remote.push_pin_backup(
                 &args.backup, args.expect, args.admission.artifact_budget,

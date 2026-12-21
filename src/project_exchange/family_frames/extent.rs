@@ -1,6 +1,50 @@
 //! Standard, independently compressed archive extents. This layer bounds
 //! physical I/O and decoded bytes, but grants no authority over object IDs.
-use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::{
+    fs::File,
+    io::{self, BufRead, BufReader, Cursor, Read, Seek, SeekFrom, Take, Write},
+    ops::Range,
+};
+
+/// Supply precisely one bounded stored section, without reading unrelated
+/// bodies. Implementations must validate their own transport boundaries.
+pub(crate) trait SectionSource {
+    type Body<'a>: Read
+    where
+        Self: 'a;
+
+    fn length(&self) -> io::Result<u64>;
+    fn section(&mut self, range: Range<u64>) -> io::Result<Self::Body<'_>>;
+}
+
+impl SectionSource for File {
+    type Body<'a> = Take<&'a mut Self>;
+
+    fn length(&self) -> io::Result<u64> {
+        Ok(self.metadata()?.len())
+    }
+
+    fn section(&mut self, range: Range<u64>) -> io::Result<Self::Body<'_>> {
+        self.seek(SeekFrom::Start(range.start))?;
+        Ok(self.take(range.end - range.start))
+    }
+}
+
+impl<T: AsRef<[u8]>> SectionSource for Cursor<T> {
+    type Body<'a>
+        = Take<&'a mut Self>
+    where
+        T: 'a;
+
+    fn length(&self) -> io::Result<u64> {
+        Ok(self.get_ref().as_ref().len() as u64)
+    }
+
+    fn section(&mut self, range: Range<u64>) -> io::Result<Self::Body<'_>> {
+        self.seek(SeekFrom::Start(range.start))?;
+        Ok(self.take(range.end - range.start))
+    }
+}
 
 const WINDOW_LOG: u32 = 23;
 const ENCODING_SLACK: u64 = 256 << 10;
@@ -60,7 +104,7 @@ impl ReadBudget {
 /// Read precisely one bounded standard Zstd frame. The output is private
 /// provisional data until this function and the caller's typed checks succeed.
 pub(super) fn decode_extent(
-    archive: &mut (impl Read + Seek),
+    archive: &mut impl SectionSource,
     output: &mut impl Write,
     extent: Extent,
     region: std::ops::Range<u64>,
@@ -68,8 +112,8 @@ pub(super) fn decode_extent(
 ) -> io::Result<()> {
     extent.check(region.start, region.end)?;
     budget.charge(extent)?;
-    archive.seek(SeekFrom::Start(extent.offset))?;
-    let stored = archive.take(extent.encoded);
+    let mut body = archive.section(extent.offset..extent.offset + extent.encoded)?;
+    let stored = (&mut body).take(extent.encoded);
     let mut decoder =
         zstd::stream::read::Decoder::with_buffer(BufReader::new(stored))?.single_frame();
     decoder.window_log_max(WINDOW_LOG)?;
@@ -78,7 +122,10 @@ pub(super) fn decode_extent(
         return Err(bad("family frame decoded length does not match its extent"));
     }
     let mut stored = decoder.finish();
-    if !stored.fill_buf()?.is_empty() || stored.get_ref().limit() != 0 {
+    if !stored.fill_buf()?.is_empty()
+        || stored.get_ref().limit() != 0
+        || stored.get_mut().get_mut().read(&mut [0])? != 0
+    {
         return Err(bad(
             "family frame did not consume exactly one encoded extent",
         ));

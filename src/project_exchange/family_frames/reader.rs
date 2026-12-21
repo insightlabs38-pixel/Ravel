@@ -2,7 +2,7 @@
 //! which typed objects are required and apply native identity verification.
 use super::{
     catalog::{Catalog, Location},
-    extent::{Extent, ReadBudget, decode_extent},
+    extent::{Extent, ReadBudget, SectionSource, decode_extent},
 };
 use crate::{format::Kind, object::ObjectId};
 use std::{
@@ -17,8 +17,8 @@ pub(super) const MAGIC: &[u8] = b"RAVEL-PROJECT-FAMILY\x01";
 const TRAILER: usize = 24;
 const MEMORY_FRAME: u64 = 4 << 20;
 
-pub(super) struct Reader {
-    source: File,
+pub(super) struct Reader<S = File> {
+    source: S,
     pub(super) catalog: Catalog,
     region: Range<u64>,
     limits: ReadBudget,
@@ -42,23 +42,28 @@ pub(super) struct Admission {
     pub(super) directory: u64,
 }
 
-impl Reader {
-    pub(super) fn open(mut file: File, scratch: &Path, admission: Admission) -> io::Result<Self> {
+impl<S: SectionSource> Reader<S> {
+    pub(super) fn open(mut file: S, scratch: &Path, admission: Admission) -> io::Result<Self> {
         let mut marker = [0; MAGIC.len()];
-        file.read_exact(&mut marker)?;
+        let len = file.length()?;
+        if len < (MAGIC.len() + TRAILER) as u64 {
+            return Err(bad("family archive has no complete trailer"));
+        }
+        read_range(&mut file, 0..MAGIC.len() as u64, &mut marker)?;
         if marker != MAGIC {
             return Err(bad("unsupported Project family archive"));
         }
-        let len = file.metadata()?.len();
         let trailer = len
             .checked_sub(TRAILER as u64)
             .filter(|&n| n > MAGIC.len() as u64)
             .ok_or_else(|| bad("family archive has no complete trailer"))?;
-        file.seek(SeekFrom::Start(trailer))?;
+        let mut footer = [0; TRAILER];
+        read_range(&mut file, trailer..len, &mut footer)?;
+        let mut footer = Cursor::new(footer);
         let directory = Extent {
-            offset: read_u64(&mut file)?,
-            encoded: read_u64(&mut file)?,
-            decoded: read_u64(&mut file)?,
+            offset: read_u64(&mut footer)?,
+            encoded: read_u64(&mut footer)?,
+            decoded: read_u64(&mut footer)?,
         };
         let min = MAGIC.len() as u64;
         directory.check(min, trailer)?;
@@ -223,6 +228,19 @@ fn read_typed<T>(
         return Err(bad("selected archive record body was not consumed"));
     }
     Ok(result)
+}
+
+fn read_range(
+    source: &mut impl SectionSource,
+    range: Range<u64>,
+    out: &mut [u8],
+) -> io::Result<()> {
+    let mut body = source.section(range)?;
+    body.read_exact(out)?;
+    if body.read(&mut [0])? != 0 {
+        return Err(bad("family archive control range is longer than expected"));
+    }
+    Ok(())
 }
 
 fn read_u64(from: &mut impl Read) -> io::Result<u64> {

@@ -2,6 +2,164 @@
 
 [All `remote` reference sections](remote.md)
 
+## `ravel remote project-describe`
+
+```text
+Describe exact Project component pins without copying any object bodies
+
+Usage: ravel remote project-describe [OPTIONS] --project <PROJECT> <PATH>
+
+Arguments:
+  <PATH>  
+
+Options:
+      --at <AT>            Directory from which to resolve repository and project context
+      --project <PROJECT>  
+      --branch <BRANCH>    [default: main]
+      --json               Emit versioned JSON instead of human-readable output
+  -h, --help               Print help
+```
+
+
+## `ravel remote project-clone-component`
+
+```text
+Restore one exact published component without transferring its siblings
+
+Usage: ravel remote project-clone-component [OPTIONS] --project <PROJECT> --component <COMPONENT> --into <INTO> <PATH>
+
+Arguments:
+  <PATH>  
+
+Options:
+      --at <AT>
+          Directory from which to resolve repository and project context
+      --project <PROJECT>
+          
+      --branch <BRANCH>
+          [default: main]
+      --json
+          Emit versioned JSON instead of human-readable output
+      --component <COMPONENT>
+          
+      --expect-snapshot <EXPECT_SNAPSHOT>
+          Refuse before reading objects if the named Project ref has advanced
+      --into <INTO>
+          
+      --packed
+          Store this exact history in an independent packed native pool
+      --byte-budget <BYTE_BUDGET>
+          Admit this many decoded bytes for the selected component closure
+  -h, --help
+          Print help
+```
+
+
+## `ravel remote project-export-paths`
+
+```text
+Export selected paths from one exact published Project component
+
+Usage: ravel remote project-export-paths [OPTIONS] --project <PROJECT> --component <COMPONENT> --select <PATHS> --into <INTO> <PATH>
+
+Arguments:
+  <PATH>  
+
+Options:
+      --at <AT>
+          Directory from which to resolve repository and project context
+      --project <PROJECT>
+          
+      --branch <BRANCH>
+          [default: main]
+      --json
+          Emit versioned JSON instead of human-readable output
+      --component <COMPONENT>
+          
+      --select <PATHS>
+          
+      --expect-snapshot <EXPECT_SNAPSHOT>
+          Refuse before reading objects if the named Project ref has advanced
+      --into <INTO>
+          
+  -h, --help
+          Print help
+```
+
+
+## `ravel remote project-export-workspace`
+
+```text
+Export exact components or composed paths into one fresh plain workspace
+
+Usage: ravel remote project-export-workspace [OPTIONS] --project <PROJECT> --into <INTO> <PATH>
+
+Arguments:
+  <PATH>  
+
+Options:
+      --at <AT>
+          Directory from which to resolve repository and project context
+      --project <PROJECT>
+          
+      --branch <BRANCH>
+          [default: main]
+      --json
+          Emit versioned JSON instead of human-readable output
+      --component <COMPONENTS>
+          
+      --select <PATHS>
+          Exact mount or path under a mount; repeat to select several paths
+      --include-dependencies
+          
+      --expect-snapshot <EXPECT_SNAPSHOT>
+          
+      --into <INTO>
+          
+  -h, --help
+          Print help
+```
+
+
+## `ravel remote project-refs`
+
+```text
+List the named refs for one Project on a filesystem remote
+
+Usage: ravel remote project-refs [OPTIONS] --project <PROJECT> <PATH>
+
+Arguments:
+  <PATH>  
+
+Options:
+      --at <AT>            Directory from which to resolve repository and project context
+      --project <PROJECT>  
+      --json               Emit versioned JSON instead of human-readable output
+  -h, --help               Print help
+```
+
+
+## `ravel remote push`
+
+```text
+Publish a fast-forward at the expected ref (omit --expect for a new ref)
+
+Usage: ravel remote push [OPTIONS] <PATH>
+
+Arguments:
+  <PATH>  
+
+Options:
+      --at <AT>                    Directory from which to resolve repository and project context
+      --from <FROM>                [default: @]
+      --branch <BRANCH>            [default: main]
+      --json                       Emit versioned JSON instead of human-readable output
+      --expect <EXPECT>            
+      --byte-budget <BYTE_BUDGET>  Admit this many decoded filesystem transfer bytes instead of 2 GiB
+  -h, --help                       Print help
+```
+
+
 ## `ravel remote fetch`
 
 ```text

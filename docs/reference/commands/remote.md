@@ -38,6 +38,6 @@ Options:
 ```
 
 - [Part 1: `ravel remote s3` onward](remote-1.md)
-- [Part 2: `ravel remote s3 project-export-workspace` onward](remote-2.md)
-- [Part 3: `ravel remote zeros3 artifact-push` onward](remote-3.md)
-- [Part 4: `ravel remote fetch` onward](remote-4.md)
+- [Part 2: `ravel remote s3 project-clone-component` onward](remote-2.md)
+- [Part 3: `ravel remote zeros3 release-fetch` onward](remote-3.md)
+- [Part 4: `ravel remote project-describe` onward](remote-4.md)

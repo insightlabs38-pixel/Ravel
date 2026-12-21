@@ -21,6 +21,8 @@ p.add_argument("--process-cut", action="store_true", help="Watch private staging
 p.add_argument("--expect-automatic", choices=["raw", "compact", "family_framed"],
                help="also check the ordinary default archive's exact representation and restore")
 p.add_argument("--paired-writes", action="store_true", help="also reverse the compact/automatic write order once")
+p.add_argument("--offsite", action="store_true",
+               help="also recover through the disposable loopback S3 test bucket")
 args = p.parse_args()
 ravel = args.ravel.resolve(strict=True)
 
@@ -195,6 +197,50 @@ with tempfile.TemporaryDirectory(prefix="ravel-native-frames-") as t:
     call(root, "project", "recover-bundle-paths", selected_archive, "--into", refused, *select, *budget,
          "--decode-byte-budget", str(actual))
     assert {x: digest(refused / x) for x in expected} == expected
+    offsite = None
+    if args.offsite:
+        from urllib.parse import urlsplit
+        endpoint = os.environ["RAVEL_S3_TEST_ENDPOINT"]
+        bucket = os.environ["RAVEL_S3_TEST_BUCKET"]
+        url = urlsplit(endpoint)
+        assert url.scheme == "http" and url.hostname == "127.0.0.1" and url.port
+        assert not url.path and not url.query and not url.fragment and not url.username
+        assert bucket == "ravel-fixture"
+        prefix = "frame-selected-offsite"
+        filename = "ordinary.ravel"
+        target = f"{endpoint}/{bucket}/{prefix}/archive-backups/{filename}"
+        secret = os.environ["AWS_SECRET_ACCESS_KEY"]
+        access = os.environ["AWS_ACCESS_KEY_ID"]
+        subprocess.run(["curl", "--fail", "--silent", "--show-error", "--max-time", "90",
+                        "--aws-sigv4", "aws:amz:us-east-1:s3", "--user", f"{access}:{secret}",
+                        "--upload-file", selected_archive, target],
+                       check=True, stdout=subprocess.DEVNULL, timeout=100)
+        # Remove the local archive before exercising the remote reader.
+        selected_archive.rename(unavailable / selected_archive.name)
+        remote = ("remote", "s3", "--endpoint", endpoint, "--bucket", bucket, "--prefix", prefix,
+                  "project-archive-paths", filename)
+        recovered = root / "offsite-selected"
+        start = time.monotonic()
+        report = call(root, *remote, "--into", recovered, *select, *budget)["project_archive_projection"]
+        seconds = time.monotonic() - start
+        fetched = report["fetched_range_bytes"]
+        assert fetched == proof["family_frame_work"]["encoded_bytes"]
+        assert fetched < report["archive_bytes"] and report["range_requests"] >= 3
+        assert not report["selection"]["full_archive_verified"]
+        assert {x: digest(recovered / x) for x in expected} == expected
+        denied = root / "offsite-short"
+        error = call(root, *remote, "--into", denied, *select, *budget,
+                     "--transfer-byte-budget", str(fetched - 1), ok=False)
+        assert "transfer budget" in error and not denied.exists()
+        recovered_exact_budget = root / "offsite-exact-budget"
+        call(root, *remote, "--into", recovered_exact_budget, *select, *budget,
+             "--transfer-byte-budget", str(fetched))
+        assert {x: digest(recovered_exact_budget / x) for x in expected} == expected
+        offsite = {"archive_bytes": report["archive_bytes"], "fetched_range_bytes": fetched,
+                   "range_requests": report["range_requests"], "seconds": seconds,
+                   "exact_project_snapshot": snapshot, "bytes_match_independent_git": True,
+                   "exact_transfer_budget_and_one_byte_short": True,
+                   "local_archive_unavailable": not selected_archive.exists()}
     print(json.dumps({
         "native_sha256": initial,
         "framed_sha256": original_frame,
@@ -207,7 +253,8 @@ with tempfile.TemporaryDirectory(prefix="ravel-native-frames-") as t:
         "selected_from_ordinary_archive": selected_archive == automatic,
         "large_revision_hashes": [digest(path) for path in args.large or []],
         "compact_bytes": compact.stat().st_size,
-        "framed_bytes": framed.stat().st_size,
+        "framed_bytes": (framed if framed.exists() else unavailable / framed.name).stat().st_size,
+        "offsite": offsite,
         "full_native_stream_byte_identical": True,
         "owner_repositories_unavailable": True,
         "no_clobber_and_budget_refusals": True,

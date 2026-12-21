@@ -12,12 +12,13 @@ Keep storage representation research separate from logical identity. Compare imm
   separately proven structural anchors instead of enabling transport-
   independent text heuristics. [Replayable result](../research/vcs/EXACT_ALIGNMENT_HOLD.md).
 
-- **Offsite family-framed archive projection.** The local explicit profile
-  reconstructs exact native bytes and verifies selected files by typed ID.
-  Preserve the ordinary compact format. A remote version must validate
-  ranged directory/frame reads with an independently pinned archive and
-  fail closed on short or replaced extents. Measure cold directory and
-  mixed binary working sets through real providers before adding it.
+- **Offsite indexed archives beyond selected reads.** Checked selected
+  reads from an existing S3 object now bind one provider entity and
+  independently pinned native evidence. RustFS and Garage readings
+  avoided downloading the full archive; [exact workloads and controls](../research/exchange/PROJECT_ARCHIVE_OFFSITE_PROJECTION.json).
+  A native write/publication path and whole remote verification are
+  separate questions. Qualify immutable admission, interrupted uploads,
+  recovery, and provider-specific semantics before exposing them.
 
 - **Tree enumeration locality.** Decoded-tree caching within one merge correctly preserved independent mount depth and path checks. First-touch admission helped shared histories (36.1 to 28.3 ms) but retained 4.19 MB on the disjoint control and won only one of eight disjoint comparisons. Two-touch admission avoided retained decoded rows on disjoint input but still did not establish a non-regression. No default was enabled. Revisit with a cheap verified structural-overlap gate and real multi-repository ancestry traces.
 - **General shared-pool collection.** Guarded pools now compact exact duplicates, release backed-up explicit loose cohorts, and rewrite mixed packs with a caller-provided verified survivor subset. Neither an advisory census nor unguarded owners confer deletion authority. Future unified collection must fence every supported reader and writer, retain complete typed roots and recover through interrupted route changes; automatic selection and online in-place moves stay deferred.

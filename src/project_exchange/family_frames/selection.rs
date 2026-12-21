@@ -2,6 +2,7 @@
 //! record bodies; unrequested frames and the raw footer are not whole-verified.
 use super::{
     commands::{DEFAULT_DIRECTORY, FamilyFrameBudget, parent},
+    extent::SectionSource,
     reader::{MAGIC, Reader},
 };
 use crate::{
@@ -45,16 +46,16 @@ pub(in crate::project_exchange) fn is_family(file: &mut File) -> io::Result<bool
     Ok(read == marker.len() && marker == MAGIC)
 }
 
-struct Selected {
-    inner: Reader,
+struct Selected<S> {
+    inner: Reader<S>,
     body_budget: u64,
     verified: u64,
     typed_reads: usize,
 }
 
-impl Selected {
+impl<S: SectionSource> Selected<S> {
     fn open(
-        file: File,
+        file: S,
         into: &Path,
         byte_budget: Option<u64>,
         objects: Option<usize>,
@@ -140,7 +141,7 @@ impl Selected {
 }
 
 pub(in crate::project_exchange) fn recover(
-    input: File,
+    input: impl SectionSource,
     into: &Path,
     req: ArchivePathSelection<'_>,
 ) -> io::Result<ProjectArchivePathExport> {
@@ -175,8 +176,8 @@ pub(in crate::project_exchange) fn recover(
     })
 }
 
-pub(in crate::project_exchange) fn recover_workspace(
-    input: File,
+pub(crate) fn recover_workspace(
+    input: impl SectionSource,
     into: &Path,
     req: ArchiveWorkspaceSelection<'_>,
 ) -> io::Result<ArchiveWorkspacePathExport> {

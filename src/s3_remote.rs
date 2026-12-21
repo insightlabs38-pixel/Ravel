@@ -26,6 +26,8 @@ mod release;
 pub use crate::artifacts::ArtifactProjection;
 pub use artifact::ArtifactTransfer;
 pub use release::{ReleaseTransfer, RemoteReleaseAdmission};
+mod project_archive;
+pub use project_archive::RemoteProjectArchiveProjection;
 mod project_bank;
 pub use project_bank::{
     PackedProjectProgress, S3ComponentCloneOptions, S3PackedProjectOptions, S3PinnedProjectBank,

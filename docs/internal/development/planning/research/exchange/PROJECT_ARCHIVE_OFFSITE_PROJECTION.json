@@ -1,0 +1,68 @@
+{
+  "scope": "Two isolated loopback S3-compatible providers; selected native paths only, no whole-archive authority.",
+  "protocol": "Conditional exact byte ranges on one observed provider entity; independently pinned Project and Snapshot, typed selected native bodies, and atomic fresh output.",
+  "driver": "scripts/project-native-family-archive-holdout.py --offsite",
+  "other_environment": "SeaweedFS fixture could not start because the cloud sandbox refused its Unix socket. It was not tested.",
+  "providers": {
+    "rustfs": {
+      "binary_sha256": "18b437f1077f0053eb45df4774da7a9158c5f62496a85df987d8f79a8d5e1174",
+      "owner_repositories_unavailable": true,
+      "selected_from_ordinary_archive": true,
+      "pins": {
+        "compression": "7e623fbf6d6f837afd247b7f2836d95edcacabd8",
+        "search": "3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f"
+      },
+      "original_bytes": 376979569,
+      "offsite": {
+        "archive_bytes": 15295425,
+        "bytes_match_independent_git": true,
+        "exact_project_snapshot": "64602bb2803d2a434895fd7803925722a4cfaaf3e773c517c205bc76d8336010",
+        "exact_transfer_budget_and_one_byte_short": true,
+        "fetched_range_bytes": 2753596,
+        "local_archive_unavailable": true,
+        "range_requests": 22,
+        "seconds": 0.13140201100031845
+      },
+      "selected": {
+        "decoded_bytes": 31462590,
+        "encoded_bytes": 2753596,
+        "files": {
+          "compression/README.md": "8275f7f742dfd37440de41f4453b6d04284b1db0742b4293ed11433422ea63bc",
+          "compression/zlib.h.in": "639198e1ccda2d6de042ab1bc8c0e72bfa19b4c84c01d82a9e149abc55d9254a",
+          "search/README.md": "d447f5df7240510e16d4c2d539bcc1d4c74441a33fd0fd2f6d9704691ee31264",
+          "search/crates/core/main.rs": "43baa8c1e851e262a9ea692a96bf8c9289d6df905010aa7a967e490b99d42b95"
+        }
+      },
+      "version": "1.1.0"
+    },
+    "garage": {
+      "binary_sha256": "18b437f1077f0053eb45df4774da7a9158c5f62496a85df987d8f79a8d5e1174",
+      "owner_repositories_unavailable": true,
+      "selected_from_ordinary_archive": false,
+      "pins": {
+        "compression": "da607da739fa6047df13e66a2af6b8bec7c2a498",
+        "image": "ffb2d2cb74a1de60819b21b939f7209aa53e91c1"
+      },
+      "original_bytes": 89146798,
+      "offsite": {
+        "archive_bytes": 4194259,
+        "bytes_match_independent_git": true,
+        "exact_project_snapshot": "29e2b4e8160b03784ce654689f08640490e26f73a8628b3ebfa678bf7ba39fdd",
+        "exact_transfer_budget_and_one_byte_short": true,
+        "fetched_range_bytes": 900428,
+        "local_archive_unavailable": true,
+        "range_requests": 14,
+        "seconds": 0.6147792050032876
+      },
+      "selected": {
+        "decoded_bytes": 14547999,
+        "encoded_bytes": 900428,
+        "files": {
+          "compression/README": "4026d921213bb2e311d8d42b44ef53361c102d5d45ae32f93f8e52eaee8d068f",
+          "image/qoi.h": "7de6fca1a285b1c20d38f2723dec8b774eb9f144edb9710800a95feeea09375a"
+        }
+      },
+      "version": "2.6.0"
+    }
+  }
+}

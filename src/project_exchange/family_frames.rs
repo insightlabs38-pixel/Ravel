@@ -12,12 +12,15 @@ pub use commands::{
 };
 pub(super) use compatible::{inspect_prefix, open_native};
 mod extent;
+#[cfg(feature = "s3")]
+pub(crate) use extent::SectionSource;
 mod plan;
 mod reader;
 mod rebuild;
 mod selection;
 pub use selection::FamilyFrameWork;
-pub(super) use selection::{is_family, recover, recover_workspace};
+pub(crate) use selection::recover_workspace;
+pub(super) use selection::{is_family, recover};
 mod writer;
 
 #[cfg(test)]
