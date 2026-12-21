@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
 """Exercise exact native lock/recovery cases repeatedly; no failed run is retried."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import subprocess
+import tempfile
+import sys
+from threading import Barrier
 
 CASES = {
     "project": "simultaneous_project_membership_changes_are_serialized_without_loss",
@@ -32,12 +36,83 @@ def binaries(root):
     return result
 
 
+def cli(binary, *argv):
+    result = subprocess.run([binary, "--json", *argv],
+                            capture_output=True, text=True, timeout=15)
+    if result.returncode:
+        raise RuntimeError(f"{argv}: exit {result.returncode}: {result.stderr.strip()}")
+    return json.loads(result.stdout)
+
+
+def independent_processes(binary, rounds):
+    """Cold Project opens followed by concurrent commits and identity reads."""
+    failures = []
+    for i in range(1, rounds + 1):
+        with tempfile.TemporaryDirectory(prefix="ravel-native-process-contention-") as temp:
+            root = Path(temp)
+            project = root / "project"
+            project.mkdir()
+            cli(binary, "--at", project, "project", "init", "parallel")
+            components = {}
+            for j in range(4):
+                name = f"owner{j}"
+                path = root / name
+                path.mkdir()
+                cli(binary, "--at", path, "init")
+                components[name] = path
+            barrier = Barrier(len(components) + 2)
+
+            def writer(name, path):
+                barrier.wait(timeout=10)
+                cli(binary, "--at", project, "project", "component", "add", name,
+                    "--repo", path, "--mount", name)
+
+            def reader():
+                barrier.wait(timeout=10)
+                shown = cli(binary, "--at", project, "project", "show")
+                names = [c["name"] for c in shown["manifest"].get("components", [])]
+                if len(set(names)) != len(names) or not set(names).issubset(components):
+                    raise ValueError(f"reader saw invalid membership: {names}")
+
+            with ThreadPoolExecutor(max_workers=len(components) + 2) as pool:
+                tasks = [pool.submit(writer, name, path) for name, path in components.items()]
+                tasks.extend(pool.submit(reader) for _ in range(2))
+                for task in tasks:
+                    try:
+                        task.result()
+                    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+                        failures.append((i, str(error)))
+            shown = cli(binary, "--at", project, "project", "show")
+            names = [c["name"] for c in shown["manifest"].get("components", [])]
+            if sorted(names) != sorted(components):
+                failures.append((i, f"lost or duplicate membership: {names}"))
+    return failures
+
+
+def make_executable(root):
+    subprocess.run(["cargo", "+1.85.1", "build", "--locked", "--all-features", "--bin", "ravel"],
+                   cwd=root, check=True, timeout=180)
+    metadata = json.loads(subprocess.check_output(
+        ["cargo", "+1.85.1", "metadata", "--locked", "--no-deps", "--format-version", "1"],
+        cwd=root, text=True, timeout=30))
+    return Path(metadata["target_directory"]) / "debug" / (
+        "ravel.exe" if sys.platform == "win32" else "ravel"
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--iterations", type=int, default=20)
+    parser.add_argument("--process-rounds", type=int, default=0)
+    parser.add_argument("--only-processes", type=Path,
+                        help="validate the independent-process fixture with an already qualified binary")
     args = parser.parse_args()
-    if not 1 <= args.iterations <= 100:
-        parser.error("iterations must be between 1 and 100")
+    if not 1 <= args.iterations <= 100 or not 0 <= args.process_rounds <= 50:
+        parser.error("iterations must be 1–100 and process rounds must be 0–50")
+    if args.only_processes is not None:
+        failures = independent_processes(args.only_processes.resolve(strict=True), args.process_rounds)
+        print(json.dumps({"process_rounds": args.process_rounds, "process_failures": failures}))
+        return bool(failures)
     root = Path(__file__).resolve().parent.parent
     tests = binaries(root)
     passed = {name: 0 for name in CASES}
@@ -58,9 +133,11 @@ def main():
                 failures.append((i, case, "timeout"))
                 print(f"{case} iteration {i}: timed out\n{error.stdout!r}\n{error.stderr!r}", flush=True)
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+    process_failures = independent_processes(make_executable(root), args.process_rounds) if args.process_rounds else []
     print(json.dumps({"revision": revision, "iterations": args.iterations,
-                      "passed": passed, "failures": failures}, sort_keys=True))
-    return bool(failures)
+                      "passed": passed, "failures": failures, "process_rounds": args.process_rounds,
+                      "process_failures": process_failures}, sort_keys=True))
+    return bool(failures or process_failures)
 
 
 if __name__ == "__main__":

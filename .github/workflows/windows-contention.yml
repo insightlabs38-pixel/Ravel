@@ -26,4 +26,4 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - run: rustup toolchain install 1.85.1 --profile minimal
-      - run: python scripts/qualify-native-contention.py --iterations 40
+      - run: python scripts/qualify-native-contention.py --iterations 40 --process-rounds 20

@@ -52,3 +52,10 @@ a local candidate, not an uploaded release. See
 [Exact qualification records](../internal/development/planning/qualification/QUALIFICATION_MAP.md)
 tie each platform result to its source rather than presenting all earlier
 passes as evidence for every later revision.
+
+The [native Windows contention check](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50728525295/job/156536815271)
+repeated concurrent membership, ref compare-and-set, and supervisor
+lease/process-exit cases 40 times each at the recorded revision without
+failures. That is evidence about those runs, not proof that the earlier
+intermittent SQLite error can never recur. The extended check also
+exercises simultaneous independent CLI processes against a cold Project.
