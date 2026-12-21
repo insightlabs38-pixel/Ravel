@@ -228,21 +228,28 @@ mod hosted {
             Self { child, owner }
         }
         fn start_project(root: &Path, owner: Uuid, number: usize) -> Self {
-            let child = Command::new(env!("CARGO_BIN_EXE_ravel"))
-                .arg("--at")
-                .arg(root)
-                .args([
-                    "project",
-                    "rollout",
-                    "serve-backend",
-                    "group",
-                    "--trusted-docker",
-                    "--requests",
-                    &number.to_string(),
-                ])
-                .stdout(Stdio::null())
-                .spawn()
-                .unwrap();
+            Self::start_project_with_fallback(root, owner, number, None)
+        }
+        fn start_project_with_fallback(
+            root: &Path,
+            owner: Uuid,
+            number: usize,
+            fallback: Option<&str>,
+        ) -> Self {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_ravel"));
+            command.arg("--at").arg(root).args([
+                "project",
+                "rollout",
+                "serve-backend",
+                "group",
+                "--trusted-docker",
+                "--requests",
+                &number.to_string(),
+            ]);
+            if let Some(pair) = fallback {
+                command.args(["--health-fallback", pair]);
+            }
+            let child = command.stdout(Stdio::null()).spawn().unwrap();
             Self { child, owner }
         }
         fn finished(&mut self) {
@@ -793,6 +800,71 @@ mod hosted {
         let retry = project.rollout_retry("group", mixed_rollback.id).unwrap();
         assert_eq!(retry.desired, Some(mixed_rollback.id));
         assert!(retry.problem.is_none());
+
+        let new = project
+            .rollout_promote(
+                "group",
+                Some(mixed_rollback.id),
+                &SnapshotSelector::Id(next),
+                next_run,
+                &mixed(good),
+            )
+            .unwrap();
+        for bad_pair in [
+            format!("{}:{}", mixed_rollback.id, new.id),
+            format!("{}:{}", new.id, Uuid::new_v4()),
+        ] {
+            assert!(
+                project
+                    .serve_backend_rollout_with_fallback(
+                        "group",
+                        Some(0),
+                        bad_pair.parse().unwrap(),
+                    )
+                    .is_err()
+            );
+            let unchanged = project.rollout_status("group").unwrap();
+            assert_eq!(unchanged.desired, Some(new.id));
+            assert!(unchanged.problem.is_none());
+        }
+        let pair = format!("{}:{}", new.id, mixed_rollback.id);
+        let mut fallback = Supervisor::start_project_with_fallback(&root, owner, 4, Some(&pair));
+        await_state(new.id, new.id, false);
+        read("two");
+        await_one_backend();
+        let before = nodes(false).remove(0);
+        kill(&before);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let replacement = loop {
+            let present = nodes(true);
+            let running = nodes(false);
+            if present.len() == 1 && present == running && running[0] != before {
+                break running.into_iter().next().unwrap();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "pinned rollout was not repaired: {present:?}"
+            );
+            thread::sleep(Duration::from_millis(80));
+        };
+        kill(&replacement);
+        await_state(new.id, mixed_rollback.id, true);
+        let status = project.rollout_status("group").unwrap();
+        assert!(status.problem.unwrap().contains(&format!(
+            "serving exact recovery generation {}",
+            mixed_rollback.id
+        )));
+        read("one");
+        fallback.finished();
+        drop(fallback);
+        assert!(nodes(true).is_empty());
+        // Recovery changed serving, not the desired generation. Only its
+        // exact original identity remains retryable.
+        assert!(project.rollout_retry("group", mixed_rollback.id).is_err());
+        let pending = project.rollout_retry("group", new.id).unwrap();
+        assert_eq!(pending.desired, Some(new.id));
+        assert_eq!(pending.serving, Some(mixed_rollback.id));
+        assert!(pending.problem.is_none());
     }
     #[test]
     #[ignore = "requires preloaded real Docker; explicitly exercised in OCI qualification"]

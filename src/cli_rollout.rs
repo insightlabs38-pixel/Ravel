@@ -231,6 +231,9 @@ pub(super) enum RolloutWrite {
         trusted_docker: bool,
         #[arg(long)]
         requests: Option<usize>,
+        /// On post-activation health failure, serve exactly this DESIRED:RECOVERY pair.
+        #[arg(long)]
+        health_fallback: Option<ravel::HealthFallback>,
     },
 }
 
@@ -649,6 +652,7 @@ fn run_write(cli: &crate::Cli, at: &Path, command: &RolloutWrite) -> io::Result<
             name,
             trusted_docker,
             requests,
+            health_fallback,
         } => {
             if !trusted_docker {
                 return Err(invalid(
@@ -656,7 +660,10 @@ fn run_write(cli: &crate::Cli, at: &Path, command: &RolloutWrite) -> io::Result<
                 ));
             }
             drop(out);
-            project.serve_backend_rollout(name, *requests)
+            match health_fallback {
+                Some(pair) => project.serve_backend_rollout_with_fallback(name, *requests, *pair),
+                None => project.serve_backend_rollout(name, *requests),
+            }
         }
     }
 }

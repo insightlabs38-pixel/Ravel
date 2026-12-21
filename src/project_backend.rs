@@ -47,6 +47,57 @@ pub struct BackendPreflight {
     pub ready: Vec<String>,
 }
 
+/// Permit the current desired generation to fall back to one named
+/// historical generation of the same rollout, without changing desired state.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HealthFallback {
+    failed: Uuid,
+    recovery: Uuid,
+}
+
+impl std::str::FromStr for HealthFallback {
+    type Err = io::Error;
+
+    fn from_str(value: &str) -> io::Result<Self> {
+        let parse = || -> Option<Self> {
+            let (failed, recovery) = value.split_once(':')?;
+            let from = Uuid::parse_str(failed).ok()?;
+            let to = Uuid::parse_str(recovery).ok()?;
+            if from.is_nil()
+                || to.is_nil()
+                || from == to
+                || from.to_string() != failed
+                || to.to_string() != recovery
+            {
+                return None;
+            }
+            Some(Self {
+                failed: from,
+                recovery: to,
+            })
+        };
+        parse().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "health fallback needs distinct canonical generation IDs: DESIRED:RECOVERY",
+            )
+        })
+    }
+}
+
+impl HealthFallback {
+    fn after_failed_repair(self, desired: Option<Uuid>, serving: Uuid) -> Option<Uuid> {
+        (desired == Some(self.failed) && serving == self.failed).then_some(self.recovery)
+    }
+
+    fn holds_recorded(self, state: &ProjectRolloutStatus, verified: Option<Uuid>) -> bool {
+        state.problem.is_some()
+            && state.desired == Some(self.failed)
+            && state.serving == Some(self.recovery)
+            && verified == Some(self.recovery)
+    }
+}
+
 fn preflight_owner(project: Uuid) -> Uuid {
     // Real rollout owners are v4 UUIDs. Reserve a v8-shaped domain for
     // deterministic preflight recovery, so cleanup cannot hit live owners.
@@ -123,16 +174,53 @@ impl Project {
         self.serve_bound_backend_rollout(self.bind_backend_rollout(name)?, limit, None)
     }
 
+    /// Serve with an exact migration-free post-activation fallback.
+    /// The argument is session authority, not a new persistent desired ref.
+    pub fn serve_backend_rollout_with_fallback(
+        &self,
+        name: &str,
+        limit: Option<usize>,
+        pair: HealthFallback,
+    ) -> io::Result<()> {
+        self.serve_bound_backend_rollout(
+            self.bind_backend_rollout_with_fallback(name, Some(pair))?,
+            limit,
+            None,
+        )
+    }
+
     /// Acquire the actual listener and exclusive local provider owner before
     /// a combined session can admit any new CI work.
     pub(crate) fn bind_backend_rollout(&self, name: &str) -> io::Result<BoundBackendRollout> {
+        self.bind_backend_rollout_with_fallback(name, None)
+    }
+
+    fn bind_backend_rollout_with_fallback(
+        &self,
+        name: &str,
+        fallback: Option<HealthFallback>,
+    ) -> io::Result<BoundBackendRollout> {
         let (store, initial, owner) = self.runtime_rollout(name)?;
+        if let Some(pair) = fallback {
+            if initial.desired != Some(pair.failed) {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "health fallback must name the exact current desired generation",
+                ));
+            }
+            for generation in [pair.failed, pair.recovery] {
+                // The ordinary backend admission checks identity, ownership,
+                // migration-free config, and the exact artifact inventory.
+                self.runtime_rollout_evidence(&store, name, generation)?;
+            }
+        }
         let host = RuntimeHost::open(&store.root().join("backend-runtime"), owner, initial.port)?;
         Ok(BoundBackendRollout {
             store,
             initial,
             owner,
             host,
+            fallback,
         })
     }
 
@@ -147,6 +235,7 @@ impl Project {
             initial,
             owner,
             host,
+            fallback,
         } = bound;
         let supervisor = Supervisor {
             project: self,
@@ -154,6 +243,7 @@ impl Project {
             host: &host,
             name: &initial.name,
             owner,
+            fallback,
         };
         let route = RwLock::new(None);
         let done = AtomicBool::new(false);
@@ -184,6 +274,7 @@ pub(crate) struct BoundBackendRollout {
     initial: ProjectRolloutStatus,
     owner: Uuid,
     host: RuntimeHost,
+    fallback: Option<HealthFallback>,
 }
 
 struct Supervisor<'a> {
@@ -192,6 +283,7 @@ struct Supervisor<'a> {
     host: &'a RuntimeHost,
     name: &'a str,
     owner: Uuid,
+    fallback: Option<HealthFallback>,
 }
 impl<'a> Supervisor<'a> {
     fn watch(
@@ -222,7 +314,13 @@ impl<'a> Supervisor<'a> {
         }
         let db = self.store.connection()?;
         let mut state = initial;
-        let mut tried: Option<(Option<Uuid>, bool)> = None;
+        // A restarted supervisor must reconstitute and check the recorded
+        // recovery before treating the failed desired generation as held.
+        // If it cannot load the recovery we keep ordinary startup behavior.
+        let mut tried = self
+            .fallback
+            .filter(|pair| pair.holds_recorded(&state, serving))
+            .map(|_| (state.desired, true));
         let mut follow_error = None;
         let mut repaired = None;
         let mut reconcile_due = Instant::now();
@@ -317,18 +415,35 @@ impl<'a> Supervisor<'a> {
                             }
                             Err(_) if done.load(Ordering::Acquire) => break,
                             Err(error) => {
-                                let problem = format!(
+                                let mut problem = format!(
                                     "Project backend service {service} lost readiness: {error}"
                                 );
+                                let mut next_serving = Some(id);
+                                let mut next_route = None;
+                                if let Some(recovery) = self
+                                    .fallback
+                                    .and_then(|pair| pair.after_failed_repair(wanted, id))
+                                {
+                                    match self.prepare(recovery, Some(active), done) {
+                                        Ok(candidate) => {
+                                            next_serving = Some(recovery);
+                                            next_route = Some(candidate);
+                                            problem.push_str(&format!("; serving exact recovery generation {recovery}"));
+                                        }
+                                        Err(_) if done.load(Ordering::Acquire) => break,
+                                        Err(error) => problem.push_str(&format!("; recovery generation {recovery} was not ready: {error}")),
+                                    }
+                                }
                                 if self.observe(
                                     route,
                                     wanted,
-                                    Some(id),
-                                    None,
+                                    next_serving,
+                                    next_route.clone(),
                                     Some(&problem),
                                     previous_problem,
                                 )? {
-                                    live = None;
+                                    live = next_route;
+                                    serving = next_serving;
                                     tried = Some((wanted, true));
                                 }
                             }
@@ -564,5 +679,48 @@ mod tests {
         assert!(service_path("//api").is_none());
         assert!(service_path("/%61pi").is_none());
         assert!(service_path("/").is_none());
+    }
+}
+
+#[cfg(test)]
+mod fallback_tests {
+    use super::*;
+
+    #[test]
+    fn exact_fallback_is_inert_for_another_desired_or_failing_recovery() {
+        let expected = Uuid::new_v4();
+        let recovery = Uuid::new_v4();
+        let unrelated = Uuid::new_v4();
+        let pair: HealthFallback = format!("{expected}:{recovery}").parse().unwrap();
+        assert_eq!(
+            pair.after_failed_repair(Some(expected), expected),
+            Some(recovery)
+        );
+        assert_eq!(pair.after_failed_repair(Some(unrelated), expected), None);
+        assert_eq!(pair.after_failed_repair(Some(expected), recovery), None);
+        assert_eq!(pair.after_failed_repair(None, expected), None);
+
+        let mut saved = ProjectRolloutStatus {
+            name: "fixture".into(),
+            port: 8080,
+            backend: true,
+            desired: Some(expected),
+            serving: Some(recovery),
+            problem: Some("held".into()),
+            spool_budget: None,
+        };
+        assert!(pair.holds_recorded(&saved, Some(recovery)));
+        assert!(!pair.holds_recorded(&saved, None));
+        saved.problem = None; // exact operator retry
+        assert!(!pair.holds_recorded(&saved, Some(recovery)));
+        for malformed in [
+            format!("{expected}:{expected}"),
+            format!("{expected}:{}", Uuid::nil()),
+            format!("{expected}:{recovery}:extra"),
+            format!("{expected}:{}", recovery.simple()),
+            expected.to_string(),
+        ] {
+            assert!(malformed.parse::<HealthFallback>().is_err());
+        }
     }
 }

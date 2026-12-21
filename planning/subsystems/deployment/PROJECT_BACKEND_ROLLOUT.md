@@ -57,3 +57,29 @@ durable CI-watch and coherent backend supervisor keep their own state, so a
 failed build cannot replace a healthy generation. An optional request limit
 drains the in-progress Run before exit. This is a foreground local workflow,
 not a deployment service or distributed coordinator.
+
+## Exact health fallback after activation
+
+`ravel project rollout serve-backend NAME --trusted-docker --health-fallback DESIRED:RECOVERY`
+accepts two exact generation UUIDs from this rollout. The left side
+must still be desired at startup. Both generations pass the ordinary
+migration-free backend checks. Initial deployment readiness and
+one-service repair are unchanged. If the desired generation later loses
+readiness and repair fails, Ravel starts and verifies the entire pinned
+recovery generation before switching its routes together.
+
+The original desired generation remains in place with a recorded
+problem; `rollout retry NAME --expect DESIRED` re-arms it. If restarted
+with the same pair, the supervisor holds the failed desired generation
+only after the recorded recovery has passed startup health checks again.
+The pair cannot apply to a newer desired generation, does
+not recurse if the fallback itself fails, and is not written as policy
+to the Project. This is on-demand recovery, not warm blue/green
+traffic, uninterrupted service, or a rollback of outside data. If the
+pinned recovery does not become ready, routes are withdrawn normally.
+
+[Argo Rollouts post-promotion analysis](https://argoproj.github.io/argo-rollouts/features/analysis/#bluegreen-post-promotion-analysis)
+can switch traffic to an earlier stable replica set; Ravel's local
+version instead verifies an explicitly chosen immutable generation.
+Like [Kubernetes deployment rollback](https://kubernetes.io/docs/concepts/workloads/controllers/deployment/#rolling-back-a-deployment),
+the route/config revision is a distinct concern from external data.

@@ -70,6 +70,8 @@ pub mod preview;
 pub mod project;
 #[cfg(all(feature = "backend", unix))]
 mod project_backend;
+#[cfg(all(feature = "backend", unix))]
+pub use project_backend::HealthFallback;
 pub mod project_bisect;
 pub mod project_blame;
 pub mod project_diff;
