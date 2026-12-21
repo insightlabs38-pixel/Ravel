@@ -2346,6 +2346,7 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
                     options,
                 )?
             } else if *preserve_object_tags
+                || *checkout_safe_links
                 || *preserve_encoding
                 || *preserve_device_names
                 || *compact_blobs

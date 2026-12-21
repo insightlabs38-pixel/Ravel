@@ -98,7 +98,19 @@ pub(super) fn observe(root: &Path, scope: &str, name: &str) -> SupervisorPresenc
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::process::Command;
+    use std::{
+        io::{BufRead, BufReader, Read, Write},
+        process::{Child, Command, Stdio},
+    };
+
+    struct ReapChild(Child);
+
+    impl Drop for ReapChild {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
 
     #[test]
     fn presence_cut_child() {
@@ -106,8 +118,11 @@ mod tests {
             return;
         };
         let _lease = hold(Path::new(&root), "project", "site").unwrap();
-        std::fs::write(Path::new(&root).join("ready"), []).unwrap();
-        std::thread::sleep(Duration::from_secs(20));
+        // The parent can only observe after the lease is acquired. Keep
+        // the child alive until its owner closes the pipe or kills it.
+        println!("RAVEL_PRESENCE_LEASE_READY");
+        std::io::stdout().flush().unwrap();
+        let _ = std::io::stdin().read_exact(&mut [0]);
     }
 
     #[test]
@@ -119,24 +134,41 @@ mod tests {
             SupervisorPresence::Unknown
         );
         assert!(!root.join("supervisor-presence").exists());
-        let mut process = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "deployment_events::presence::tests::presence_cut_child",
-            ])
-            .env("RAVEL_TEST_PRESENCE_PATH", root)
-            .spawn()
-            .unwrap();
-        for _ in 0..200 {
-            if root.join("ready").is_file() {
-                break;
+        let mut process = ReapChild(
+            Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "deployment_events::presence::tests::presence_cut_child",
+                    "--nocapture",
+                ])
+                .env("RAVEL_TEST_PRESENCE_PATH", root)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let output = process.0.stdout.take().unwrap();
+        let (signal, ready) = std::sync::mpsc::sync_channel(1);
+        let reader = std::thread::spawn(move || {
+            for line in BufReader::new(output).lines() {
+                match line {
+                    Ok(line) if line.contains("RAVEL_PRESENCE_LEASE_READY") => {
+                        let _ = signal.send(());
+                        return;
+                    }
+                    Ok(_) => {}
+                    Err(_) => return,
+                }
             }
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        });
+        ready
+            .recv_timeout(Duration::from_secs(10))
+            .expect("child did not report a held presence lease");
         let child_observed = observe(root, "project", "site");
         let second = hold(root, "project", "site").unwrap();
-        process.kill().unwrap();
-        process.wait().unwrap();
+        process.0.kill().unwrap();
+        process.0.wait().unwrap();
+        reader.join().unwrap();
         assert_eq!(child_observed, SupervisorPresence::Observed);
         assert_eq!(
             observe(root, "project", "SITE"),

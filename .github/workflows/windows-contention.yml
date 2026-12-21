@@ -1,0 +1,29 @@
+name: Windows metadata and supervisor contention
+on:
+  push:
+    branches: [develop, main]
+    paths:
+      - '.github/workflows/windows-contention.yml'
+      - 'scripts/qualify-native-contention.py'
+      - 'src/project.rs'
+      - 'src/repository.rs'
+      - 'src/refs.rs'
+      - 'src/deployment_events/presence.rs'
+      - 'tests/project.rs'
+      - 'tests/refs.rs'
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  GIT_DEFAULT_HASH: sha256
+jobs:
+  native-windows:
+    runs-on: windows-2022
+    timeout-minutes: 16
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: rustup toolchain install 1.85.1 --profile minimal
+      - run: python scripts/qualify-native-contention.py --iterations 40

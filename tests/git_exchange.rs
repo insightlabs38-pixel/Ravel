@@ -6192,6 +6192,30 @@ fn fresh_git_checkout_materializes_only_checked_native_links() {
     git(&shared, &["-c", "core.symlinks=true", "add", "."]);
     git(&shared, &["commit", "-m", "checked local links"]);
     let head = git(&shared, &["rev-parse", "HEAD"]);
+    for (label, extra) in [
+        ("plain", vec![]),
+        ("metadata", vec!["--preserve-signed"]),
+        ("stream", vec!["--large-blob-budget", "1048576"]),
+    ] {
+        let destination = root.join(label);
+        let result = Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .args(["git", "import"])
+            .arg(&shared)
+            .args(["--checkout", "--checkout-safe-links", "--into"])
+            .arg(&destination)
+            .args(extra)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{label}: {result:?}");
+        assert_eq!(
+            fs::read_link(destination.join("directory-link")).unwrap(),
+            Path::new("./nested")
+        );
+        assert_eq!(
+            fs::read(destination.join("file-link")).unwrap(),
+            b"original text\n"
+        );
+    }
     let into = root.join("native");
     let run = |head: &str, safe: bool, into: &Path| {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_ravel"));
