@@ -441,6 +441,8 @@ Options:
           Git object format of the new repository (sha1 or sha256) [default: sha1]
       --packed
           Stream objects into an indexed Git pack in the new repository
+      --loose
+          Keep loose Git objects even when the verified history is large
       --durable
           Also flush all exported payload files before publishing (slower)
       --reftable

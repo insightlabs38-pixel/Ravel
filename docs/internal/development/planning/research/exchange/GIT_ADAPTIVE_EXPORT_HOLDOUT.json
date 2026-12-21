@@ -1,0 +1,158 @@
+{
+  "scope": "Native Linux exact durable bare export; single samples per mode are descriptive.",
+  "driver": "scripts/git-adaptive-export-holdout.py",
+  "fixtures": {
+    "ravel": {
+      "expected": "packed",
+      "native_verified_objects": {
+        "blobs": 5651,
+        "commits": 871,
+        "tags": 0,
+        "trees": 5907
+      },
+      "source_ancestry_sha256": "3a1ad8552834391ebc57861ac0f66f98937f370848d13b12411bf2b5348539c5",
+      "source_format": "sha256",
+      "source_tip": "cf919224d683d58fd58673ac713cababc886e4d04d331a415bad2200b4d423e3",
+      "trials": [
+        {
+          "exact_git_head_and_ancestry": true,
+          "export": {
+            "algorithm": "sha256",
+            "branches": 1,
+            "head": "main",
+            "objects": 12429,
+            "tags": 0
+          },
+          "mode": "loose",
+          "objects_directory": {
+            "allocated_bytes": 97574912,
+            "files": 12429,
+            "logical_bytes": 62871269
+          },
+          "seconds": 31.532019,
+          "strict_git_fsck": true
+        },
+        {
+          "exact_git_head_and_ancestry": true,
+          "export": {
+            "algorithm": "sha256",
+            "branches": 1,
+            "head": "main",
+            "object_storage": "pack",
+            "objects": 12429,
+            "tags": 0
+          },
+          "mode": "automatic",
+          "objects_directory": {
+            "allocated_bytes": 63287296,
+            "files": 2,
+            "logical_bytes": 63282713
+          },
+          "seconds": 36.768996,
+          "strict_git_fsck": true
+        }
+      ]
+    },
+    "ripgrep": {
+      "expected": "packed",
+      "native_verified_objects": {
+        "blobs": 5207,
+        "commits": 2381,
+        "tags": 0,
+        "trees": 6674
+      },
+      "source_ancestry_sha256": "c95abc0505f0da93b0b927a1a5258cfe1cd5d44c9af0b153d7fcd2e807f3d02b",
+      "source_format": "sha1",
+      "source_tip": "3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f",
+      "trials": [
+        {
+          "exact_git_head_and_ancestry": true,
+          "export": {
+            "algorithm": "sha1",
+            "branches": 1,
+            "head": "main",
+            "objects": 14262,
+            "tags": 0
+          },
+          "mode": "loose",
+          "objects_directory": {
+            "allocated_bytes": 92680192,
+            "files": 14262,
+            "logical_bytes": 47471699
+          },
+          "seconds": 26.450924,
+          "strict_git_fsck": true
+        },
+        {
+          "exact_git_head_and_ancestry": true,
+          "export": {
+            "algorithm": "sha1",
+            "branches": 1,
+            "head": "main",
+            "object_storage": "pack",
+            "objects": 14262,
+            "tags": 0
+          },
+          "mode": "automatic",
+          "objects_directory": {
+            "allocated_bytes": 47771648,
+            "files": 2,
+            "logical_bytes": 47769904
+          },
+          "seconds": 23.980769,
+          "strict_git_fsck": true
+        }
+      ]
+    },
+    "qoi": {
+      "expected": "loose",
+      "native_verified_objects": {
+        "blobs": 278,
+        "commits": 381,
+        "tags": 0,
+        "trees": 275
+      },
+      "source_ancestry_sha256": "a7caebef3efeab6b9d81f28a7157992c78a7e2b97197d50b9cde727922638569",
+      "source_format": "sha1",
+      "source_tip": "ffb2d2cb74a1de60819b21b939f7209aa53e91c1",
+      "trials": [
+        {
+          "exact_git_head_and_ancestry": true,
+          "export": {
+            "algorithm": "sha1",
+            "branches": 1,
+            "head": "main",
+            "objects": 934,
+            "tags": 0
+          },
+          "mode": "loose",
+          "objects_directory": {
+            "allocated_bytes": 4542464,
+            "files": 934,
+            "logical_bytes": 1565192
+          },
+          "seconds": 1.282599,
+          "strict_git_fsck": true
+        },
+        {
+          "exact_git_head_and_ancestry": true,
+          "export": {
+            "algorithm": "sha1",
+            "branches": 1,
+            "head": "main",
+            "objects": 934,
+            "tags": 0
+          },
+          "mode": "automatic",
+          "objects_directory": {
+            "allocated_bytes": 4542464,
+            "files": 934,
+            "logical_bytes": 1565192
+          },
+          "seconds": 1.14979,
+          "strict_git_fsck": true
+        }
+      ]
+    }
+  }
+}

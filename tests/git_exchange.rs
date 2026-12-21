@@ -7508,3 +7508,76 @@ fn gitlink_plan_commits_exact_modules_and_typed_paths_together() {
     assert!(git(&exported, &["ls-tree", "review^", "vendors/beta"]).is_empty());
     git(&exported, &["fsck", "--full", "--strict"]);
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[test]
+fn ordinary_git_export_packs_wide_history_and_keeps_narrow_exports_loose() {
+    if !external_git() {
+        eprintln!("Git executable unavailable; automatic Git export was not exercised.");
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let git_source = source(root, "git-source");
+    let short = git(&git_source, &["rev-parse", "HEAD"]);
+    git(&git_source, &["branch", "small", &short]);
+    fs::create_dir(git_source.join("wide")).unwrap();
+    for row in 0..1025u32 {
+        fs::write(
+            git_source.join(format!("wide/member-{row:04}")),
+            row.to_le_bytes(),
+        )
+        .unwrap();
+    }
+    git(&git_source, &["add", "wide"]);
+    git(
+        &git_source,
+        &["commit", "-m", "Distinct objects under one new tree"],
+    );
+    let wide = git(&git_source, &["rev-parse", "HEAD"]);
+    let native = root.join("native");
+    cli(
+        root,
+        &[
+            "git",
+            "import",
+            git_source.to_str().unwrap(),
+            "--into",
+            native.to_str().unwrap(),
+        ],
+    );
+    let outputs = [
+        ("automatic-wide", "main", &wide, false, true),
+        ("automatic-small", "small", &short, false, false),
+        ("explicit-loose", "main", &wide, true, false),
+    ];
+    for (name, branch, tip, loose, packed) in outputs {
+        let into = root.join(name);
+        let mut args = vec![
+            "git",
+            "export",
+            "--from",
+            branch,
+            "--into",
+            into.to_str().unwrap(),
+        ];
+        if loose {
+            args.push("--loose");
+        }
+        let exported = cli(&native, &args);
+        assert_eq!(
+            exported["export"]
+                .get("object_storage")
+                .and_then(|v| v.as_str()),
+            packed.then_some("pack")
+        );
+        let physical = fs::read_dir(into.join("objects/pack"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|row| row.path().extension().is_some_and(|ext| ext == "pack"))
+            .count();
+        assert_eq!(physical, usize::from(packed));
+        assert_eq!(&git(&into, &["rev-parse", "main"]), tip);
+        git(&into, &["fsck", "--full", "--strict"]);
+    }
+}

@@ -2181,6 +2181,8 @@ pub struct GitExportOptions {
     pub preserve_device_names: bool,
     /// Publish one streaming, no-delta Git pack instead of loose objects.
     pub packed: bool,
+    /// Pack a large closure based on the existing verified object census.
+    pub adaptive_storage: bool,
     /// Matching Git object format; default remains SHA-1 for compatibility.
     pub algorithm: GitAlgorithm,
     /// Caller-approved number of native refs in the export.
@@ -2347,7 +2349,7 @@ fn export_refs_budgeted(
         large_blob_budget,
         reftable,
     } = profile;
-    if options.packed {
+    if options.packed || options.adaptive_storage {
         large_stream::supported_platform()?;
     }
     let admitted_refs = ref_budget(options.ref_budget)?;
@@ -2365,7 +2367,7 @@ fn export_refs_budgeted(
     };
     let roots = refs.iter().map(|row| (row.kind, row.id)).collect();
     observe(GitMigrationPhase::VerifyingNativeGraph, 0);
-    if let Some(mut remaining) = large_blob_budget {
+    let census = if let Some(mut remaining) = large_blob_budget {
         crate::verify::walk_with_blob_check_and_budget(
             source,
             roots,
@@ -2380,10 +2382,15 @@ fn export_refs_budgeted(
                 }
                 source.pool().verify_blob(id)
             },
-        )?;
+        )?
     } else {
-        crate::verify::walk_with_object_budget(source, roots, object_budget, true)?;
-    }
+        crate::verify::walk_with_object_budget(source, roots, object_budget, true)?
+    };
+    // The proof above is required for every export. Choose representation
+    // from its exact logical closure, without recrawling or touching refs.
+    let closure = census.blobs + census.trees + census.commits + census.tags;
+    let use_pack =
+        options.packed || (options.adaptive_storage && closure >= ADAPTIVE_STORAGE_START);
     if into.file_name().is_none() {
         return Err(invalid("Git export requires a new destination directory"));
     }
@@ -2440,8 +2447,7 @@ fn export_refs_budgeted(
         &marker,
         b"Ravel Git export has not published all objects and refs.\n",
     )?;
-    let packed = options
-        .packed
+    let packed = use_pack
         .then(|| packed_export::PackedExport::create(&bare, git.object_hash()))
         .transpose()?;
     observe(GitMigrationPhase::Translating, 0);
@@ -2562,7 +2568,7 @@ fn export_refs_budgeted(
         objects: count,
         source_revision: source_revision.map(|id| id.to_string()),
         ref_storage: reftable.then_some("reftable"),
-        object_storage: options.packed.then_some("pack"),
+        object_storage: use_pack.then_some("pack"),
     })
 }
 

@@ -546,6 +546,9 @@ struct GitExportArgs {
     /// Stream objects into an indexed Git pack in the new repository.
     #[arg(long)]
     packed: bool,
+    /// Keep loose Git objects even when the verified history is large.
+    #[arg(long, conflicts_with = "packed")]
+    loose: bool,
     /// Also flush all exported payload files before publishing (slower).
     #[arg(long)]
     durable: bool,
@@ -2887,6 +2890,7 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
             algorithm,
             durable,
             packed,
+            loose,
             reftable,
             preserve_device_names,
             large_blob_budget,
@@ -2898,6 +2902,9 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
             let options = git_exchange::GitExportOptions {
                 durable: *durable,
                 packed: *packed,
+                adaptive_storage: cfg!(any(target_os = "linux", target_os = "macos", windows))
+                    && !*packed
+                    && !*loose,
                 algorithm: *algorithm,
                 preserve_device_names: *preserve_device_names,
                 ref_budget: ref_budget.map(|n| n as usize),
