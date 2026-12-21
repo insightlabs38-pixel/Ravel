@@ -1,9 +1,11 @@
 //! A bounded repository commit-set language over the existing typed selectors.
 use crate::{
+    change_trace::ChangeTracer,
     changes::{load_change, read_revision},
     format::Mode,
     history::load_commit,
     object::ObjectId,
+    patch_identity::Relation,
     path::RepoPath,
     repository::{Repository, database, sql_error},
     selector::{Revision, resolve},
@@ -34,6 +36,18 @@ enum Expr {
     Range(Box<Expr>, Box<Expr>),
     Bases(Box<Expr>, Box<Expr>),
     Touches(RepoPath, Box<Expr>),
+    /// Members whose own change relates to one singleton change exactly.
+    Carries(Box<Expr>, Box<Expr>, CarryKind),
+}
+
+#[derive(Clone, Copy)]
+enum CarryKind {
+    /// The target itself, an exact copy, or a larger change containing it.
+    Carries,
+    /// An exact copy under another Commit ID (excluding the target).
+    Equivalent,
+    /// An exact inverse, alone or within a larger change.
+    Reverts,
 }
 pub(crate) struct Parser<'a> {
     rest: &'a str,
@@ -85,6 +99,17 @@ impl<'a> Parser<'a> {
                 let path: RepoPath = self.token()?.parse().map_err(io::Error::other)?;
                 self.expect(',')?;
                 Expr::Touches(path, Box::new(self.expr(depth + 1)?))
+            }
+            "carries" | "equivalent" | "reverts" => {
+                let target = Box::new(self.expr(depth + 1)?);
+                self.expect(',')?;
+                let within = Box::new(self.expr(depth + 1)?);
+                let kind = match symbol.as_str() {
+                    "carries" => CarryKind::Carries,
+                    "equivalent" => CarryKind::Equivalent,
+                    _ => CarryKind::Reverts,
+                };
+                Expr::Carries(target, within, kind)
             }
             "union" | "intersect" | "minus" | "range" | "bases" => {
                 let a = Box::new(self.expr(depth + 1)?);
@@ -310,6 +335,11 @@ impl Eval<'_> {
                 }
                 Ok(best)
             }
+            Expr::Carries(target, within, kind) => {
+                let target = self.run(target)?;
+                let within = self.run(within)?;
+                self.carries(target, within, *kind)
+            }
             Expr::Touches(path, input) => {
                 let input = self.run(input)?;
                 let path_depth = path.as_str().split('/').count();
@@ -335,6 +365,31 @@ impl Eval<'_> {
                 Ok(selected)
             }
         }
+    }
+    fn carries(&mut self, target: Set, within: Set, kind: CarryKind) -> io::Result<Set> {
+        let [target] = target.into_iter().collect::<Vec<_>>()[..] else {
+            return Err(invalid(
+                "carries, equivalent and reverts need a singleton change",
+            ));
+        };
+        // Each member costs at most one exact path check or one identity.
+        self.charge(within.len() * 8)?;
+        let mut tracer = ChangeTracer::new(self.repo, target, false, MAX_COMMITS + 1)?;
+        let mut selected = Set::new();
+        for id in within {
+            let Some(found) = tracer.effect(id)? else {
+                continue;
+            };
+            let keep = match kind {
+                CarryKind::Carries => found.relation.carries(),
+                CarryKind::Equivalent => found.relation == Relation::Equivalent,
+                CarryKind::Reverts => found.relation.reverts(),
+            };
+            if keep {
+                selected.insert(id);
+            }
+        }
+        Ok(selected)
     }
     fn select(&mut self, id: ObjectId) -> io::Result<Set> {
         self.node(id)?;

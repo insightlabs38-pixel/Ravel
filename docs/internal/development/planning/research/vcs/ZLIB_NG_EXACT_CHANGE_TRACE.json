@@ -1,0 +1,43 @@
+{
+    "branches": {
+        "2.0.x": {
+            "ancestry": false,
+            "native_presence": "absent"
+        },
+        "2.1.x": {
+            "ancestry": false,
+            "native_presence": "absent"
+        },
+        "2.2.x": {
+            "ancestry": false,
+            "native_presence": "absent"
+        },
+        "2.3.x": {
+            "ancestry": true,
+            "native_presence": "carried"
+        },
+        "develop": {
+            "ancestry": false,
+            "exact_copy_git": "51ec71d98523794b61381bae4cb53a0f09d06437",
+            "matches_git_zero_context_patch_id": true,
+            "native_presence": "carried"
+        },
+        "next-stable": {
+            "ancestry": false,
+            "exact_copy_git": "83be4ae4dc72880d6602f69233e76074e44aceb5",
+            "matches_git_zero_context_patch_id": true,
+            "native_presence": "carried"
+        }
+    },
+    "git_donor_refs": 156,
+    "git_donor_refs_sha256": "a2b67083d8dda0cdb88553547311a7e34ea4bd40362fa485599554eaa23d320f",
+    "git_input": "215204f3ef182b49b448a8d8668ab799cadf625a",
+    "observed_once_debug_seconds": 2.4297,
+    "stats": {
+        "commits": 4098,
+        "merges": 68,
+        "prefiltered": 3952,
+        "signatures": 77
+    },
+    "trace_heads": 156
+}

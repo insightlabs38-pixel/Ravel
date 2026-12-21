@@ -32,3 +32,23 @@ reproducers and controls where they exist. Re-run the harness on the exact
 source, provider, and workload you intend to compare. Loopback transfer
 is not a WAN estimate; dedicated stress inputs are not ordinary user
 latency.
+
+## Exact change tracing across histories
+
+`ravel trace-change COMMIT` separates ancestry from matching edits applied
+under different Commit IDs. It can report exact copies, containing
+changes, exact inverses, or more limited fragment matches. Whitespace in
+the actual edited lines is preserved; unlike Git's ordinary
+[stable patch ID](https://git-scm.com/docs/git-patch-id.html), Ravel's
+comparison does not deliberately strip whitespace. It is an advisory
+structural comparison, not a claim of behavioral equivalence or release
+approval.
+
+On the [zlib-ng history](https://github.com/zlib-ng/zlib-ng), the
+[real receipt](../internal/development/planning/research/vcs/ZLIB_NG_EXACT_CHANGE_TRACE.json)
+examined 4,098 Commits and 156 heads. It reproduced the exact copied
+changes on `develop` and `next-stable`, distinguished the original on
+`2.3.x`, and found no exact copy on the three older release branches.
+Independent Git ancestry and zero-context patch IDs corroborated both
+copies. This observed single debug run computed 77 full patch identities
+after exact path checks; it is not a portability or latency guarantee.

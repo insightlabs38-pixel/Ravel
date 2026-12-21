@@ -10,6 +10,7 @@ pub mod blob_pack;
 pub mod bundle;
 pub mod change_review;
 pub mod change_sets;
+pub mod change_trace;
 pub mod changes;
 pub mod context;
 pub mod deployment;
@@ -34,6 +35,7 @@ pub mod history_query;
 mod host_parallel;
 #[cfg(unix)]
 pub mod host_run;
+pub mod patch_identity;
 #[cfg(any(
     target_os = "linux",
     target_os = "macos",

@@ -16,6 +16,7 @@ mod cli_rollout;
 #[cfg(feature = "signing")]
 mod cli_signature;
 mod cli_snapshot;
+mod cli_trace;
 mod cli_workspace;
 #[cfg(feature = "s3")]
 mod cli_zeros3;
@@ -301,6 +302,8 @@ enum LocalCommand {
 
 #[derive(Subcommand)]
 enum ProductCommand {
+    /// Trace an exact edit or its revert across branches and tags.
+    TraceChange(cli_trace::TraceChangeArgs),
     /// Manage stable logical Changes independently of the staged index.
     Change {
         #[command(subcommand)]
@@ -1179,6 +1182,7 @@ fn main() -> ExitCode {
         Command::Product(ProductCommand::Query { expression, limit }) => {
             query_history(&cli, expression, *limit)
         }
+        Command::Product(ProductCommand::TraceChange(args)) => cli_trace::run(&cli, args),
         Command::Product(ProductCommand::Project { command }) => cli_project::run(&cli, command),
         #[cfg(feature = "backend")]
         Command::Product(ProductCommand::Backend { project, command }) => {
@@ -1286,6 +1290,7 @@ fn main() -> ExitCode {
         Command::Exchange(ExchangeCommand::Remote { .. }) => "LOCAL_REMOTE",
         Command::Product(ProductCommand::Project { .. }) => "PROJECT",
         Command::Product(ProductCommand::Query { .. }) => "HISTORY_QUERY",
+        Command::Product(ProductCommand::TraceChange(_)) => "HISTORY_QUERY",
         #[cfg(feature = "signing")]
         Command::Product(ProductCommand::Signature { .. }) => "SIGNATURE",
         Command::Product(ProductCommand::Pipeline { .. }) => "PIPELINE",
