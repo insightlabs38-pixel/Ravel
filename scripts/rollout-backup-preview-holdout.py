@@ -2,6 +2,7 @@
 """Preview an exact archived real binary with the Project and backup path offline."""
 import http.client
 import json
+import os
 from pathlib import Path
 import shutil
 import queue
@@ -77,6 +78,24 @@ task='assemble'
     assert backup["distinct_payloads"] == 2
     app.rename(root / "app-offline")
     project.rename(root / "project-offline")
+    s3_transfer = None
+    if os.environ.get("RAVEL_TEST_ROLLOUT_PREVIEW_S3") == "1":
+        remote = os.environ["RAVEL_S3_TEST_ENDPOINT"]
+        url = urllib.parse.urlsplit(remote)
+        assert (url.scheme == "http" and url.hostname == "127.0.0.1" and url.port
+                and not url.path and not url.username and not url.query and not url.fragment)
+        remote_args = ("remote", "s3", "--endpoint", remote, "--bucket",
+                       os.environ["RAVEL_S3_TEST_BUCKET"], "--prefix", root.name)
+        cli(root, *remote_args, "init")
+        s3_transfer = cli(root, *remote_args, "pin-backup-push", archive,
+                        "--expect", backup["backup"])["pin_backup_transfer"]
+        assert s3_transfer["archive"] == backup
+        archive.rename(root / "local-archive-offline")
+        assert not archive.exists()
+        archive = root / "downloaded"
+        fetched = cli(root, *remote_args, "pin-backup-fetch", backup["backup"],
+                      "--into", archive)["artifact_pin_backup"]
+        assert fetched == backup
     args = ["project", "preview-rollout-backup", archive, "--expect", backup["backup"],
             "--service", "downloads", "--service", "mirror"]
     rejected = cli(root, *args, "--artifact-budget", str(logical - 1), deny=True)
@@ -113,7 +132,8 @@ task='assemble'
         assert child.wait(timeout=5) == 0
         print(json.dumps({"archive_path_taken_offline_after_spooling": True, "preview": proof,
                           "body": asset.name, "served_exact_range_bytes": 8192,
-                          "undersized_logical_admission_refused": True}, sort_keys=True))
+                          "undersized_logical_admission_refused": True,
+                          "s3_transfer": s3_transfer}, sort_keys=True))
     finally:
         if child.poll() is None:
             child.kill()

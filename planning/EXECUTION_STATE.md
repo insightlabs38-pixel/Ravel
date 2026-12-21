@@ -38,6 +38,12 @@ paused. H12 and H33 supplement v2.2.
 
 ## Qualification and handoff
 
+- **Exact resume checkpoint `7d249b4`:** 793 passed, zero failures,
+  97 dedicated ignores, both targeted reftable tests, unchanged 1 MiB
+  stack and integrated dogfoods. An initial observation timeout passed
+  on a two-worker recheck with the same safety bound. Private static
+  Linux build independently passed installed RustFS resume and portable
+  recovery. [Digest and scope](qualification/LOCAL_PACKAGE.md).
 - **Exact rollout checkpoint `455b21f`:** 791 passed, no failures,
   95 dedicated ignores. Both explicit reftable tests, unchanged 1 MiB
   stack and all local dogfoods passed. The exact hosted default, native

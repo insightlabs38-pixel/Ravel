@@ -1,0 +1,46 @@
+{
+  "archive_path_taken_offline_after_spooling": true,
+  "body": "ravel",
+  "preview": {
+    "backup": "147a6d45b56567745a9fc84686f9dc4aceba05c0f00d620b67e3b2e380f2a93d",
+    "distinct_spool_bytes": 34904086,
+    "logical_bytes": 69808172,
+    "rollout": {
+      "generation": "9f4b292e-d4d4-40dc-abe0-e0e7b97c09af",
+      "project": "408c94c4-2f79-4d7b-83bb-5470c1f28f15",
+      "release": "d29e3699e8e59c4efeb4d520318c92e7b9088523c9f65eceece2d0af66f654ff",
+      "rollout": "local",
+      "snapshot": "b9457800d1821bbcae9b0bb735fee679b183f957b2123d56ce256c13364fd6d6"
+    },
+    "services": [
+      "downloads",
+      "mirror"
+    ],
+    "source_verified": false
+  },
+  "provider": "RustFS 1.1.0 loopback Linux",
+  "reproduce": "RAVEL_TEST_ROLLOUT_PREVIEW_S3=1 bash scripts/qualify-s3.sh --fixture-command python3 scripts/rollout-backup-preview-holdout.py RAVEL REAL_EXECUTABLE",
+  "s3_transfer": {
+    "archive": {
+      "backup": "147a6d45b56567745a9fc84686f9dc4aceba05c0f00d620b67e3b2e380f2a93d",
+      "distinct_payloads": 2,
+      "logical_payload_bytes": 34904086,
+      "manifests": 1,
+      "names": 2,
+      "pack": "9756715553351bf78060a9f3785d279bdf102859c27c1d822e2078bf61ecea26",
+      "rollout": {
+        "generation": "9f4b292e-d4d4-40dc-abe0-e0e7b97c09af",
+        "project": "408c94c4-2f79-4d7b-83bb-5470c1f28f15",
+        "release": "d29e3699e8e59c4efeb4d520318c92e7b9088523c9f65eceece2d0af66f654ff",
+        "rollout": "local",
+        "snapshot": "b9457800d1821bbcae9b0bb735fee679b183f957b2123d56ce256c13364fd6d6"
+      },
+      "verified": true
+    },
+    "descriptor_new": true,
+    "distinct_parts": 5,
+    "uploaded_bytes": 34904316
+  },
+  "served_exact_range_bytes": 8192,
+  "undersized_logical_admission_refused": true
+}

@@ -50,6 +50,18 @@ exact push-and-clone against real loopback RustFS, and native signing
 with explicit repository scope. It validated backend configuration
 and status without starting Docker. This is a private candidate.
 
+## Private static Linux candidate at 7d249b4
+
+Exact full source `7d249b4`, 12,766,502 bytes, SHA-256
+`45f9c6d8e81db1c9f896a64f4126815e45578664e358f05d8eca8b47b32bd4f7`.
+The independent unpack checked that there was no ELF interpreter or
+shared library requirement, verified the exact four-feature profile,
+and passed the unchanged 1 MiB stack gate, portable demo, protected
+two-owner workflow and real RustFS backup resume in both Runtime scopes.
+The same binary and a real QOI result came back byte-for-byte with the
+originals offline; the read-only replay used five parts and fetched none.
+This is not the earlier video build or a public release.
+
 ## Integrated private static fallback
 
 Exact full source `f5b92ec`, 12,741,817 bytes, SHA-256

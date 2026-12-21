@@ -449,3 +449,8 @@ served two verified byte ranges after the Project, source and backup
 paths were removed from service. Two logical routes charged 69.81 MB
 but used 34.90 MB of distinct spooled bytes. A one-byte-short budget
 refused without opening a listener.
+
+The [composed RustFS holdout](../../research/deployment/ROLLOUT_PIN_PREVIEW_RUSTFS.json)
+published the portable backup, hid the local Project, source and backup,
+fetched the five-part archive, then served the same exact ranges from
+its private spool after hiding the fetched directory too.
