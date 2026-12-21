@@ -48,6 +48,10 @@ pub struct WorkspaceComponent {
     pub mount: String,
     pub pinned: String,
     pub head: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub head_relation: Option<crate::graph::HeadRelation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ancestry_issue: Option<String>,
     pub paths: Vec<PathStatus>,
     pub issue: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -337,6 +341,8 @@ impl Project {
                 mount: c.mount.clone(),
                 pinned: pin.commit.to_string(),
                 head: None,
+                head_relation: None,
+                ancestry_issue: None,
                 paths: Vec::new(),
                 issue: None,
                 checkout: None,
@@ -357,6 +363,10 @@ impl Project {
                 let (head, paths) = repo.observe_workspace(true)?;
                 row.head = head.map(|id| id.to_string());
                 row.paths = paths;
+                match repo.head_relation(pin.commit, head) {
+                    Ok(relation) => row.head_relation = Some(relation),
+                    Err(error) => row.ancestry_issue = Some(error.to_string()),
+                }
                 Ok::<_, io::Error>(())
             })();
             if let Err(e) = state {

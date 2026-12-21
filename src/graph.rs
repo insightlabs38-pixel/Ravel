@@ -11,12 +11,35 @@ use crate::{
     workspace::active_branch,
 };
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     io,
 };
 
 pub(crate) const WALK_NODES: usize = 100_000;
 const WALK_EDGES: usize = 1_000_000;
+
+/// Direction of a current checkout head relative to an exact pinned Commit.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HeadRelation {
+    Pinned,
+    Ahead,
+    Behind,
+    Diverged,
+    Unborn,
+}
+
+impl HeadRelation {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Pinned => "at the pin",
+            Self::Ahead => "ahead of the pin",
+            Self::Behind => "behind the pin",
+            Self::Diverged => "diverged from the pin",
+            Self::Unborn => "no checkout Commit",
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 pub struct HistoryQuery<'a> {
@@ -200,6 +223,88 @@ impl Repository {
             next_anchor: pending.last().copied(),
             rows: history,
         })
+    }
+
+    /// Direction needs reachability, not a complete merge-base search.
+    /// Alternate breadth-first frontiers so small movements are cheap in
+    /// either direction. Every unique opened Commit is verified as metadata.
+    pub(crate) fn head_relation(
+        &self,
+        pinned: ObjectId,
+        head: Option<ObjectId>,
+    ) -> io::Result<HeadRelation> {
+        let Some(head) = head else {
+            return Ok(HeadRelation::Unborn);
+        };
+        if head == pinned {
+            return Ok(HeadRelation::Pinned);
+        }
+        let mut frontiers = [
+            (
+                VecDeque::from([head]),
+                HashSet::from([head]),
+                pinned,
+                HeadRelation::Ahead,
+            ),
+            (
+                VecDeque::from([pinned]),
+                HashSet::from([pinned]),
+                head,
+                HeadRelation::Behind,
+            ),
+        ];
+        let pinned_parents = load_commit(self, pinned)?.parents;
+        let mut edges = pinned_parents.len();
+        let mut parents = HashMap::from([(pinned, pinned_parents)]);
+        let mut decoder = crate::pool::MetadataWalkDecoder::default();
+        loop {
+            let mut progressed = false;
+            for (pending, seen, target, relation) in &mut frontiers {
+                let Some(id) = pending.pop_front() else {
+                    continue;
+                };
+                progressed = true;
+                let capacity = parents.len() < WALK_NODES;
+                let next = match parents.entry(id) {
+                    std::collections::hash_map::Entry::Occupied(row) => row.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(row) => {
+                        if !capacity {
+                            return Err(limit_exceeded(
+                                "checkout ancestry exceeds the Commit budget",
+                            ));
+                        }
+                        let MetadataObject::Commit(commit) =
+                            self.pool()
+                                .get_walk_metadata(id, Kind::Commit, &mut decoder)?
+                        else {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "expected a Commit object",
+                            ));
+                        };
+                        edges += commit.parents.len();
+                        if edges > WALK_EDGES {
+                            return Err(limit_exceeded(
+                                "checkout ancestry exceeds the edge budget",
+                            ));
+                        }
+                        row.insert(commit.parents)
+                    }
+                };
+                if next.contains(target) {
+                    return Ok(*relation);
+                }
+                pending.extend(next.iter().copied().filter(|parent| seen.insert(*parent)));
+                if seen.len() > WALK_NODES {
+                    return Err(limit_exceeded(
+                        "checkout ancestry exceeds the Commit budget",
+                    ));
+                }
+            }
+            if !progressed {
+                return Ok(HeadRelation::Diverged);
+            }
+        }
     }
 
     /// Return every maximal shared ancestor. Multiple bases are not silently
@@ -467,5 +572,58 @@ mod prefetch_tests {
                 println!("{},{round},{},{a},{b}", path.is_some(), expected.len());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod workspace_relation_tests {
+    use super::*;
+    use crate::format::Identity;
+
+    #[test]
+    fn direction_depends_on_verified_all_parent_paths_not_timestamps() {
+        let region = tempfile::tempdir().unwrap();
+        let repo = Repository::initialize(region.path()).unwrap();
+        let root = repo
+            .pool()
+            .put_metadata(&MetadataObject::Tree(Vec::new()))
+            .unwrap();
+        let identity = Identity {
+            name: b"Fixture".to_vec(),
+            email: b"fixture@example.test".to_vec(),
+            seconds: 42,
+            offset_minutes: 0,
+        };
+        let put = |parents: Vec<_>, message: &[u8]| {
+            repo.pool()
+                .put_metadata(&MetadataObject::Commit(Commit {
+                    git_witness: None,
+                    root,
+                    parents,
+                    committer: identity.clone(),
+                    author: identity.clone(),
+                    message: message.to_vec(),
+                }))
+                .unwrap()
+        };
+        let base = put(vec![], b"base");
+        let left = put(vec![base], b"left");
+        let right = put(vec![base], b"right");
+        let merge = put(vec![left, right], b"merge");
+        let unrelated = put(vec![], b"other");
+        for (pin, head, expected) in [
+            (base, Some(base), HeadRelation::Pinned),
+            (base, None, HeadRelation::Unborn),
+            (base, Some(merge), HeadRelation::Ahead),
+            (right, Some(merge), HeadRelation::Ahead),
+            (merge, Some(right), HeadRelation::Behind),
+            (right, Some(left), HeadRelation::Diverged),
+            (unrelated, Some(left), HeadRelation::Diverged),
+        ] {
+            assert_eq!(repo.head_relation(pin, head).unwrap(), expected);
+        }
+        let missing = ObjectId([42; 32]);
+        let broken = put(vec![missing], b"missing parent");
+        assert!(repo.head_relation(missing, Some(broken)).is_err());
     }
 }

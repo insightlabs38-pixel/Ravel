@@ -406,16 +406,15 @@ pub(super) fn run(
                     }
                     writeln!(
                         out,
-                        "{}: {} tracked changes; pinned {}{}{}",
+                        "{}: {} pending paths; pinned {}{}{}",
                         r.name,
                         r.paths.len(),
                         r.pinned,
+                        workspace_direction(&r),
                         r.checkout
+                            .as_ref()
                             .map(|p| format!("; checkout {}", p.display()))
                             .unwrap_or_default(),
-                        r.issue
-                            .map(|e| format!(" ({})", e.escape_debug()))
-                            .unwrap_or_default()
                     )?;
                 }
                 Ok(())
@@ -539,6 +538,19 @@ fn one(cli: &crate::Cli, out: &mut impl Write, v: &WorkspaceView) -> io::Result<
         )
     }
 }
+fn workspace_direction(row: &ravel::project_workspace::WorkspaceComponent) -> String {
+    if let Some(relation) = row.head_relation {
+        format!("; {}", relation.label())
+    } else if let Some(reason) = row.ancestry_issue.as_ref().or(row.issue.as_ref()) {
+        format!(
+            "; checkout direction unavailable ({})",
+            reason.escape_debug()
+        )
+    } else {
+        String::new()
+    }
+}
+
 pub(super) fn smartlog(
     cli: &crate::Cli,
     p: &Project,
@@ -571,10 +583,11 @@ pub(super) fn smartlog(
         for c in components {
             writeln!(
                 out,
-                "  {} pinned {} ({} tracked changes)",
+                "  {} pinned {} ({} pending paths){}",
                 c.name,
                 c.pinned,
-                c.paths.len()
+                c.paths.len(),
+                workspace_direction(&c),
             )?;
         }
         for s in snapshots {

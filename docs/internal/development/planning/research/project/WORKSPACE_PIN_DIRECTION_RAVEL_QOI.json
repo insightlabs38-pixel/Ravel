@@ -1,0 +1,21 @@
+{
+  "experiment": "bound Workspace checkout ancestry relative to a frozen pin",
+  "notes": "Uses exact all-parent reachability, not time or a mutable ref name. Read failures and exhausted bounds report unavailable rather than ahead, behind or diverged. An unprovisioned component makes no claim.",
+  "platform": "native Linux x86-64",
+  "reproduce": "python3 scripts/workspace-pin-direction-holdout.py RAVEL RAVEL_GIT RAVEL_COMMIT QOI_GIT QOI_COMMIT",
+  "result": {
+    "codec_git": "ffb2d2cb74a1de60819b21b939f7209aa53e91c1",
+    "detached_snapshot_deep_verified": true,
+    "engine_git": "4f3229a684bb37d8e3199dda6edb552123de33da720477d13dad545b56852e1c",
+    "native_pinned_head": "da6b3158d1f7d6367e321e6ea104eac004f873d762ead5c6ac87a8774652de9a",
+    "nonprovisioned_head_never_inferred": true,
+    "observations": {
+      "ahead": "c2aa6aeb101671c19623dd73ddf70283c7308a65d76112b464b40ad2e4d39470",
+      "behind": "f8cc0ffc12b48fda6ce09199f9de3af6729f32b6ff51841bb0660d34b74e6c7e",
+      "diverged": "bf73eed2ab8a26776b40703051c4f8533968e1c09da73d91465ce7dd138df56f",
+      "pinned": "da6b3158d1f7d6367e321e6ea104eac004f873d762ead5c6ac87a8774652de9a"
+    },
+    "qoi_pin_untouched": true,
+    "selected_snapshot": "fecb4d88639e706cab03105d70d5ee2071c3098be1f621756cce7a7cb5266368"
+  }
+}
