@@ -23,10 +23,13 @@ use std::os::unix::fs::PermissionsExt;
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::{self, Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 use tempfile::TempDir;
+
+mod checked_links;
+use checked_links::LinkCopies;
 
 const WORK_ITEMS: usize = 100_000;
 const WORK_BYTES: u64 = 2 << 30;
@@ -64,7 +67,7 @@ pub(crate) fn prepare(
         project_sources(task, &exact, &output, &mut bounds, &mut buffer, &mut check)?;
         Some(projection_identity(&output, &mut buffer, &mut check)?)
     } else {
-        copy_sources(&exact, &output, 0, &mut bounds, &mut buffer, &mut check)?;
+        copy_full_sources(&exact, &output, &mut bounds, &mut buffer, &mut check)?;
         None
     };
     #[cfg(windows)]
@@ -74,7 +77,7 @@ pub(crate) fn prepare(
                 "Windows isolated tasks do not claim trusted cache identities",
             ));
         }
-        copy_sources(&exact, &output, 0, &mut bounds, &mut buffer, &mut check)?;
+        copy_full_sources(&exact, &output, &mut bounds, &mut buffer, &mut check)?;
         None
     };
     apply_dependencies(store, &output, deps, &mut bounds, &mut check)?;
@@ -107,19 +110,48 @@ impl Limits {
     }
 }
 
-fn copy_sources(
+fn copy_full_sources(
     source: &Dir,
     into: &Dir,
-    depth: usize,
     limit: &mut Limits,
     buffer: &mut [u8],
     check: &mut impl FnMut() -> io::Result<()>,
+) -> io::Result<()> {
+    let mut links = LinkCopies::default();
+    copy_sources(
+        source,
+        into,
+        &mut PathBuf::new(),
+        0,
+        &mut SourceCopy {
+            limit,
+            buffer,
+            check,
+            links: Some(&mut links),
+        },
+    )?;
+    links.publish(into, check)
+}
+
+struct SourceCopy<'a, F> {
+    limit: &'a mut Limits,
+    buffer: &'a mut [u8],
+    check: &'a mut F,
+    links: Option<&'a mut LinkCopies>,
+}
+
+fn copy_sources(
+    source: &Dir,
+    into: &Dir,
+    parent: &mut PathBuf,
+    depth: usize,
+    copy: &mut SourceCopy<'_, impl FnMut() -> io::Result<()>>,
 ) -> io::Result<()> {
     if depth > 256 {
         return Err(invalid("isolated task source exceeds directory depth"));
     }
     for item in source.entries()? {
-        check()?;
+        (copy.check)()?;
         let item = item?;
         let name = item.file_name();
         let name = name
@@ -127,21 +159,27 @@ fn copy_sources(
             .ok_or_else(|| invalid("isolated task source path is not UTF-8"))?;
         let mode = item.file_type()?;
         if mode.is_dir() {
-            limit.item(0)?;
+            copy.limit.item(0)?;
             into.create_dir(name)?;
+            parent.push(name);
             copy_sources(
                 &open_directory(source.try_clone()?, name)?,
                 &open_directory(into.try_clone()?, name)?,
+                parent,
                 depth + 1,
-                limit,
-                buffer,
-                check,
+                copy,
             )?;
+            parent.pop();
         } else if mode.is_file() {
-            copy_regular(source, into, name, limit, buffer, check)?;
+            copy_regular(source, into, name, copy.limit, copy.buffer, copy.check)?;
+        } else if mode.is_symlink() && copy.links.is_some() {
+            copy.links
+                .as_deref_mut()
+                .expect("link copy was selected")
+                .collect(source, parent, name, copy.limit)?;
         } else {
             return Err(invalid(
-                "isolated task checkout refuses links and nonordinary files",
+                "isolated task projection refuses links and nonordinary files",
             ));
         }
     }
@@ -241,10 +279,14 @@ fn project_sources(
             copy_sources(
                 &open_directory(src, leaf)?,
                 &open_directory(dst, leaf)?,
+                &mut PathBuf::new(),
                 0,
-                limit,
-                buffer,
-                check,
+                &mut SourceCopy {
+                    limit,
+                    buffer,
+                    check,
+                    links: None,
+                },
             )?;
         } else if meta.is_file() {
             copy_regular(&src, &dst, leaf, limit, buffer, check)?;

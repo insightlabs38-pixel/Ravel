@@ -142,6 +142,14 @@ argv = ["/bin/sh", "-ec", "cat left.txt right.txt > result.txt"]
 outputs = ["result.txt"]
 ```
 
+On Linux and macOS, supported full-source isolated tasks preserve
+checked file and directory links from the exact pinned checkout. Each
+link is independently checked against the private copied ordinary tree
+before dispatch or dependency overlay. A missing target, unsupported
+chain, or incomplete projection is not repaired by borrowing a path
+from the original working copy. This does not add link support to
+deterministic cache projections or native Windows task copies.
+
 Worker count bounds admitted concurrent task slots and capacity bounds
 the sum of live weights. With capacity three, the two producers cannot
 run at the same time because their weights sum to four. Changing both
