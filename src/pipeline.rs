@@ -56,6 +56,9 @@ impl Default for CheckoutBudget {
 pub struct Task {
     pub name: String,
     pub argv: Vec<String>,
+    /// Explicit replacements for this trusted host's native program arguments.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub argv_by_platform: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     pub needs: Vec<String>,
     pub directory: Option<String>,
@@ -78,6 +81,10 @@ pub struct Task {
     pub deterministic_host_cache: bool,
 }
 impl Task {
+    pub(crate) fn native_argv(&self, os: &str) -> &[String] {
+        self.argv_by_platform.get(os).unwrap_or(&self.argv)
+    }
+
     #[cfg(unix)]
     pub(crate) fn declares_output(&self, path: &str) -> bool {
         self.outputs.iter().any(|output| {
@@ -88,6 +95,15 @@ impl Task {
             }
         })
     }
+}
+
+fn valid_argv(argv: &[String]) -> bool {
+    argv.first()
+        .is_some_and(|program| !program.trim().is_empty())
+        && argv.len() <= 128
+        && argv
+            .iter()
+            .all(|word| word.len() <= 16384 && !word.contains('\0'))
 }
 
 fn validate_output_declarations(outputs: &[String]) -> io::Result<()> {
@@ -180,6 +196,21 @@ impl Pipeline {
             }
             strings(&mut h, &task.outputs);
         }
+        if model
+            .tasks
+            .iter()
+            .any(|task| !task.argv_by_platform.is_empty())
+        {
+            h.update(b"RAVEL\0PLATFORM-TASK-PROGRAMS\0v1\0");
+            for task in &model.tasks {
+                field(&mut h, &task.name);
+                count(&mut h, task.argv_by_platform.len());
+                for (os, argv) in &task.argv_by_platform {
+                    field(&mut h, os);
+                    strings(&mut h, argv);
+                }
+            }
+        }
         if model.uses_oci() {
             h.update(b"RAVEL\0OCI-IMAGES\0v1\0");
             for task in &model.tasks {
@@ -233,6 +264,26 @@ impl Pipeline {
         model.normalize()?;
         topo(&model.tasks)
     }
+    pub(crate) fn host_program_set(&self, os: &str, arch: &str) -> Option<ObjectId> {
+        if self
+            .tasks
+            .iter()
+            .all(|task| task.argv_by_platform.is_empty())
+        {
+            return None;
+        }
+        let mut hash = blake3::Hasher::new();
+        hash.update(b"RAVEL\0EXECUTED-NATIVE-PROGRAMS\0v1\0");
+        field(&mut hash, os);
+        field(&mut hash, arch);
+        count(&mut hash, self.tasks.len());
+        for task in &self.tasks {
+            field(&mut hash, &task.name);
+            strings(&mut hash, task.native_argv(os));
+        }
+        Some(ObjectId(*hash.finalize().as_bytes()))
+    }
+
     pub fn uses_oci(&self) -> bool {
         self.tasks.iter().any(|task| task.image.is_some())
     }
@@ -307,15 +358,23 @@ impl Pipeline {
             if !valid_name(&task.name) || !names.insert(task.name.to_ascii_lowercase()) {
                 return Err(invalid("invalid or duplicate task name"));
             }
-            if task.argv.is_empty()
-                || task.argv[0].trim().is_empty()
-                || task.argv.len() > 128
-                || task
-                    .argv
-                    .iter()
-                    .any(|word| word.len() > 16384 || word.contains('\0'))
+            if !valid_argv(&task.argv)
+                || task.argv_by_platform.iter().any(|(os, argv)| {
+                    !matches!(os.as_str(), "linux" | "macos" | "windows") || !valid_argv(argv)
+                })
             {
-                return Err(invalid("task requires bounded direct argv"));
+                return Err(invalid(
+                    "task requires bounded direct argv and recognized native platform overrides",
+                ));
+            }
+            if !task.argv_by_platform.is_empty()
+                && (task.image.is_some()
+                    || task.deterministic_cache
+                    || task.deterministic_host_cache)
+            {
+                return Err(invalid(
+                    "platform argv overrides require trusted native tasks without cache reuse",
+                ));
             }
             if task
                 .image

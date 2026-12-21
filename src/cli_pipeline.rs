@@ -2305,6 +2305,7 @@ mod watch_output_tests {
             config: "config".into(),
             state: "interrupted".into(),
             full_coverage: true,
+            native_programs: None,
             cache_of: None,
             retry_of: None,
             impact: None,

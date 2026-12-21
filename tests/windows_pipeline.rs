@@ -1477,3 +1477,42 @@ fn native_windows_focused_project_runs_keep_exact_task_scope_and_skip_unchanged_
     assert!(store.run_artifacts(unchanged_id).unwrap().is_empty());
     assert_eq!(project.snapshot_ref(&main).unwrap(), Some(target));
 }
+
+#[test]
+fn windows_launches_the_exact_declared_native_task_program() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("owner");
+    fs::create_dir(&root).unwrap();
+    let repo = Repository::initialize(&root).unwrap();
+    let exe = fixture(temp.path());
+    write_plan(
+        &repo,
+        &root,
+        &format!(
+            "schema=1\nname='platform-program'\n[[tasks]]\nname='write'\nargv=['/bin/false']\nargv_by_platform.windows=[{exe},'write']\noutputs=['result.txt']\n"
+        ),
+    );
+    let receipt = run(&root, true);
+    assert_eq!(receipt["state"], "succeeded");
+    assert_eq!(receipt["full_coverage"], true);
+    assert_eq!(receipt["native_programs"]["os"], "windows");
+    assert_eq!(receipt["native_programs"]["arch"], std::env::consts::ARCH);
+    assert_eq!(
+        receipt["native_programs"]["program_set"]
+            .as_str()
+            .unwrap()
+            .len(),
+        64
+    );
+    let runtime = ravel::run_store::RunStore::open_read_only(&root.join(".ravel")).unwrap();
+    let id = receipt["id"].as_str().unwrap().parse().unwrap();
+    let artifacts = runtime.run_artifacts(id).unwrap();
+    let destination = temp.path().join("selected");
+    runtime
+        .materialize_artifact(artifacts[0].1.id.parse().unwrap(), &destination)
+        .unwrap();
+    assert_eq!(
+        fs::read(destination.join("result.txt")).unwrap(),
+        b"candidate\r\n"
+    );
+}

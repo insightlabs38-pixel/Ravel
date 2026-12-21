@@ -351,9 +351,9 @@ pub fn plan_static_generation_rebuild_profile(
                 .remove(name)
                 .ok_or_else(|| io::Error::other("archive plan lost a task"))?;
             let program = task
-                .argv
-                .into_iter()
-                .next()
+                .native_argv(std::env::consts::OS)
+                .first()
+                .cloned()
                 .ok_or_else(|| io::Error::other("archived task does not name an executable"))?;
             Ok(ArchiveTaskPrerequisite {
                 task: task.name,

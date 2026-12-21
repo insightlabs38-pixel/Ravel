@@ -880,3 +880,58 @@ outputs=["actual"]
     assert!(Pipeline::parse(&definition(0, 4096)).is_err());
     assert!(Pipeline::parse(&definition(5, 4096).replace("isolated_jobs=2\n", "")).is_err());
 }
+
+#[test]
+fn native_task_program_variants_preserve_plan_identity_and_record_actual_host_selection() {
+    let plan = r#"schema=1
+name="native-programs"
+isolated_jobs=2
+[[tasks]]
+name="show"
+argv=["/bin/false"]
+argv_by_platform.linux=["/bin/sh","-ec","printf linux > artifact"]
+argv_by_platform.macos=["/bin/sh","-ec","printf macos > artifact"]
+outputs=["artifact"]
+"#;
+    if !matches!(std::env::consts::OS, "linux" | "macos") {
+        return;
+    }
+    let fixture = Fixture::new(plan);
+    let alternative = Pipeline::parse(&plan.replace("printf macos", "printf darwin")).unwrap();
+    assert_ne!(fixture.plan.pipeline, alternative.identity().unwrap());
+    assert_eq!(
+        fixture.plan.definition,
+        Pipeline::parse(&fixture.plan.definition.canonical().unwrap()).unwrap()
+    );
+    assert!(
+        Pipeline::parse(&plan.replace("argv_by_platform.macos", "argv_by_platform.unknown"))
+            .is_err()
+    );
+    assert!(
+        Pipeline::parse(&plan.replace(
+            "outputs",
+            "deterministic_host_cache=true\ninputs=['source']\noutputs"
+        ))
+        .is_err()
+    );
+    assert!(Pipeline::parse(&plan.replace("outputs",
+        "image='registry.test/example@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'\noutputs")).is_err());
+    let run = fixture.run();
+    assert_eq!(run.state, "succeeded");
+    assert!(run.full_coverage);
+    assert_eq!(run.pipeline, fixture.plan.pipeline.to_string());
+    let proof = run.native_programs.unwrap();
+    assert_eq!(proof.os, std::env::consts::OS);
+    assert_eq!(proof.arch, std::env::consts::ARCH);
+    assert_eq!(proof.program_set.len(), 64);
+    let path = fixture.repo.info().root.join("verified");
+    let receipts = fixture.store.run_artifacts(run.id).unwrap();
+    fixture
+        .store
+        .materialize_artifact(receipts[0].1.id.parse().unwrap(), &path)
+        .unwrap();
+    assert_eq!(
+        fs::read(path.join("artifact")).unwrap(),
+        std::env::consts::OS.as_bytes()
+    );
+}

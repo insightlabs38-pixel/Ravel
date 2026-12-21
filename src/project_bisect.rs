@@ -668,6 +668,7 @@ fn windows_project_labels_require_exact_development_scope_without_authority() {
         config: ObjectId([2; 32]).to_string(),
         state: "succeeded".into(),
         full_coverage: false,
+        native_programs: None,
         cache_of: None,
         retry_of: None,
         impact: Some(serde_json::json!({"windows_project_snapshot": history})),

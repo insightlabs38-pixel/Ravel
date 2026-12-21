@@ -115,6 +115,7 @@ impl RunStore {
             || plan.definition.isolated_jobs.is_some()
             || plan.definition.tasks.iter().any(|task| {
                 !task.environment.is_empty()
+                    || !task.argv_by_platform.is_empty()
                     || task.argv.first().is_none_or(|word| !word.starts_with("./"))
             })
         {
@@ -747,9 +748,10 @@ fn execute_with_profile(
                 ));
             }
         } else {
-            let mut command = Command::new(&task.argv[0]);
+            let argv = task.native_argv(std::env::consts::OS);
+            let mut command = Command::new(&argv[0]);
             command
-                .args(&task.argv[1..])
+                .args(&argv[1..])
                 .current_dir(&directory)
                 .env_clear()
                 .env("PATH", "/usr/local/bin:/usr/bin:/bin")

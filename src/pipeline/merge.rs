@@ -207,6 +207,7 @@ fn same_execution(base: &Task, side: &Task) -> bool {
     let Task {
         name,
         argv,
+        argv_by_platform,
         needs,
         directory,
         timeout_seconds,
@@ -220,6 +221,7 @@ fn same_execution(base: &Task, side: &Task) -> bool {
     } = base;
     name == &side.name
         && argv == &side.argv
+        && argv_by_platform == &side.argv_by_platform
         && needs == &side.needs
         && directory == &side.directory
         && *timeout_seconds == side.timeout_seconds

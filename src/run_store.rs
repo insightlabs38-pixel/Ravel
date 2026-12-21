@@ -119,6 +119,13 @@ pub struct RunStore {
     #[cfg(all(unix, feature = "signing"))]
     pub(crate) cache_capsules: Option<crate::signing::ActionDonors>,
 }
+#[derive(Clone, Debug, Serialize)]
+pub struct NativeProgramProof {
+    pub os: String,
+    pub arch: String,
+    pub program_set: String,
+}
+
 #[derive(Debug, Serialize)]
 pub struct RunReceipt {
     pub id: Uuid,
@@ -128,6 +135,8 @@ pub struct RunReceipt {
     pub config: String,
     pub state: String,
     pub full_coverage: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub native_programs: Option<NativeProgramProof>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_of: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -757,6 +766,7 @@ impl RunStore {
                 return Err(invalid("multiple reuse receipts for one task"));
             }
         }
+        let native_programs = native_program_proof(c, id, &pipeline)?;
         Ok(RunReceipt {
             id,
             history: hex(history)?,
@@ -765,6 +775,7 @@ impl RunStore {
             config: hex(config)?,
             state,
             full_coverage: coverage.is_none(),
+            native_programs,
             cache_of,
             retry_of: retry_of
                 .map(|id| id.parse::<Uuid>().map_err(io::Error::other))
@@ -1137,6 +1148,66 @@ impl RunStore {
         &self.root
     }
 }
+fn native_program_proof(
+    connection: &Connection,
+    id: Uuid,
+    expected_pipeline: &[u8],
+) -> io::Result<Option<NativeProgramProof>> {
+    let present = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='run_native_programs' AND type='table')",
+        [],
+        |row| row.get::<_, bool>(0),
+    ).map_err(sql_error)?;
+    if !present {
+        return Ok(None);
+    }
+    let recorded = connection
+        .query_row(
+            "SELECT variants.os, variants.arch, variants.program_set, runs.definition
+         FROM run_native_programs variants JOIN runs ON runs.id=variants.run WHERE variants.run=?1",
+            [id.to_string()],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(sql_error)?;
+    let Some((os, arch, program_set, definition)) = recorded else {
+        return Ok(None);
+    };
+    if os.is_empty()
+        || os.len() > 32
+        || arch.is_empty()
+        || arch.len() > 32
+        || !os
+            .bytes()
+            .chain(arch.bytes())
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    {
+        return Err(invalid("invalid recorded native execution platform"));
+    }
+    let definition = Pipeline::parse(&definition)?;
+    if definition.identity()?.0.as_slice() != expected_pipeline
+        || definition
+            .host_program_set(&os, &arch)
+            .is_none_or(|id| id.0.as_slice() != program_set)
+    {
+        return Err(invalid(
+            "recorded native programs do not match the frozen Pipeline",
+        ));
+    }
+    Ok(Some(NativeProgramProof {
+        os,
+        arch,
+        program_set: hex(program_set)?,
+    }))
+}
+
 const RUN_LOG_LIMIT: u64 = (1 << 20) + 128;
 
 fn tail_lines(log: &mut (impl Read + Seek), length: u64, lines: usize) -> io::Result<Vec<u8>> {

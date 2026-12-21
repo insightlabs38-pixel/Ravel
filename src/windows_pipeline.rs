@@ -506,7 +506,7 @@ fn task_path(
     .filter(|p| !p.starts_with(&captured))
     .collect();
     let typed = task
-        .argv
+        .native_argv("windows")
         .first()
         .ok_or_else(|| bad("empty Windows task command"))?;
     let arg = Path::new(typed);
@@ -593,7 +593,7 @@ fn run_task(
     let mut child = Command::new(env::current_exe()?)
         .arg(WORKER)
         .arg(program)
-        .args(&task.argv[1..])
+        .args(&task.native_argv("windows")[1..])
         .current_dir(directory)
         .env_clear()
         .env("SystemRoot", system_root)
