@@ -1,0 +1,37 @@
+{
+  "tested_base": "4a83f4b56720186fcc83559cec7ae518bf6229326d6d60a60ee545be00931b57",
+  "change": "Portable slices now accept a byte-admitted literal path manifest instead of requiring direct flags for each root. Standalone roots are repository-relative; Project roots resolve by exact mounted name. Existing physical output and proof budgets still apply.",
+  "real_proof": "Wide review over 2,200 literal paths in independent Ravel and QOI histories produced an editable two-owner capsule. Standalone materialization admitted 1,100 selected paths. Capture ran with both owners and the Project offline. The returned exact two-component patch set was proposed and qualified under the current protected policy, without moving owner refs.",
+  "controls": "The one-byte-short manifest was refused before materialization, disjoint or missing selected names cannot be guessed, and an older qualifying Run could not approve the new proposal. The native fixture confirms an out-of-scope working file prevents capture rather than silently expanding authority.",
+  "qualification": "Native Linux 17 focused integration tests, strict feature and core lint, 1 MiB CLI and MinGW Windows cross-check.",
+  "reproduce": "python3 scripts/project-review-manifest-holdout.py RAVEL RAVEL_GIT 4f3229a684bb37d8e3199dda6edb552123de33da720477d13dad545b56852e1c QOI_GIT ffb2d2cb74a1de60819b21b939f7209aa53e91c1 --offline-handoff",
+  "receipt": {
+    "exact_scoped_with_other_owner_offline": 30,
+    "explicit_selected_paths": 2200,
+    "from": "39a65c2093abde0196076ea49440130a272e9b2878d882f27595fac962e5ab3d",
+    "independent_git_matched_both_histories": true,
+    "input_crlf_bytes": 74800,
+    "offline_handoff": {
+      "artifact": "4625efb1a692a4c30f2da9057ff24f732261e50a17709340c5ed51a688ef1d7e",
+      "artifact_sha256": "7bb6545d027bbf3cc64d574ed1af90c6c487ac891ef988129939bfed58542959",
+      "new_snapshot": "f2d62e4a5cabfeaeb97401af25ca613bf0a4e976989d75d1368c1bb6114d3820",
+      "offline_capture_with_all_owners_absent": true,
+      "owner_branches_untouched": true,
+      "owner_relative_patch_edits": 2,
+      "patch_set": "b346f955512a9ec382cd2ac46103e5137e65e5f32b789661006d867772687dd8",
+      "project_literal_paths": 2200,
+      "protected_base": "e1e1bc21e701d5787a8b3608127d4b7832af7765e48ff9fa397105b505734663",
+      "qualified_run": "a959082e-3d30-468e-a7cc-8322de227311",
+      "selection": "356f3ccb29e3edde7a9164b349f8f40e6410de0a88319ef25c6b03e219b32c23",
+      "single_repository_literal_paths": 1100
+    },
+    "one_byte_short_refused": true,
+    "payload_verified": false,
+    "qoi_git": "ffb2d2cb74a1de60819b21b939f7209aa53e91c1",
+    "ravel_git": "4f3229a684bb37d8e3199dda6edb552123de33da720477d13dad545b56852e1c",
+    "selected_changed_paths": 60,
+    "standalone_manifest_matched_both": true,
+    "to": "bc311b9917ed1d4728bbcf14680f1f3aeb249570f267284a726d55a1572d89d9",
+    "whole_changed_paths": 62
+  }
+}

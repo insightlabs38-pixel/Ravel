@@ -12,6 +12,7 @@ p.add_argument("engine_git", type=Path)
 p.add_argument("engine_commit")
 p.add_argument("codec_git", type=Path)
 p.add_argument("codec_commit")
+p.add_argument("--offline-handoff", action="store_true")
 a = p.parse_args()
 binary, engine, codec_git = (x.resolve(strict=True) for x in (a.ravel, a.engine_git, a.codec_git))
 
@@ -47,6 +48,20 @@ with tempfile.TemporaryDirectory(prefix="ravel-wide-review-") as folder:
         (repo / "review-grid").mkdir()
         for n, path in enumerate(paths):
             (repo / path).write_text(f"{name} released record {n}\n", encoding="utf-8")
+        if name == "app" and a.offline_handoff:
+            (repo / "wide-handoff.toml").write_text(
+                """schema=1
+name='wide-manifest-handoff'
+isolated_jobs=2
+[[tasks]]
+name='verify'
+argv=['/bin/sh','-ec','cat source/app/review-grid/0000.txt source/codec/review-grid/0000.txt > result.txt']
+inputs=['source/app/review-grid/0000.txt','source/codec/review-grid/0000.txt']
+inputs_only=true
+outputs=['result.txt']
+""", encoding="utf-8"
+            )
+            call(repo, "add", "wide-handoff.toml")
         originals[name] = commit(repo, f"Seed literal {name} review paths")
     project.mkdir()
     call(project, "project", "init", "literal-independent-review")
@@ -98,6 +113,80 @@ with tempfile.TemporaryDirectory(prefix="ravel-wide-review-") as folder:
     assert app_only["paths"] == sorted(path for path in expected if path.startswith("source/app/"))
     assert app_only["from"] == old and app_only["to"] == now
     assert call(project, "project", "snapshot", "show")["snapshot"]["id"] == now
+    handoff_receipt = None
+    if a.offline_handoff:
+        from hashlib import sha256
+        (root / "codec-offline").rename(codec)
+        standalone = root / "standalone-slice"
+        local_paths = ("\n".join(selected) + "\n").encode()
+        single = call(app, "patch", "slice", "--from", updated["app"], "--paths-from", "-",
+                      "--into", standalone, "--portable", source=local_paths)["edit_slice"]
+        assert len(single["paths"]) == 1100 and single["portable_metadata_bytes"] > 0
+        assert not (standalone / "files" / paths[-1]).exists()
+        prior = call(project, "project", "manifest")["manifest_id"]
+        pipeline = call(app, "pipeline", "validate", "wide-handoff.toml")["pipeline"]
+        cfg = subprocess.check_output([binary, "--at", project, "project", "manifest"], text=True)
+        policy = root / "protected.toml"
+        policy.write_text(f'required_pipeline = "{pipeline}"\n{cfg}', encoding="utf-8")
+        call(project, "project", "apply", policy, "--expect", prior)
+
+        def qualify(intent):
+            return call(project, "pipeline", "run", "wide-handoff.toml", "--proposal",
+                        intent["operation"], "--component", "app", "--trusted-host")["run"]
+
+        def publish(intent, run):
+            assert run["state"] == "succeeded", run
+            call(project, "project", "snapshot", "attest", intent["operation"], "--run", run["id"])
+            return call(project, "project", "snapshot", "resume", intent["operation"])["snapshot"]
+
+        protected = call(project, "project", "snapshot", "prepare", "--expect", now)["intent"]
+        original_run = qualify(protected)
+        protected = publish(protected, original_run)
+        authoring = root / "wide-authoring"
+        slice_args = ("patch", "project-slice", "--snapshot", protected["id"], "--paths-from",
+                      manifest, "--into", authoring)
+        fail = call(project, *slice_args, "--paths-byte-budget", str(len(literal)-1), denied=True)
+        assert "path manifest exceeds" in fail and not authoring.exists()
+        selection = call(project, *slice_args, "--paths-byte-budget",
+                         str(len(literal)))["project_edit_slice"]
+        assert sum(len(row["paths"]) for row in selection["components"]) == 2200
+        for row in selection["components"]:
+            work = authoring / row["component"] / "files"
+            assert not (work / paths[-1]).exists()
+            (work / paths[0]).write_text(f"{row['name']} changed offline\n", encoding="utf-8")
+        sealed = root / "sealed-wide-patch"
+        sender_paths = {owner: owner.with_name(owner.name+"-absent") for owner in (app, codec, project)}
+        for owner, offline in sender_paths.items():
+            owner.rename(offline)
+        portable = call(root, "patch", "capture-project-slice", authoring, "--expect-slice",
+                        selection["id"], "--compact", "--into", sealed)["project_patches"]
+        for owner, offline in sender_paths.items():
+            offline.rename(owner)
+        assert len(portable["patches"]) == 2
+        assert all(row["patch"]["paths"] == 1 for row in portable["patches"])
+        proposal = call(project, "patch", "prepare-project-set", sealed, "--expect-set", portable["id"],
+                        "--expect", protected["id"], "-m", "Import exact wide-scoped offline edits",
+                        "--author-name", "Fixture", "--author-email", "fixture@example.test")["intent"]
+        call(project, "project", "snapshot", "attest", proposal["operation"], "--run",
+             original_run["id"], denied=True)
+        new_run = qualify(proposal)
+        published = publish(proposal, new_run)
+        artifact = call(project, "pipeline", "artifacts", new_run["id"], "--project")["artifacts"][0]["artifact"]["id"]
+        out = root / "proof-output"
+        call(project, "pipeline", "export-artifact", artifact, "--project", "--into", out)
+        proof = (out / "result.txt").read_bytes()
+        assert proof == b"app changed offline\ncodec changed offline\n"
+        for name, _, repo, _, _ in owners:
+            assert call(repo, "show", "@")["id"] == updated[name]
+        handoff_receipt = {
+            "single_repository_literal_paths": 1100, "project_literal_paths": 2200,
+            "protected_base": protected["id"], "new_snapshot": published["id"],
+            "selection": selection["id"], "patch_set": portable["id"],
+            "owner_relative_patch_edits": 2, "qualified_run": new_run["id"], "artifact": artifact,
+            "artifact_sha256": sha256(proof).hexdigest(),
+            "offline_capture_with_all_owners_absent": True,
+            "owner_branches_untouched": True,
+        }
     print(json.dumps({
         "ravel_git": a.engine_commit, "qoi_git": a.codec_commit,
         "from": old, "to": now, "explicit_selected_paths": len(picked),
@@ -105,4 +194,5 @@ with tempfile.TemporaryDirectory(prefix="ravel-wide-review-") as folder:
         "selected_changed_paths": len(expected), "exact_scoped_with_other_owner_offline": len(app_only["paths"]),
         "independent_git_matched_both_histories": True, "standalone_manifest_matched_both": True,
         "one_byte_short_refused": True, "payload_verified": False,
+        "offline_handoff": handoff_receipt,
     }, sort_keys=True))

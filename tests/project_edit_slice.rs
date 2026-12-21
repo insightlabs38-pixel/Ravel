@@ -458,3 +458,119 @@ fn pinned_project_edit_slice_captures_atomically_without_any_component_owners() 
     }
     assert_eq!(project.snapshot_ref(&main).unwrap(), Some(newer.id));
 }
+
+#[test]
+fn wide_project_edit_manifest_keeps_exact_absence_boundaries_when_captured_offline() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    let owner_at = root.join("owner");
+    let project_at = root.join("project");
+    let detached = root.join("detached");
+    let patches = root.join("patches");
+    fs::create_dir(&owner_at).unwrap();
+    fs::create_dir(&project_at).unwrap();
+    let owner = Repository::initialize(&owner_at).unwrap();
+    let branch = "main".parse().unwrap();
+    let mut paths = Vec::new();
+    for n in 0..70 {
+        let path = format!("leaf-{n:02}.txt");
+        fs::write(owner_at.join(&path), format!("old {n}\n")).unwrap();
+        paths.push(path);
+    }
+    owner
+        .stage_files(paths.iter().map(|x| x.parse().unwrap()).collect())
+        .unwrap();
+    owner
+        .commit_staged(
+            &branch,
+            Identity {
+                name: b"Fixture".to_vec(),
+                email: b"fixture@example.test".to_vec(),
+                seconds: 150,
+                offset_minutes: 0,
+            },
+            b"Baseline for wide offline authoring".to_vec(),
+        )
+        .unwrap();
+    let project = Project::initialize(&project_at, "wide-authoring").unwrap();
+    let component = project
+        .add_component(
+            &owner,
+            ComponentSpec {
+                name: "app".into(),
+                mount: "owners/app".into(),
+                role: "source".into(),
+                requires: Vec::new(),
+            },
+        )
+        .unwrap();
+    let original = project
+        .prepare_snapshot(&branch, None, &BTreeMap::new())
+        .unwrap();
+    let baseline = project.resume_snapshot(original.operation).unwrap();
+    let input = root.join("paths.txt");
+    let mut input_paths = String::new();
+    for path in &paths[..68] {
+        input_paths.push_str("owners/app/");
+        input_paths.push_str(path);
+        input_paths.push_str("\r\n");
+    }
+    let paths = input_paths;
+    fs::write(&input, &paths).unwrap();
+    let id = baseline.id.to_string();
+    let begin = [
+        "patch",
+        "project-slice",
+        "--snapshot",
+        &id,
+        "--paths-from",
+        input.to_str().unwrap(),
+        "--into",
+        detached.to_str().unwrap(),
+        "--paths-byte-budget",
+    ];
+    let execute = |allowed: usize| {
+        let mut args = begin.to_vec();
+        let allowance = allowed.to_string();
+        args.push(&allowance);
+        cli(&project_at, &args)
+    };
+    assert!(!execute(paths.len() - 1).status.success() && !detached.exists());
+    let selection = json(execute(paths.len()))["project_edit_slice"].clone();
+    assert_eq!(
+        selection["components"][0]["paths"]
+            .as_array()
+            .unwrap()
+            .len(),
+        68
+    );
+    let files = detached.join(component.id.to_string()).join("files");
+    assert!(!files.join("leaf-68.txt").exists());
+    fs::write(files.join("leaf-15.txt"), b"new, exact text").unwrap();
+    let edit = selection["id"].as_str().unwrap();
+    let capture = || {
+        cli(
+            root,
+            &[
+                "patch",
+                "capture-project-slice",
+                detached.to_str().unwrap(),
+                "--expect-slice",
+                edit,
+                "--compact",
+                "--into",
+                patches.to_str().unwrap(),
+            ],
+        )
+    };
+    fs::rename(&owner_at, root.join("inactive-owner")).unwrap();
+    fs::rename(&project_at, root.join("inactive-project")).unwrap();
+    fs::write(files.join("leaf-68.txt"), b"unselected input").unwrap();
+    assert!(!capture().status.success() && !patches.exists());
+    fs::remove_file(files.join("leaf-68.txt")).unwrap();
+    let got = json(capture());
+    let changes = &got["project_patches"]["patches"][0]["patch"];
+    assert_eq!(changes["paths"], 1);
+    assert_eq!(changes["source_from"], baseline.pins[0].commit.to_string());
+    assert!(patches.join("patches.json").is_file());
+}

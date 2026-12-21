@@ -277,6 +277,22 @@ impl Repository {
         self.materialize_selected(revision, into, true, Some(&selection))
     }
 
+    /// Materialize a previously normalized and byte-admitted edit scope.
+    /// The usual Tree and exact output budgets still apply.
+    pub(crate) fn materialize_edit_scope(
+        &self,
+        revision: &Revision,
+        into: &Path,
+        scope: &crate::path::PathScope,
+    ) -> io::Result<Materialized> {
+        let selection = scope
+            .roots()
+            .iter()
+            .map(|path| path.as_str().to_owned())
+            .collect();
+        self.materialize_selected(revision, into, true, Some(&selection))
+    }
+
     #[cfg(unix)]
     pub(crate) fn scoped_inputs(
         &self,

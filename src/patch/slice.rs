@@ -57,10 +57,33 @@ impl Repository {
         into: &Path,
         portable: bool,
     ) -> io::Result<EditSlice> {
+        let scope = PathScope::new(paths, "edit slice requires 1–32 exact path roots")?;
+        self.create_edit_slice_from_scope(revision, &scope, into, portable)
+    }
+
+    /// A text manifest uses the same exact scope as direct selectors.
+    pub fn create_edit_slice_manifest(
+        &self,
+        revision: &Revision,
+        manifest: impl io::BufRead,
+        manifest_bytes: u64,
+        into: &Path,
+        portable: bool,
+    ) -> io::Result<EditSlice> {
+        let scope = PathScope::from_manifest(manifest, manifest_bytes)?;
+        self.create_edit_slice_from_scope(revision, &scope, into, portable)
+    }
+
+    pub(super) fn create_edit_slice_from_scope(
+        &self,
+        revision: &Revision,
+        scope: &PathScope,
+        into: &Path,
+        portable: bool,
+    ) -> io::Result<EditSlice> {
         if !cfg!(any(target_os = "linux", target_os = "macos", windows)) {
             return invalid("edit slices require atomic new-directory publication");
         }
-        let scope = PathScope::new(paths, "edit slice requires 1–32 exact path roots")?;
         let selected = scope.roots().iter().cloned().collect::<Vec<_>>();
         let base = self.inspect_revision(revision)?.id;
         let selected_files = self.commit_files_under(Some(base), scope.roots())?;
@@ -82,14 +105,17 @@ impl Repository {
             paths: selected.iter().map(|p| p.as_str().to_owned()).collect(),
         };
         let raw = serde_json::to_vec(&selected_marker).map_err(io::Error::other)?;
+        if raw.len() as u64 > MARKER_BYTES {
+            return invalid("edit slice selection exceeds its metadata byte budget");
+        }
         let id = crate::object::blob_id(&raw);
         let portable_metadata_bytes = bundle::restore_new(
             &path,
             |private| {
-                self.materialize_paths(&Revision::Commit(base), &private.join(WORK), &selected)?;
+                self.materialize_edit_scope(&Revision::Commit(base), &private.join(WORK), scope)?;
                 crate::io::publish_new(&private.join(MARKER), &raw)?;
                 portable
-                    .then(|| proof::write(self, base, &scope, private))
+                    .then(|| proof::write(self, base, scope, private))
                     .transpose()
             },
             || {},
@@ -215,8 +241,8 @@ impl Repository {
             .iter()
             .map(|p| p.parse::<RepoPath>().map_err(io::Error::other))
             .collect::<io::Result<Vec<_>>>()?;
-        let scope = PathScope::new(&paths, "edit slice requires 1–32 exact path roots")?;
-        if !scope.roots().iter().eq(paths.iter()) {
+        let scope = PathScope::normalize(paths.clone());
+        if paths.is_empty() || !scope.roots().iter().eq(paths.iter()) {
             return invalid("edit slice path roots are not canonical");
         }
         let witness;

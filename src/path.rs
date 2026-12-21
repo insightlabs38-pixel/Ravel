@@ -121,7 +121,7 @@ impl PathScope {
         Ok(Self::normalize(read_literal_path_manifest(reader, limit)?))
     }
 
-    fn normalize(mut sorted: Vec<RepoPath>) -> Self {
+    pub(crate) fn normalize(mut sorted: Vec<RepoPath>) -> Self {
         let mut selected = BTreeSet::new();
         sorted.sort_unstable();
         for path in sorted {

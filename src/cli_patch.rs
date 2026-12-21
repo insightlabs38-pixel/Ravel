@@ -33,8 +33,14 @@ pub(super) enum PatchCommand {
     Slice {
         #[arg(long)]
         from: Revision,
-        #[arg(long, required = true)]
+        #[arg(long, required_unless_present = "paths_from")]
         path: Vec<ravel::path::RepoPath>,
+        /// Read literal repository paths, one per line; "-" reads stdin.
+        #[arg(long, conflicts_with = "path")]
+        paths_from: Option<PathBuf>,
+        /// Maximum manifest bytes (default one MiB).
+        #[arg(long, requires = "paths_from")]
+        paths_byte_budget: Option<u64>,
         #[arg(long)]
         into: PathBuf,
         /// Include exact base metadata for capture without the original repository.
@@ -67,8 +73,14 @@ pub(super) enum PatchCommand {
         #[arg(long)]
         snapshot: ravel::snapshots::SnapshotSelector,
         /// Exact component name and relative path; repeat for more paths or components.
-        #[arg(long, required = true, value_parser = component_path)]
+        #[arg(long, required_unless_present = "paths_from", value_parser = component_path)]
         scope: Vec<Scope>,
+        /// Read literal Project-mounted paths, one per line; "-" reads stdin.
+        #[arg(long, conflicts_with = "scope")]
+        paths_from: Option<PathBuf>,
+        /// Maximum manifest bytes (default one MiB).
+        #[arg(long, requires = "paths_from")]
+        paths_byte_budget: Option<u64>,
         #[arg(long)]
         into: PathBuf,
     },
@@ -185,11 +197,23 @@ pub(super) fn run(cli: &crate::Cli, command: &PatchCommand) -> io::Result<()> {
         PatchCommand::Slice {
             from,
             path,
+            paths_from,
+            paths_byte_budget,
             into,
             portable,
         } => {
             let repo = crate::repository_at(cli)?;
-            let result = repo.create_edit_slice(from, path, into, *portable)?;
+            let result = if let Some(manifest) = paths_from {
+                repo.create_edit_slice_manifest(
+                    from,
+                    crate::open_literal_manifest(manifest)?,
+                    paths_byte_budget.unwrap_or(1 << 20),
+                    into,
+                    *portable,
+                )?
+            } else {
+                repo.create_edit_slice(from, path, into, *portable)?
+            };
             if cli.json {
                 writeln!(out, "{}", json!({"schema":1,"edit_slice":result}))
             } else {
@@ -240,11 +264,22 @@ pub(super) fn run(cli: &crate::Cli, command: &PatchCommand) -> io::Result<()> {
         PatchCommand::ProjectSlice {
             snapshot,
             scope,
+            paths_from,
+            paths_byte_budget,
             into,
         } => {
             let at = cli.at.clone().map_or_else(std::env::current_dir, Ok)?;
             let project = crate::cli_project::project_at(&at)?;
-            let result = project.create_project_edit_slice(snapshot, scope, into)?;
+            let result = if let Some(manifest) = paths_from {
+                project.create_project_edit_slice_manifest(
+                    snapshot,
+                    crate::open_literal_manifest(manifest)?,
+                    paths_byte_budget.unwrap_or(1 << 20),
+                    into,
+                )?
+            } else {
+                project.create_project_edit_slice(snapshot, scope, into)?
+            };
             if cli.json {
                 writeln!(out, "{}", json!({"schema":1,"project_edit_slice":result}))
             } else {

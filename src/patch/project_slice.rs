@@ -105,6 +105,11 @@ pub struct ProjectPatchPreparation<'a> {
     pub payload_byte_budget: Option<u64>,
 }
 
+enum ProjectSliceScopes<'a> {
+    Components(&'a [(String, RepoPath)]),
+    Mounted(Vec<RepoPath>),
+}
+
 impl Project {
     /// Output independent path-local editable slices pinned to one exact
     /// published Snapshot. Only the selected repositories are opened.
@@ -114,10 +119,31 @@ impl Project {
         scopes: &[(String, RepoPath)],
         into: &Path,
     ) -> io::Result<ProjectEditReceipt> {
-        require_atomic_host()?;
         if scopes.is_empty() || scopes.len() > MAX_COMPONENTS * 32 {
             return invalid("a Project edit slice needs explicit component paths");
         }
+        self.create_project_slice_scopes(snapshot, ProjectSliceScopes::Components(scopes), into)
+    }
+
+    /// Adopt the same mounted path inventory used by exact Project review.
+    pub fn create_project_edit_slice_manifest(
+        &self,
+        snapshot: &SnapshotSelector,
+        manifest: impl io::BufRead,
+        manifest_bytes: u64,
+        into: &Path,
+    ) -> io::Result<ProjectEditReceipt> {
+        let paths = crate::path::read_literal_path_manifest(manifest, manifest_bytes)?;
+        self.create_project_slice_scopes(snapshot, ProjectSliceScopes::Mounted(paths), into)
+    }
+
+    fn create_project_slice_scopes(
+        &self,
+        snapshot: &SnapshotSelector,
+        scopes: ProjectSliceScopes<'_>,
+        into: &Path,
+    ) -> io::Result<ProjectEditReceipt> {
+        require_atomic_host()?;
         let into = private_destination(into)?;
         if into.starts_with(&self.info().root) {
             return invalid("Project edit slice must be outside the source Project");
@@ -130,25 +156,48 @@ impl Project {
         let manifest = reader.manifest(snap.manifest)?;
         let bindings = crate::project::bindings(&read)?;
         let mut grouped = BTreeMap::<Uuid, Vec<RepoPath>>::new();
-        for (name, path) in scopes {
-            let component = manifest
-                .manifest
-                .components
-                .iter()
-                .find(|c| c.name == *name)
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "unknown exact Snapshot component name",
-                    )
-                })?;
-            let picks = grouped.entry(component.id).or_default();
-            if picks.len() == 32 {
-                return invalid(
-                    "a Project edit slice allows at most 32 literal paths per component",
-                );
+        match scopes {
+            ProjectSliceScopes::Components(scopes) => {
+                for (name, path) in scopes {
+                    let component = manifest
+                        .manifest
+                        .components
+                        .iter()
+                        .find(|c| c.name == *name)
+                        .ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                "unknown exact Snapshot component name",
+                            )
+                        })?;
+                    let picks = grouped.entry(component.id).or_default();
+                    if picks.len() == 32 {
+                        return invalid(
+                            "a Project edit slice allows at most 32 literal paths per component",
+                        );
+                    }
+                    picks.push(path.clone());
+                }
             }
-            picks.push(path.clone());
+            ProjectSliceScopes::Mounted(paths) => {
+                let mounts: BTreeMap<_, _> = manifest
+                    .manifest
+                    .components
+                    .iter()
+                    .map(|component| (component.mount.as_str(), component.id))
+                    .collect();
+                for path in paths {
+                    let full = path.as_str();
+                    let (owner, relative) = full.match_indices('/')
+                        .find_map(|(cut, _)| mounts.get(&full[..cut]).map(|id| (*id, &full[cut+1..])))
+                        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput,
+                            "edit manifest path must name a file or directory below an exact component mount"))?;
+                    grouped
+                        .entry(owner)
+                        .or_default()
+                        .push(relative.parse().map_err(io::Error::other)?);
+                }
+            }
         }
         if grouped.len() > MAX_COMPONENTS {
             return invalid("too many selected Project edit components");
@@ -176,9 +225,10 @@ impl Project {
                     if load_commit(&repo, pin.commit)?.root != pin.tree {
                         return invalid("selected component differs from the Snapshot Tree");
                     }
-                    let made = repo.create_edit_slice(
+                    let scope = PathScope::normalize(paths);
+                    let made = repo.create_edit_slice_from_scope(
                         &Revision::Commit(pin.commit),
-                        &paths,
+                        &scope,
                         &private.join(component.id.to_string()),
                         true,
                     )?;
