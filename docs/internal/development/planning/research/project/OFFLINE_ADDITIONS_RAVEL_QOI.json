@@ -1,0 +1,25 @@
+{
+    "adoption_base_snapshot": "639a10cc00e052fb4d51b21f7e984432181966a7ce785990cdacd4e28e5e5e4b",
+    "artifact": "550f45f3f83a465079015b2891480dc0da191ef3dbf52031f205a589d8229e5b",
+    "artifact_sha256": "2d75bc1b199362916ccdb5fa9c4825f1c581570de5048694effb5b02ddcae191",
+    "created_exact_reserved_paths": {
+        "app": "src/exact_offline_addition.txt",
+        "codec": "exact_offline_addition.txt"
+    },
+    "dirty_owner_worktree_and_staged_index_unchanged": true,
+    "exact_offline_patch_set": "3a2fcee961b3fd43198e504a1ba880d03432f754625cb0f89e8b78b0a6bc11a6",
+    "native_qoi_input": "ffb2d2cb74a1de60819b21b939f7209aa53e91c1",
+    "native_ravel_input": "4f3229a684bb37d8e3199dda6edb552123de33da720477d13dad545b56852e1c",
+    "offline_capture": true,
+    "old_project_snapshot": "79b8ec50fd1974b7dd929ad784f93c2473a9624b095eada2d0196fcb2840b6c2",
+    "patched_snapshot": "304754e741fb0ccbb3babfdfc0f397b84a92fb3ab64462f5ac026de3c8b08a49",
+    "qualified_run": "af107b99-1591-4406-8618-ebae0f6a7254",
+    "relay_payload_bytes": 116,
+    "retained_new_children": {
+        "17a0fe7e-5728-40b6-8bac-345361e2dd1a": "c5916bc146d0ce4c3d2d08c6f9629ec096b5aacaefc6fad1d8b90d677ff50bc5",
+        "59261e25-4549-4de0-8972-8676e32eeae3": "b18b5f27092f17edb16c4c67e8459135fa201444fe7037e5afe72240512a2169",
+        "750a05e8-52b4-40a1-abd1-9f6293f16c35": "2a6b432be5a68d5989d791830d2c43029e1b58ba9ffec356213aa1b19e237c19"
+    },
+    "retargeted_verified_descendant": true,
+    "wrong_run_and_unqualified_refused": true
+}

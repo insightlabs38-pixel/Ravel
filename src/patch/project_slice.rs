@@ -1,6 +1,9 @@
 //! Prepare an explicit edit handoff from one Project Snapshot and capture
 //! ordinary native patches without inventing a Project commit or moving refs.
-use super::{slice::private_destination, *};
+use super::{
+    slice::{ExpectedComponentSlice, private_destination},
+    *,
+};
 use crate::{
     format::Identity,
     history::load_commit,
@@ -43,6 +46,8 @@ struct ComponentSlice {
     base: String,
     slice: String,
     paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    absent_paths: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -121,10 +126,26 @@ impl Project {
         scopes: &[(String, RepoPath)],
         into: &Path,
     ) -> io::Result<ProjectEditReceipt> {
+        self.create_project_edit_slice_with_absent_paths(snapshot, scopes, into, false)
+    }
+
+    /// Optionally reserve missing names as exact prospective ordinary files.
+    pub fn create_project_edit_slice_with_absent_paths(
+        &self,
+        snapshot: &SnapshotSelector,
+        scopes: &[(String, RepoPath)],
+        into: &Path,
+        allow_missing: bool,
+    ) -> io::Result<ProjectEditReceipt> {
         if scopes.is_empty() || scopes.len() > MAX_COMPONENTS * 32 {
             return invalid("a Project edit slice needs explicit component paths");
         }
-        self.create_project_slice_scopes(snapshot, ProjectSliceScopes::Components(scopes), into)
+        self.create_project_slice_scopes(
+            snapshot,
+            ProjectSliceScopes::Components(scopes),
+            into,
+            allow_missing,
+        )
     }
 
     /// Adopt the same mounted path inventory used by exact Project review.
@@ -134,9 +155,15 @@ impl Project {
         manifest: impl io::BufRead,
         manifest_bytes: u64,
         into: &Path,
+        allow_missing: bool,
     ) -> io::Result<ProjectEditReceipt> {
         let paths = crate::path::read_literal_path_manifest(manifest, manifest_bytes)?;
-        self.create_project_slice_scopes(snapshot, ProjectSliceScopes::Mounted(paths), into)
+        self.create_project_slice_scopes(
+            snapshot,
+            ProjectSliceScopes::Mounted(paths),
+            into,
+            allow_missing,
+        )
     }
 
     fn create_project_slice_scopes(
@@ -144,6 +171,7 @@ impl Project {
         snapshot: &SnapshotSelector,
         scopes: ProjectSliceScopes<'_>,
         into: &Path,
+        allow_missing: bool,
     ) -> io::Result<ProjectEditReceipt> {
         require_atomic_host()?;
         let into = private_destination(into)?;
@@ -233,6 +261,7 @@ impl Project {
                         &scope,
                         &private.join(component.id.to_string()),
                         true,
+                        allow_missing,
                     )?;
                     components.push(ComponentSlice {
                         component: component.id,
@@ -241,10 +270,15 @@ impl Project {
                         base: made.base,
                         slice: made.id,
                         paths: made.paths,
+                        absent_paths: made.absent_paths,
                     });
                 }
                 let selection = ProjectSelection {
-                    schema: 1,
+                    schema: if components.iter().any(|row| !row.absent_paths.is_empty()) {
+                        2
+                    } else {
+                        1
+                    },
                     project: snap.project,
                     snapshot: snap.id.to_string(),
                     components,
@@ -308,7 +342,11 @@ impl Project {
             &raw,
             "Project edit selection is not canonical",
         )?;
-        if selection.schema != 1
+        let reserved = selection
+            .components
+            .iter()
+            .any(|row| !row.absent_paths.is_empty());
+        if !matches!((selection.schema, reserved), (1, false) | (2, true))
             || selection.project.is_nil()
             || !(1..=MAX_COMPONENTS).contains(&selection.components.len())
         {
@@ -351,6 +389,12 @@ impl Project {
                         expected,
                         &private.join(&name),
                         options,
+                        Some(ExpectedComponentSlice {
+                            repository: row.repository,
+                            base: &row.base,
+                            paths: &row.paths,
+                            absent_paths: &row.absent_paths,
+                        }),
                     )?;
                     if let Some(patch) = captured {
                         if patch.source_from != row.base {

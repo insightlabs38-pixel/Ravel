@@ -38,6 +38,9 @@ pub(super) enum PatchCommand {
         /// Read literal repository paths, one per line; "-" reads stdin.
         #[arg(long, conflicts_with = "path")]
         paths_from: Option<PathBuf>,
+        /// Treat an absent selected path as one reserved new file under an existing directory.
+        #[arg(long)]
+        allow_missing: bool,
         /// Maximum manifest bytes (default one MiB).
         #[arg(long, requires = "paths_from")]
         paths_byte_budget: Option<u64>,
@@ -78,6 +81,9 @@ pub(super) enum PatchCommand {
         /// Read literal Project-mounted paths, one per line; "-" reads stdin.
         #[arg(long, conflicts_with = "scope")]
         paths_from: Option<PathBuf>,
+        /// Treat an absent selected path as one reserved new file under an existing directory.
+        #[arg(long)]
+        allow_missing: bool,
         /// Maximum manifest bytes (default one MiB).
         #[arg(long, requires = "paths_from")]
         paths_byte_budget: Option<u64>,
@@ -202,6 +208,7 @@ pub(super) fn run(cli: &crate::Cli, command: &PatchCommand) -> io::Result<()> {
             path,
             paths_from,
             paths_byte_budget,
+            allow_missing,
             into,
             portable,
         } => {
@@ -213,7 +220,10 @@ pub(super) fn run(cli: &crate::Cli, command: &PatchCommand) -> io::Result<()> {
                     paths_byte_budget.unwrap_or(1 << 20),
                     into,
                     *portable,
+                    *allow_missing,
                 )?
+            } else if *allow_missing {
+                repo.create_edit_slice_with_absent_paths(from, path, into, *portable)?
             } else {
                 repo.create_edit_slice(from, path, into, *portable)?
             };
@@ -269,6 +279,7 @@ pub(super) fn run(cli: &crate::Cli, command: &PatchCommand) -> io::Result<()> {
             scope,
             paths_from,
             paths_byte_budget,
+            allow_missing,
             into,
         } => {
             let at = cli.at.clone().map_or_else(std::env::current_dir, Ok)?;
@@ -279,9 +290,15 @@ pub(super) fn run(cli: &crate::Cli, command: &PatchCommand) -> io::Result<()> {
                     crate::open_literal_manifest(manifest)?,
                     paths_byte_budget.unwrap_or(1 << 20),
                     into,
+                    *allow_missing,
                 )?
             } else {
-                project.create_project_edit_slice(snapshot, scope, into)?
+                project.create_project_edit_slice_with_absent_paths(
+                    snapshot,
+                    scope,
+                    into,
+                    *allow_missing,
+                )?
             };
             if cli.json {
                 writeln!(out, "{}", json!({"schema":1,"project_edit_slice":result}))

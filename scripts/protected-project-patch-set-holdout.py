@@ -14,6 +14,7 @@ p.add_argument("engine_commit")
 p.add_argument("codec_git", type=Path)
 p.add_argument("codec_commit")
 p.add_argument("--retarget", action="store_true")
+p.add_argument("--reserve", action="store_true")
 a = p.parse_args()
 binpath, engine, qoi = (x.resolve(strict=True) for x in (a.ravel, a.engine_git, a.codec_git))
 
@@ -87,9 +88,16 @@ outputs=['assembly.txt']
     old_run = qualify(start)
     protected_tip = publish(start, old_run)
     workspace = root / "portable-edit-slice"
+    reserve = {"app": "src/exact_offline_addition.txt",
+               "codec": "exact_offline_addition.txt"} if a.reserve else {}
+    options = []
+    if reserve:
+        options.extend(("--allow-missing", "--scope", f"app:{reserve['app']}",
+                        "--scope", f"codec:{reserve['codec']}"))
     selection = run(project, "patch", "project-slice", "--snapshot", protected_tip["id"],
                     "--scope", "app:handoff.txt", "--scope", "codec:handoff.txt",
-                    "--into", workspace)["project_edit_slice"]
+                    *options, "--into", workspace)["project_edit_slice"]
+    assert selection["schema"] == (2 if reserve else 1)
     for selected in selection["components"]:
         path = workspace / selected["component"] / "files/handoff.txt"
         path.write_text(f"{selected['name']} edited offline\n", encoding="utf-8")
@@ -98,6 +106,12 @@ outputs=['assembly.txt']
         offline = root / (owner.name + "-offline")
         owner.rename(offline)
         away[offline] = owner
+    for selected in selection["components"]:
+        name = selected["name"]
+        if name in reserve:
+            assert selected["absent_paths"] == [reserve[name]]
+            (workspace / selected["component"] / "files" / reserve[name]).write_text(
+                f"{name} created with both owners offline\n", encoding="utf-8")
     patch_dir = root / "verified-handoff"
     patches = run(editing, "patch", "capture-project-slice", workspace, "--expect-slice",
                   selection["id"], "--compact", "--into", patch_dir)["project_patches"]
@@ -168,7 +182,17 @@ outputs=['assembly.txt']
     if a.retarget:
         touched = run(project, "project", "snapshot", "diff", adoption_base["id"], final["id"],
                       "--name-only")["diff"]["paths"]
-        assert touched == ["app/handoff.txt", "codec/handoff.txt"]
+        assert touched == sorted(["app/handoff.txt", "codec/handoff.txt"] +
+                                 [f"{name}/{path}" for name, path in reserve.items()])
+    if reserve:
+        mounted = root / "checked-new-files"
+        run(project, "project", "workspace", "create", "new-files", "--from", final["id"])
+        run(project, "project", "workspace", "materialize", "new-files",
+            *[word for name, path in reserve.items() for word in ("--select", f"{name}/{path}")],
+            "--into", mounted)
+        for name, path in reserve.items():
+            assert (mounted / name / path).read_text() == f"{name} created with both owners offline\n"
+            assert not (root / name / path).exists()
     for (name, owner), status in zip((("app", app), ("codec", codec)), statuses):
         assert run(owner, "show", "@")["id"] == base_pins[name]
         assert run(owner, "status", "--tracked-only") == status
@@ -182,4 +206,5 @@ outputs=['assembly.txt']
         "artifact_sha256": sha256(bytes_).hexdigest(),
         "offline_capture": True, "dirty_owner_worktree_and_staged_index_unchanged": True,
         "wrong_run_and_unqualified_refused": True,
+        "created_exact_reserved_paths": reserve,
     }, sort_keys=True))

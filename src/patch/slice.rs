@@ -29,6 +29,8 @@ pub struct EditSlice {
     pub repository: Uuid,
     pub base: String,
     pub paths: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub absent_paths: Vec<String>,
     pub portable_metadata_bytes: Option<u64>,
 }
 
@@ -39,6 +41,15 @@ struct Selection {
     repository: Uuid,
     base: String,
     paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    absent_paths: Vec<String>,
+}
+
+pub(super) struct ExpectedComponentSlice<'a> {
+    pub repository: Uuid,
+    pub base: &'a str,
+    pub paths: &'a [String],
+    pub absent_paths: &'a [String],
 }
 
 #[derive(Clone, Copy, Default)]
@@ -58,7 +69,19 @@ impl Repository {
         portable: bool,
     ) -> io::Result<EditSlice> {
         let scope = PathScope::new(paths, "edit slice requires 1–32 exact path roots")?;
-        self.create_edit_slice_from_scope(revision, &scope, into, portable)
+        self.create_edit_slice_from_scope(revision, &scope, into, portable, false)
+    }
+
+    /// Additionally reserve exact prospective file names under existing directories.
+    pub fn create_edit_slice_with_absent_paths(
+        &self,
+        revision: &Revision,
+        paths: &[RepoPath],
+        into: &Path,
+        portable: bool,
+    ) -> io::Result<EditSlice> {
+        let scope = PathScope::new(paths, "edit slice requires 1–32 exact path roots")?;
+        self.create_edit_slice_from_scope(revision, &scope, into, portable, true)
     }
 
     /// A text manifest uses the same exact scope as direct selectors.
@@ -69,9 +92,10 @@ impl Repository {
         manifest_bytes: u64,
         into: &Path,
         portable: bool,
+        allow_missing: bool,
     ) -> io::Result<EditSlice> {
         let scope = PathScope::from_manifest(manifest, manifest_bytes)?;
-        self.create_edit_slice_from_scope(revision, &scope, into, portable)
+        self.create_edit_slice_from_scope(revision, &scope, into, portable, allow_missing)
     }
 
     pub(super) fn create_edit_slice_from_scope(
@@ -80,29 +104,41 @@ impl Repository {
         scope: &PathScope,
         into: &Path,
         portable: bool,
+        allow_missing: bool,
     ) -> io::Result<EditSlice> {
         if !cfg!(any(target_os = "linux", target_os = "macos", windows)) {
             return invalid("edit slices require atomic new-directory publication");
         }
         let selected = scope.roots().iter().cloned().collect::<Vec<_>>();
-        let base = self.inspect_revision(revision)?.id;
-        let selected_files = self.commit_files_under(Some(base), scope.roots())?;
-        if selected_files.is_empty()
-            || !selected_files
-                .values()
-                .all(|(mode, _)| matches!(mode, Mode::File | Mode::Executable))
-        {
-            return invalid("edit slice requires a nonempty selection of ordinary committed files");
+        let revision = self.inspect_revision(revision)?;
+        let base = revision.id;
+        let absent = absent_roots(self, revision.commit.root, scope)?;
+        if !allow_missing && !absent.is_empty() {
+            return invalid(
+                "edit slice path is missing; reserve exact additions with --allow-missing",
+            );
         }
+        verify_slice_files(
+            &self.commit_files_under(Some(base), scope.roots())?,
+            &absent,
+        )?;
+        let present = PathScope::normalize(
+            selected
+                .iter()
+                .filter(|path| !absent.contains(*path))
+                .cloned()
+                .collect(),
+        );
         let path = private_destination(into)?;
         if path.starts_with(&self.info().root) {
             return invalid("edit slice must be outside the source worktree");
         }
         let selected_marker = Selection {
-            schema: 1,
+            schema: if absent.is_empty() { 1 } else { 2 },
             repository: self.info().id,
             base: base.to_string(),
             paths: selected.iter().map(|p| p.as_str().to_owned()).collect(),
+            absent_paths: absent.iter().map(|p| p.as_str().to_owned()).collect(),
         };
         let raw = serde_json::to_vec(&selected_marker).map_err(io::Error::other)?;
         if raw.len() as u64 > MARKER_BYTES {
@@ -112,7 +148,15 @@ impl Repository {
         let portable_metadata_bytes = bundle::restore_new(
             &path,
             |private| {
-                self.materialize_edit_scope(&Revision::Commit(base), &private.join(WORK), scope)?;
+                let work = private.join(WORK);
+                if present.roots().is_empty() {
+                    fs::create_dir(&work)?;
+                } else {
+                    self.materialize_edit_scope(&Revision::Commit(base), &work, &present)?;
+                }
+                if !absent.is_empty() {
+                    prepare_reserved_parents(&work, &absent)?;
+                }
                 crate::io::publish_new(&private.join(MARKER), &raw)?;
                 portable
                     .then(|| proof::write(self, base, scope, private))
@@ -125,6 +169,7 @@ impl Repository {
             repository: selected_marker.repository,
             base: selected_marker.base,
             paths: selected_marker.paths,
+            absent_paths: selected_marker.absent_paths,
             portable_metadata_bytes,
         })
     }
@@ -205,7 +250,7 @@ impl Repository {
         }
         require_new_patch(&destination)?;
         let root = Dir::open_ambient_dir(&capsule, ambient_authority())?;
-        Self::capture_from_dir(source, &root, expected_slice, &destination, options)?
+        Self::capture_from_dir(source, &root, expected_slice, &destination, options, None)?
             .ok_or_else(|| invalid_error("edit slice contains no changes"))
     }
 
@@ -215,6 +260,7 @@ impl Repository {
         expected_slice: ObjectId,
         destination: &Path,
         options: EditCaptureOptions,
+        component: Option<ExpectedComponentSlice<'_>>,
     ) -> io::Result<Option<PatchReceipt>> {
         let mut flags = OpenOptions::new();
         flags.read(true).follow(FollowSymlinks::No);
@@ -229,8 +275,20 @@ impl Repository {
         }
         let marker: Selection = serde_json::from_slice(&raw).map_err(io::Error::other)?;
         crate::io::require_canonical_json(&marker, &raw, "edit slice selection is not canonical")?;
-        if marker.schema != 1 || source.is_some_and(|repo| marker.repository != repo.info().id) {
+        if !matches!(
+            (marker.schema, marker.absent_paths.is_empty()),
+            (1, true) | (2, false)
+        ) || source.is_some_and(|repo| marker.repository != repo.info().id)
+        {
             return invalid("edit slice belongs to another source repository");
+        }
+        if component.is_some_and(|row| {
+            row.repository != marker.repository
+                || row.base != marker.base
+                || row.paths != marker.paths
+                || row.absent_paths != marker.absent_paths
+        }) {
+            return invalid("component edit slice differs from its pinned Project selection");
         }
         let base = marker.base.parse::<ObjectId>().map_err(io::Error::other)?;
         if base.to_string() != marker.base {
@@ -253,20 +311,22 @@ impl Repository {
             &proof::read(root, base, &scope, witness.path())?
         };
         let baseline = crate::history::load_commit(baseline_repo, base)?;
-        let before = baseline_repo.commit_files_under(Some(base), scope.roots())?;
-        if before.is_empty()
-            || !before
-                .values()
-                .all(|(mode, _)| matches!(mode, Mode::File | Mode::Executable))
+        let absent = absent_roots(baseline_repo, baseline.root, &scope)?;
+        if !absent
+            .iter()
+            .map(RepoPath::as_str)
+            .eq(marker.absent_paths.iter().map(String::as_str))
         {
-            return invalid("edit slice requires a nonempty selection of ordinary committed files");
+            return invalid("edit slice reservation does not match exact base absence");
         }
+        let before = baseline_repo.commit_files_under(Some(base), scope.roots())?;
+        verify_slice_files(&before, &absent)?;
         let work = root.open_dir_nofollow(WORK)?;
         let mut inventory = Inventory {
             track_empty: options.topology,
             ..Inventory::default()
         };
-        scan(&work, "", &scope, &mut inventory, 0)?;
+        scan(&work, "", &scope, &absent, &mut inventory, 0)?;
         if options.topology
             && inventory.empty_directories.iter().any(|empty| {
                 before.contains_key(empty.as_str())
@@ -393,6 +453,102 @@ impl Repository {
     }
 }
 
+fn prepare_reserved_parents(work: &Path, absent: &BTreeSet<RepoPath>) -> io::Result<()> {
+    let directories: BTreeSet<_> = absent
+        .iter()
+        .flat_map(|path| {
+            let name = path.as_str();
+            name.match_indices('/').map(move |(cut, _)| &name[..cut])
+        })
+        .collect();
+    for parent in &directories {
+        let path = work.join(parent);
+        match fs::create_dir(&path) {
+            Ok(()) => (),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists && path.is_dir() => (),
+            Err(error) => return Err(error),
+        }
+    }
+    for directory in directories.into_iter().rev() {
+        crate::io::sync_directory(&work.join(directory))?;
+    }
+    crate::io::sync_directory(work)
+}
+
+fn verify_slice_files(
+    files: &BTreeMap<RepoPath, (Mode, ObjectId)>,
+    absent: &BTreeSet<RepoPath>,
+) -> io::Result<()> {
+    if (files.is_empty() && absent.is_empty())
+        || !files
+            .values()
+            .all(|(mode, _)| matches!(mode, Mode::File | Mode::Executable))
+    {
+        return invalid("edit slice requires ordinary files or exactly reserved additions");
+    }
+    Ok(())
+}
+
+fn absent_roots(
+    repo: &Repository,
+    root: ObjectId,
+    scope: &PathScope,
+) -> io::Result<BTreeSet<RepoPath>> {
+    let requested: Vec<_> = scope.roots().iter().collect();
+    let locations = crate::restore::tree_entries(repo, root, &requested)?;
+    let absent: BTreeSet<_> = requested
+        .into_iter()
+        .zip(locations)
+        .filter_map(|(path, found)| found.is_none().then_some(path.clone()))
+        .collect();
+    if absent.is_empty() {
+        return Ok(absent);
+    }
+    let mut parents = BTreeMap::<Option<RepoPath>, Vec<&str>>::new();
+    for path in &absent {
+        let (parent, leaf) = path
+            .as_str()
+            .rsplit_once('/')
+            .map_or((None, path.as_str()), |(dir, leaf)| (Some(dir), leaf));
+        let parent = parent
+            .map(|dir| dir.parse::<RepoPath>().map_err(io::Error::other))
+            .transpose()?;
+        parents.entry(parent).or_default().push(leaf);
+    }
+    let directories: Vec<_> = parents.keys().flatten().collect();
+    let pins = crate::restore::tree_entries(repo, root, &directories)?;
+    let mut by_id = directories.into_iter().zip(pins);
+    for (parent, leaves) in &parents {
+        let tree = if let Some(parent) = parent {
+            let Some((actual, Some((Mode::Directory, id)))) = by_id.next() else {
+                return invalid("a reserved edit path needs an existing ordinary parent directory");
+            };
+            if actual != parent {
+                return invalid("reserved edit parent order is inconsistent");
+            }
+            id
+        } else {
+            root
+        };
+        let mut folded = BTreeSet::new();
+        for leaf in leaves {
+            if !folded.insert(crate::path::portable_spelling(leaf)) {
+                return invalid("reserved edit paths have portable case aliases");
+            }
+        }
+        let MetadataObject::Tree(entries) = repo.pool().get_metadata(tree, Kind::Tree)? else {
+            return invalid("reserved edit parent is not a Tree");
+        };
+        if entries.iter().any(|entry| {
+            std::str::from_utf8(&entry.name)
+                .is_ok_and(|name| folded.contains(&crate::path::portable_spelling(name)))
+        }) {
+            return invalid("reserved edit path is a portable alias of an existing name");
+        }
+    }
+    Ok(absent)
+}
+
 pub(super) fn private_destination(path: &Path) -> io::Result<PathBuf> {
     let leaf = path
         .file_name()
@@ -422,6 +578,7 @@ fn scan(
     dir: &Dir,
     prefix: &str,
     scope: &PathScope,
+    absent: &BTreeSet<RepoPath>,
     inventory: &mut Inventory,
     depth: usize,
 ) -> io::Result<()> {
@@ -447,9 +604,12 @@ fn scan(
         }
         let file: RepoPath = path.parse().map_err(io::Error::other)?;
         let kind = entry.file_type()?;
+        if kind.is_dir() && absent.contains(&file) {
+            return invalid("a reserved edit path must become an ordinary file, not a directory");
+        }
         if kind.is_dir() && (scope.contains(&path) || scope.may_contain(&path)) {
             let child = dir.open_dir_nofollow(name)?;
-            scan(&child, &path, scope, inventory, depth + 1)?;
+            scan(&child, &path, scope, absent, inventory, depth + 1)?;
         } else if kind.is_file() && scope.contains(&path) {
             inventory.paths.insert(file);
         } else {
