@@ -15,12 +15,18 @@ use std::{
     io,
     ops::Range,
 };
-use toml_edit::{ImDocument, Item, Table};
+use toml_edit::{ArrayOfTables, ImDocument, Item, Table};
 
 const MAX_FILE: usize = 256 << 10;
 const MAX_VALUES: usize = 8192;
 const MAX_DEPTH: usize = 64;
-type KeyPath = Vec<String>;
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum KeyPart {
+    Field(String),
+    NamedRow(String),
+}
+type KeyPath = Vec<KeyPart>;
+type ArrayNames = BTreeMap<KeyPath, BTreeSet<String>>;
 
 #[derive(Debug, Serialize)]
 pub struct TomlMergePlan {
@@ -37,7 +43,7 @@ pub struct TomlMergePlan {
 
 struct Plan {
     merged: Option<String>,
-    conflicts: Vec<KeyPath>,
+    conflicts: Vec<Vec<String>>,
     layout_conflict: Option<&'static str>,
 }
 
@@ -48,14 +54,19 @@ struct Layout<'a> {
 }
 
 impl<'a> Layout<'a> {
-    fn parse(input: &'a str) -> io::Result<Self> {
-        if input.len() > MAX_FILE {
-            return Err(invalid("TOML value merge exceeds 256 KiB per input"));
-        }
-        let document = ImDocument::parse(input)
-            .map_err(|e| invalid(&format!("TOML input could not be parsed: {e}")))?;
+    fn from_document(
+        input: &'a str,
+        document: &ImDocument<&str>,
+        arrays: &BTreeSet<KeyPath>,
+    ) -> io::Result<Self> {
         let mut ranges = BTreeMap::new();
-        collect(document.as_table(), &mut Vec::new(), &mut ranges)?;
+        collect(
+            document.as_table(),
+            &mut Vec::new(),
+            &mut ranges,
+            arrays,
+            false,
+        )?;
         let mut order: Vec<_> = ranges.keys().cloned().collect();
         order.sort_unstable_by_key(|key| ranges[key].start);
         let mut previous = 0;
@@ -101,18 +112,82 @@ impl<'a> Layout<'a> {
     }
 }
 
+fn parse_document(input: &str) -> io::Result<ImDocument<&str>> {
+    if input.len() > MAX_FILE {
+        return Err(invalid("TOML value merge exceeds 256 KiB per input"));
+    }
+    ImDocument::parse(input).map_err(|e| invalid(&format!("TOML input could not be parsed: {e}")))
+}
+
+/// A name is only an identity when every row in the array has exactly one
+/// distinct, nonempty string name. Unidentified arrays keep their old opaque
+/// treatment, including all formatting and comments.
+fn row_names(rows: &ArrayOfTables) -> Option<Vec<&str>> {
+    let mut seen = BTreeSet::new();
+    rows.iter()
+        .map(|row| {
+            let name = row.get("name")?.as_value()?.as_str()?;
+            if name.is_empty() || name.len() > 512 || !seen.insert(name) {
+                return None;
+            }
+            Some(name)
+        })
+        .collect()
+}
+
+fn scan_arrays(table: &Table, path: &mut KeyPath, candidates: &mut ArrayNames) -> io::Result<()> {
+    check_depth(path)?;
+    for (key, item) in table.iter() {
+        path.push(KeyPart::Field(key.to_owned()));
+        match item {
+            Item::Table(nested) => scan_arrays(nested, path, candidates)?,
+            Item::ArrayOfTables(rows) => {
+                if let Some(names) = row_names(rows) {
+                    if candidates.len() == MAX_VALUES {
+                        return Err(invalid("TOML merge exceeds its named array count"));
+                    }
+                    candidates.insert(
+                        path.clone(),
+                        names.iter().map(|n| (*n).to_owned()).collect(),
+                    );
+                    for (row, name) in rows.iter().zip(names) {
+                        path.push(KeyPart::NamedRow(name.to_owned()));
+                        scan_arrays(row, path, candidates)?;
+                        path.pop();
+                    }
+                }
+            }
+            _ => (),
+        }
+        path.pop();
+    }
+    Ok(())
+}
+
+fn check_depth(path: &KeyPath) -> io::Result<()> {
+    if path.len() >= MAX_DEPTH {
+        return Err(invalid("TOML value merge exceeds 64 table components"));
+    }
+    Ok(())
+}
+
 fn collect(
     table: &Table,
     path: &mut KeyPath,
     ranges: &mut BTreeMap<KeyPath, Range<usize>>,
+    arrays: &BTreeSet<KeyPath>,
+    named_row: bool,
 ) -> io::Result<()> {
-    if path.len() >= MAX_DEPTH {
-        return Err(invalid("TOML value merge exceeds 64 table components"));
-    }
+    check_depth(path)?;
     for (key, item) in table.iter() {
-        path.push(key.to_owned());
+        if named_row && key == "name" {
+            // Name bytes remain part of the template, not a separately
+            // editable value that could silently repoint a collected span.
+            continue;
+        }
+        path.push(KeyPart::Field(key.to_owned()));
         match item {
-            Item::Table(nested) => collect(nested, path, ranges)?,
+            Item::Table(nested) => collect(nested, path, ranges, arrays, false)?,
             Item::Value(value) => {
                 if ranges.len() == MAX_VALUES {
                     return Err(invalid("TOML value merge exceeds its value count"));
@@ -124,8 +199,15 @@ fn collect(
                     return Err(invalid("TOML parser returned a duplicate canonical key"));
                 }
             }
-            // Array-of-table membership and order stay opaque in the
-            // exact outer layout rather than being aligned heuristically.
+            Item::ArrayOfTables(rows) if arrays.contains(path) => {
+                let names = row_names(rows)
+                    .ok_or_else(|| invalid("merged TOML changed an aligned array identity"))?;
+                for (row, name) in rows.iter().zip(names) {
+                    path.push(KeyPart::NamedRow(name.to_owned()));
+                    collect(row, path, ranges, arrays, true)?;
+                    path.pop();
+                }
+            }
             Item::ArrayOfTables(_) => (),
             Item::None => return Err(invalid("TOML parser returned an absent table entry")),
         }
@@ -134,11 +216,39 @@ fn collect(
     Ok(())
 }
 
+fn display_path(path: &KeyPath) -> Vec<String> {
+    path.iter()
+        .map(|part| match part {
+            KeyPart::Field(key) => key.clone(),
+            KeyPart::NamedRow(row) => format!("[name={row:?}]"),
+        })
+        .collect()
+}
+
 fn plan_values(base: &str, ours: &str, theirs: &str) -> io::Result<Plan> {
+    let documents = [
+        parse_document(base)?,
+        parse_document(ours)?,
+        parse_document(theirs)?,
+    ];
+    let mut names = [ArrayNames::new(), ArrayNames::new(), ArrayNames::new()];
+    for (document, candidates) in documents.iter().zip(&mut names) {
+        scan_arrays(document.as_table(), &mut Vec::new(), candidates)?;
+    }
+    // Only align arrays whose full identity set is the same on all sides.
+    // Membership changes use the old opaque layout comparison. Order and
+    // all comments also stay subject to the outer-layout agreement.
+    let arrays = names[0]
+        .iter()
+        .filter(|(path, keys)| {
+            names[1].get(*path) == Some(*keys) && names[2].get(*path) == Some(*keys)
+        })
+        .map(|(path, _)| path.clone())
+        .collect();
     let [base, ours, theirs] = [
-        Layout::parse(base)?,
-        Layout::parse(ours)?,
-        Layout::parse(theirs)?,
+        Layout::from_document(base, &documents[0], &arrays)?,
+        Layout::from_document(ours, &documents[1], &arrays)?,
+        Layout::from_document(theirs, &documents[2], &arrays)?,
     ];
     let unresolved = |why| Plan {
         merged: None,
@@ -170,7 +280,7 @@ fn plan_values(base: &str, ours: &str, theirs: &str) -> io::Result<Plan> {
         } else if local == original {
             selected.insert(key.clone(), incoming);
         } else {
-            conflicts.push(key.clone());
+            conflicts.push(display_path(key));
         }
     }
     if !conflicts.is_empty() {
@@ -189,7 +299,8 @@ fn plan_values(base: &str, ours: &str, theirs: &str) -> io::Result<Plan> {
         stop = span.end;
     }
     append_bounded(&mut output, &template.input[stop..])?;
-    let check = Layout::parse(&output)?;
+    let document = parse_document(&output)?;
+    let check = Layout::from_document(&output, &document, &arrays)?;
     if !check.same_layout(template)
         || check
             .ranges
@@ -360,6 +471,62 @@ mod tests {
         assert_eq!(
             plan_values(a, c, b).unwrap().merged.as_deref(),
             Some(expected.as_str())
+        );
+    }
+
+    #[test]
+    fn named_pipeline_rows_merge_exact_values_across_one_reordering() {
+        let header = "schema=1\nname='release'\nisolated_jobs=2\n";
+        let first = "# build the exact site\n[[tasks]]\nname='build'\nargv=['/bin/sh','-ec','printf site > site.html']\noutputs=['site.html']\ntimeout_seconds=10\n";
+        let second = "# keep the verification last in the dependency graph\n[[tasks]]\nname='verify'\nneeds=['build']\nargv=['/bin/sh','-ec','test -s site.html']\ntimeout_seconds=12\n";
+        let later_build = first.replace("=10", " = 30");
+        let stronger_verify = second.replace(
+            "test -s site.html",
+            "test -s site.html && test -r site.html",
+        );
+        let base = format!("{header}{first}{second}");
+        let ours = format!("{header}{second}{later_build}");
+        let theirs = format!("{header}{first}{stronger_verify}");
+        let expected = format!("{header}{stronger_verify}{later_build}");
+        let merged = plan_values(&base, &ours, &theirs).unwrap().merged.unwrap();
+        assert_eq!(merged, expected);
+        assert!(crate::pipeline::Pipeline::parse(&merged).is_ok());
+        assert_eq!(
+            plan_values(&base, &theirs, &ours).unwrap().merged.unwrap(),
+            expected
+        );
+        let same_field = base.replace("=10", "=20");
+        let conflict = plan_values(&base, &ours, &same_field).unwrap();
+        assert!(conflict.merged.is_none());
+        assert_eq!(
+            conflict.conflicts,
+            vec![vec!["tasks", "[name=\"build\"]", "timeout_seconds"]]
+        );
+    }
+
+    #[test]
+    fn named_rows_do_not_guess_membership_or_align_duplicates() {
+        let base = "[[tasks]]\nname='a'\nx=1\n[[tasks]]\nname='b'\nx=2\n";
+        let rename = base.replace("name='a'", "name='c'");
+        let update = base.replace("x=1", "x=3");
+        assert!(
+            plan_values(base, &rename, &update)
+                .unwrap()
+                .merged
+                .is_none()
+        );
+        let duplicate = base.replace("name='b'", "name='a'");
+        let left = duplicate.replace("x=1", "x=3");
+        let right = duplicate.replace("x=2", "x=4");
+        assert!(
+            plan_values(&duplicate, &left, &right)
+                .unwrap()
+                .merged
+                .is_none()
+        );
+        assert_eq!(
+            plan_values(base, &rename, base).unwrap().merged.as_deref(),
+            Some(rename.as_str())
         );
     }
 

@@ -14,29 +14,48 @@ def main():
     parser.add_argument("ravel", type=Path)
     parser.add_argument("ripgrep_git", type=Path)
     parser.add_argument("scratch", type=Path)
+    parser.add_argument("--named-tables", action="store_true",
+                        help="merge source spans in real Cargo binary and test array rows")
     args = parser.parse_args()
     binary, git = args.ravel.resolve(strict=True), args.ripgrep_git.resolve(strict=True)
     pin = "3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f"
     original = subprocess.check_output(["git", "-C", git, "show", f"{pin}:Cargo.toml"])
-    marker = b'first class support on Windows, macOS and Linux.\n"""\n'
-    assert original.count(marker) == 1
-    block_start = original.index(b'description = """\n')
-    block_end = original.index(marker) + len(marker)
-    description = original[block_start:block_end]
-    assert original.startswith(b'[package]\n')
-    package_end = b"\n[[bin]]\n"
-    assert package_end in original
-    # One side relocates an unchanged multiline value and changes version.
-    # The other changes the old value in place, independently of that move.
-    version = b'version = "16.0.0"'
-    our_version = b'version = "16.0.1"'
-    moved = b"# Keep this rationale with the relocated field.\n" + description
-    ours = original.replace(description, b"", 1).replace(package_end, b"\n" + moved + package_end, 1)
-    ours = ours.replace(version, our_version, 1)
-    theirs = original.replace(marker, b"Support includes the three major desktop platforms.\n" + b'"""\n', 1)
-    expected = ours.replace(marker, b"Support includes the three major desktop platforms.\n" + b'"""\n', 1)
-    assert tomllib.loads(expected.decode())["package"]["version"] == "16.0.1"
-    assert tomllib.loads(expected.decode())["package"]["description"] == tomllib.loads(theirs.decode())["package"]["description"]
+    if args.named_tables:
+        bin_start = original.index(b"[[bin]]\n")
+        test_start = original.index(b"[[test]]\n", bin_start)
+        test_end = original.index(b"\n[", test_start + 2) + 1
+        first = original[bin_start:test_start]
+        second = original[test_start:test_end]
+        moved = b"# Keep the test declaration first after review.\n" + second.replace(
+            b'"tests/tests.rs"\n', b'"tests/tests.rs" # Keep the checkout-relative test entry point.\n')
+        ours = (original[:bin_start] + moved + first.replace(b"bench = false", b"bench = true")
+                + original[test_end:])
+        theirs = original.replace(b'"tests/tests.rs"', b'"tests/./tests.rs"')
+        expected = ours.replace(b'"tests/tests.rs"', b'"tests/./tests.rs"')
+        manifest = tomllib.loads(expected.decode())
+        assert manifest["bin"][0]["bench"] is True
+        assert manifest["test"][0]["path"] == "tests/./tests.rs"
+        assert expected.index(b"[[test]]") < expected.index(b"[[bin]]")
+    else:
+        marker = b'first class support on Windows, macOS and Linux.\n"""\n'
+        assert original.count(marker) == 1
+        block_start = original.index(b'description = """\n')
+        block_end = original.index(marker) + len(marker)
+        description = original[block_start:block_end]
+        assert original.startswith(b'[package]\n')
+        package_end = b"\n[[bin]]\n"
+        assert package_end in original
+        # One side relocates an unchanged multiline value and changes version.
+        # The other changes the old value in place, independently of that move.
+        version = b'version = "16.0.0"'
+        our_version = b'version = "16.0.1"'
+        moved = b"# Keep this rationale with the relocated field.\n" + description
+        ours = original.replace(description, b"", 1).replace(package_end, b"\n" + moved + package_end, 1)
+        ours = ours.replace(version, our_version, 1)
+        theirs = original.replace(marker, b"Support includes the three major desktop platforms.\n" + b'"""\n', 1)
+        expected = ours.replace(marker, b"Support includes the three major desktop platforms.\n" + b'"""\n', 1)
+        assert tomllib.loads(expected.decode())["package"]["version"] == "16.0.1"
+        assert tomllib.loads(expected.decode())["package"]["description"] == tomllib.loads(theirs.decode())["package"]["description"]
     with tempfile.TemporaryDirectory(dir=args.scratch) as temp:
         root = Path(temp)
         native = root / "native"
@@ -92,6 +111,7 @@ def main():
             "input": "ripgrep Cargo.toml",
             "input_git_commit": pin,
             "path": "Cargo.toml",
+            "named_array_rows": args.named_tables,
             "merge_result_sha256": sha256(expected).hexdigest(),
             "git_text_merge_reported_conflict": True,
             "native_pending_text_conflict_resolved_by_exact_value_plan": True,

@@ -1,0 +1,18 @@
+{
+  "deep_native_verification": "pass",
+  "git_text_merge_reported_conflict": true,
+  "input": "ripgrep Cargo.toml",
+  "input_git_commit": "3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f",
+  "merge_result_sha256": "d454c29ae310b0248254b3200977474ce7226c2860a3f83d79757f8e5340ea9a",
+  "named_array_rows": true,
+  "native_pending_text_conflict_resolved_by_exact_value_plan": true,
+  "no_worktree_edit_while_being_reviewed": true,
+  "path": "Cargo.toml",
+  "preserved_exact_reordered_layout_comment_and_unrelated_values": true,
+  "prior_art": [
+    "https://pl.cs.uni-tuebingen.de/publications/apel11semistructured/",
+    "https://docs.rs/toml_edit/0.22.27/toml_edit/"
+  ],
+  "reproduce": "python3 scripts/toml-value-merge-ripgrep-holdout.py RAVEL RIPGREP_GIT SCRATCH --named-tables",
+  "platform": "native Linux x86-64"
+}
