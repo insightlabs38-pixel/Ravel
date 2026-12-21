@@ -26,6 +26,11 @@ fn main() -> io::Result<()> {
             }
             fs::write("result.txt", [left, right].concat())
         }
+        Some("project-gitlink-input") => {
+            let mut bytes = fs::read("front/site/deps/pkg/page")?;
+            bytes.extend(fs::read("third/renderer/deps/pkg/page")?);
+            fs::write("index.html", bytes)
+        }
         Some("gitlink-input") => {
             let bytes = fs::read("deps/package/page")?;
             fs::write("index.html", bytes)

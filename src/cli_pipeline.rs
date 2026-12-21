@@ -154,8 +154,18 @@ pub(super) struct ImportArtifactPinsArgs {
 pub(super) struct RunGitlinksArgs {
     path: RepoPath,
     /// Full exact native Commit, never the worktree or an implicit Git ref.
-    #[arg(long)]
-    from: ravel::object::ObjectId,
+    #[arg(
+        long,
+        required_unless_present = "snapshot",
+        conflicts_with = "snapshot"
+    )]
+    from: Option<ravel::object::ObjectId>,
+    /// Full published Project Snapshot ID; donor paths are relative to its mounts.
+    #[arg(long, requires = "component")]
+    snapshot: Option<ravel::object::ObjectId>,
+    /// Name of the Project component holding the pipeline definition.
+    #[arg(long, requires = "snapshot")]
+    component: Option<String>,
     /// Supply the exact independent repository for each Gitlink as PATH=LOCAL_GIT_REPOSITORY.
     #[arg(long = "bind", required = true)]
     bindings: Vec<ravel::materialize::GitlinkBinding>,
@@ -1056,23 +1066,47 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
                     "Gitlink development Runs require explicit --trusted-host",
                 ));
             }
-            let Source::Native(repo) = Source::context(cli, false)? else {
-                return Err(bad(
-                    "Gitlink development Runs require a standalone repository",
-                ));
+            let donor_bytes = request.donor_byte_budget.unwrap_or(512 << 20);
+            let receipt = match (request.from, request.snapshot, request.component.as_deref()) {
+                (Some(commit), None, None) => {
+                    let Source::Native(repo) = Source::context(cli, false)? else {
+                        return Err(bad("the Gitlink Run requires a standalone repository"));
+                    };
+                    ravel::run_native_gitlink_inputs(
+                        &repo,
+                        ravel::GitlinkRunOptions {
+                            pipeline: &request.path,
+                            commit,
+                            bindings: &request.bindings,
+                            donor_bytes,
+                            large_bytes: request.large_blob_budget,
+                            scratch: request.scratch.as_deref(),
+                            output_bytes: request.output_byte_budget,
+                        },
+                    )?
+                }
+                (None, Some(snapshot), Some(component)) => {
+                    let Source::Project(project) = Source::context(cli, true)? else {
+                        return Err(bad(
+                            "the Gitlink Run requires an exact published Project Snapshot",
+                        ));
+                    };
+                    ravel::run_project_gitlink_inputs(
+                        &project,
+                        ravel::ProjectGitlinkRunOptions {
+                            pipeline: &request.path,
+                            snapshot,
+                            component,
+                            bindings: &request.bindings,
+                            donor_bytes,
+                            large_bytes: request.large_blob_budget,
+                            scratch: request.scratch.as_deref(),
+                            output_bytes: request.output_byte_budget,
+                        },
+                    )?
+                }
+                _ => return Err(bad("choose --from or both --snapshot and --component")),
             };
-            let receipt = ravel::run_native_gitlink_inputs(
-                &repo,
-                ravel::GitlinkRunOptions {
-                    pipeline: &request.path,
-                    commit: request.from,
-                    bindings: &request.bindings,
-                    donor_bytes: request.donor_byte_budget.unwrap_or(512 << 20),
-                    large_bytes: request.large_blob_budget,
-                    scratch: request.scratch.as_deref(),
-                    output_bytes: request.output_byte_budget,
-                },
-            )?;
             print(cli, &receipt)?;
             if receipt.state != "succeeded" {
                 return Err(io::Error::other(format!(

@@ -1,0 +1,27 @@
+{
+    "artifact": "42a19f503b9858e6df7eeeb7503156b395e38bc8888149d8ca7d447690852f1b",
+    "drive": "real QOI and zlib-ng local Git donors with two independent native owners",
+    "exact_approved_donors": {
+        "bindings": [
+            {
+                "git_commit": "ffb2d2cb74a1de60819b21b939f7209aa53e91c1",
+                "native_tree": "c289680a65844c12961bd048873cf40a1dd85306c038347abc1ce144979f81d7",
+                "path": "apps/front/deps/codec"
+            },
+            {
+                "git_commit": "7e623fbf6d6f837afd247b7f2836d95edcacabd8",
+                "native_tree": "17299c148b0ecaa7bf405ad05a085c6d61deced3481a800898e9f6867265d456",
+                "path": "internal/tools/deps/reference"
+            }
+        ],
+        "history": "3213b059e3b0fc8afa1e055d0a3714d74ed649a5cc305b4605989153a7ac4f4d",
+        "identity": "f037fcf41bb48689ef51b9845b1dcfda41c2f320ebddaeda05e67246988bba2a",
+        "project": "f6e12250-5791-4617-8ef1-26d88f0824c1"
+    },
+    "full_coverage": false,
+    "qoi_roundtrip": "QOI: 30 encoded bytes; exact RGB.",
+    "runtime": "93956809-932b-4814-9f7f-06a6c1e56eeb",
+    "snapshot": "3213b059e3b0fc8afa1e055d0a3714d74ed649a5cc305b4605989153a7ac4f4d",
+    "snapshot_ref_unchanged": true,
+    "underbudget_refused_without_run": true
+}

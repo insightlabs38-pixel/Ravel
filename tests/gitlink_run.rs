@@ -54,6 +54,11 @@ fn pinned_pipeline(_: &Path) -> String {
 
 #[cfg(windows)]
 fn pinned_pipeline(home: &Path) -> String {
+    pipeline_with_argv(&format!("[{},'gitlink-input']", windows_fixture(home)))
+}
+
+#[cfg(windows)]
+fn windows_fixture(home: &Path) -> toml::Value {
     let fixture =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/windows-pipeline-task.rs");
     let bin = home.join("pinned Gitlink task.exe");
@@ -71,8 +76,7 @@ fn pinned_pipeline(home: &Path) -> String {
         .output()
         .unwrap();
     assert!(built.status.success(), "{built:?}");
-    let binary = toml::Value::String(bin.to_str().unwrap().to_owned());
-    pipeline_with_argv(&format!("[{binary},'gitlink-input']"))
+    toml::Value::String(bin.to_str().unwrap().to_owned())
 }
 
 fn pipeline_with_argv(argv: &str) -> String {
@@ -257,4 +261,186 @@ fn exercise_bound_run(algorithm: &str) {
             || String::from_utf8_lossy(&refusal.stderr).contains("successful full Run")
     );
     assert!(ok(cli(&native, &["deploy", "status", "local"]))["deployment"]["desired"].is_null());
+}
+
+#[test]
+fn project_gitlink_run_verifies_two_mounted_donors_without_granting_release_authority() {
+    use ravel::{
+        project::{ComponentSpec, Project},
+        project_release::ReleaseSpec,
+        run_store::RunStore,
+        selector::Revision,
+        snapshots::SnapshotSelector,
+    };
+    use std::collections::BTreeMap;
+
+    if !Command::new("git")
+        .arg("--version")
+        .output()
+        .is_ok_and(|out| out.status.success())
+    {
+        eprintln!("Git unavailable: local Git donor fixture not exercised.");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let project_root = home.join("project");
+    fs::create_dir(&project_root).unwrap();
+    let project = Project::initialize(&project_root, "bound").unwrap();
+    let main = "main".parse().unwrap();
+    let review = "review".parse().unwrap();
+    let identity = Identity {
+        name: b"Fixture".to_vec(),
+        email: b"f@example.test".to_vec(),
+        seconds: 1,
+        offset_minutes: 0,
+    };
+    #[cfg(unix)]
+    let pipeline = pipeline_with_argv(
+        "['/bin/sh','-ec','cat front/site/deps/pkg/page third/renderer/deps/pkg/page > index.html']",
+    );
+    #[cfg(windows)]
+    let pipeline = pipeline_with_argv(&format!(
+        "[{},'project-gitlink-input']",
+        windows_fixture(home)
+    ));
+    let mut overrides = BTreeMap::new();
+    let mut expected_pins = Vec::new();
+    let mut bindings = Vec::new();
+    let mut expected_output = Vec::new();
+    for (component, mount, algorithm, byte) in [
+        ("site", "front/site", "sha1", b'A'),
+        ("renderer", "third/renderer", "sha256", b'B'),
+    ] {
+        let donor_name = format!("{component}-donor");
+        let donor = home.join(&donor_name);
+        fs::create_dir(&donor).unwrap();
+        git(
+            &donor,
+            &[
+                "init",
+                &format!("--object-format={algorithm}"),
+                "--initial-branch=main",
+                "-q",
+            ],
+        );
+        let body = vec![byte; 8192];
+        fs::write(donor.join("page"), &body).unwrap();
+        git(&donor, &["add", "page"]);
+        git(&donor, &["commit", "-m", "approved dependency"]);
+        let donor_pin = git(&donor, &["rev-parse", "HEAD"]);
+        fs::write(donor.join("page"), b"dirty contents must not leak").unwrap();
+        expected_pins.push(donor_pin.clone());
+        expected_output.extend(body);
+        bindings.push(format!("{mount}/deps/pkg={}", donor.display()));
+
+        let path = home.join(component);
+        fs::create_dir(&path).unwrap();
+        let repo = Repository::initialize(&path).unwrap();
+        fs::write(path.join("pipeline.toml"), &pipeline).unwrap();
+        repo.stage_files(vec!["pipeline.toml".parse().unwrap()])
+            .unwrap();
+        let base = repo
+            .commit_staged(&main, identity.clone(), b"pinned build".to_vec())
+            .unwrap();
+        repo.compare_and_set_branch(&review, None, base).unwrap();
+        let recipe = home.join(format!("{component}.json"));
+        fs::write(&recipe, serde_json::to_vec(&serde_json::json!({
+            "schema": 1, "algorithm": algorithm, "edits": [{
+                "op": "add", "path": "deps/pkg", "new": donor_pin, "donor": donor.display().to_string(),
+            }],
+        })).unwrap()).unwrap();
+        let change = ok(cli(
+            &path,
+            &[
+                "git",
+                "edit-gitlinks",
+                recipe.to_str().unwrap(),
+                "--branch",
+                "review",
+                "--expect-native",
+                &base.to_string(),
+                "-m",
+                "pin",
+                "--author-name",
+                "Fixture",
+                "--author-email",
+                "f@example.test",
+            ],
+        ));
+        let commit = change["gitlink_batch"]["native_commit"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        overrides.insert(component.into(), Revision::Commit(commit));
+        project
+            .add_component(
+                &repo,
+                ComponentSpec {
+                    name: component.into(),
+                    mount: mount.into(),
+                    role: "source".into(),
+                    requires: vec![],
+                },
+            )
+            .unwrap();
+        assert_eq!(repo.read_branch(&main).unwrap(), Some(base));
+    }
+    let pending = project.prepare_snapshot(&main, None, &overrides).unwrap();
+    let snapshot = project.resume_snapshot(pending.operation).unwrap().id;
+    let command = |limit: &str, second: &str| {
+        cli(
+            &project_root,
+            &[
+                "pipeline",
+                "run-gitlinks",
+                "pipeline.toml",
+                "--snapshot",
+                &snapshot.to_string(),
+                "--component",
+                "site",
+                "--bind",
+                &bindings[0],
+                "--bind",
+                second,
+                "--trusted-host",
+                "--donor-byte-budget",
+                limit,
+            ],
+        )
+    };
+    assert!(!command("65536", "unknown/mount=unused").status.success());
+    assert!(!command("12288", &bindings[1]).status.success());
+    assert!(!project_root.join(".ravel-project/runtime").exists());
+    let result = ok(command("65536", &bindings[1]));
+    let receipt = &result["run"];
+    assert_eq!(receipt["history"], snapshot.to_string());
+    assert_eq!(receipt["full_coverage"], false);
+    let input = &receipt["impact"]["gitlink_inputs"];
+    assert_eq!(input["project"], project.info().id.to_string());
+    for (i, mounted) in ["front/site/deps/pkg", "third/renderer/deps/pkg"]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(input["bindings"][i]["path"], mounted);
+        assert_eq!(input["bindings"][i]["git_commit"], expected_pins[i]);
+    }
+    let run = receipt["id"].as_str().unwrap().parse().unwrap();
+    let store = RunStore::open_read_only(&project_root.join(".ravel-project")).unwrap();
+    let artifacts = store.run_artifacts(run).unwrap();
+    let into = home.join("verified");
+    store
+        .materialize_artifact(artifacts[0].1.id.parse().unwrap(), &into)
+        .unwrap();
+    assert_eq!(fs::read(into.join("index.html")).unwrap(), expected_output);
+    let spec =
+        ReleaseSpec::parse("schema=1\nmigration='none'\n[[services]]\nname='site'\ntask='build'\n")
+            .unwrap();
+    assert!(
+        project
+            .release_plan(&SnapshotSelector::Id(snapshot), run, &spec)
+            .is_err()
+    );
+    assert_eq!(project.snapshot_ref(&main).unwrap(), Some(snapshot));
 }

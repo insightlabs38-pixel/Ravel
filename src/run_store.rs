@@ -88,6 +88,8 @@ pub(crate) fn projected_scope(id: ObjectId) -> serde_json::Value {
 pub struct GitlinkInputs {
     pub identity: String,
     pub history: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project: Option<Uuid>,
     pub bindings: Vec<crate::materialize::MaterializedGitlink>,
 }
 

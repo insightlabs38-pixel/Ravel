@@ -42,7 +42,10 @@ pub mod patch_identity;
     target_os = "macos",
     all(windows, feature = "windows-host")
 ))]
-pub use gitlink_run::{GitlinkRunOptions, run_native_gitlink_inputs};
+pub use gitlink_run::{
+    GitlinkRunOptions, ProjectGitlinkRunOptions, run_native_gitlink_inputs,
+    run_project_gitlink_inputs,
+};
 #[cfg(any(
     target_os = "linux",
     target_os = "macos",

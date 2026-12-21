@@ -55,7 +55,7 @@ Options:
 ```text
 Run explicitly trusted host tasks using a pinned native source with offline Gitlink donors
 
-Usage: ravel pipeline run-gitlinks [OPTIONS] --from <FROM> --bind <BINDINGS> <PATH>
+Usage: ravel pipeline run-gitlinks [OPTIONS] --bind <BINDINGS> <PATH>
 
 Arguments:
   <PATH>  
@@ -65,10 +65,14 @@ Options:
           Directory from which to resolve repository and project context
       --from <FROM>
           Full exact native Commit, never the worktree or an implicit Git ref
-      --bind <BINDINGS>
-          Supply the exact independent repository for each Gitlink as PATH=LOCAL_GIT_REPOSITORY
       --json
           Emit versioned JSON instead of human-readable output
+      --snapshot <SNAPSHOT>
+          Full published Project Snapshot ID; donor paths are relative to its mounts
+      --component <COMPONENT>
+          Name of the Project component holding the pipeline definition
+      --bind <BINDINGS>
+          Supply the exact independent repository for each Gitlink as PATH=LOCAL_GIT_REPOSITORY
       --trusted-host
           Required authorization for code running on the host, not a sandbox
       --scratch <SCRATCH>
