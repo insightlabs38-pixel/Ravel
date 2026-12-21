@@ -693,11 +693,17 @@ struct ImportGitBundleArgs {
     #[arg(long)]
     into: PathBuf,
     /// Branch advertised by the independently received Git bundle.
-    #[arg(long)]
-    branch: ravel::refs::BranchName,
+    #[arg(long, requires = "expect_git", required_unless_present = "ref_set")]
+    branch: Option<ravel::refs::BranchName>,
     /// Full independently expected Git Commit for this branch.
-    #[arg(long)]
-    expect_git: String,
+    #[arg(long, requires = "branch")]
+    expect_git: Option<String>,
+    /// Select independently reviewed branches and tags advertised by the final bundle.
+    #[arg(long, conflicts_with_all = ["branch", "expect_git"])]
+    ref_set: Option<PathBuf>,
+    /// Limit the number of reviewed branch and tag roots.
+    #[arg(long, requires = "ref_set")]
+    ref_budget: Option<usize>,
     /// Earlier local bundle providing prerequisites; repeat in oldest-first order.
     #[arg(long = "base-bundle")]
     base_bundles: Vec<PathBuf>,
@@ -722,7 +728,7 @@ enum GitCommand {
 
     /// Import complete local SHA-1 or SHA-256 history into a new native repository.
     Import(GitImportArgs),
-    /// Adopt an exact branch from complete or incremental local Git bundles, without fetching.
+    /// Adopt exactly reviewed refs from complete or incremental local Git bundles, without fetching.
     ImportBundle(ImportGitBundleArgs),
     /// Write a JSON manifest of explicitly selected local Git branch and tag object IDs.
     CaptureRefSet {
@@ -2418,35 +2424,67 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
         }
         GitCommand::ImportBundle(args) => {
             let bases: Vec<_> = args.base_bundles.iter().map(PathBuf::as_path).collect();
-            let proof = git_exchange::import_local_bundle_chain(
-                &args.source,
-                &bases,
-                &args.branch,
-                &args.expect_git,
-                &args.into,
-                args.bundle_byte_budget,
-                git_exchange::GitImportOptions {
-                    checkout: args.checkout,
-                    preserve_signed: true,
-                    preserve_encoding: true,
-                    preserve_gitlinks: true,
-                    object_budget: args.object_budget,
-                    large_blob_budget: args.large_blob_budget,
-                    compact_blobs: true,
-                    ..Default::default()
-                },
-            )?;
-            if cli.json {
-                writeln!(out, "{}", json!({"schema":1,"git_bundle_import":proof}))
+            let options = git_exchange::GitImportOptions {
+                checkout: args.checkout,
+                preserve_signed: true,
+                preserve_encoding: true,
+                preserve_gitlinks: true,
+                object_budget: args.object_budget,
+                ref_budget: args.ref_budget,
+                large_blob_budget: args.large_blob_budget,
+                compact_blobs: true,
+                ..Default::default()
+            };
+            if let Some(manifest) = &args.ref_set {
+                let proof = git_exchange::import_local_bundle_ref_set(
+                    &args.source,
+                    &bases,
+                    manifest,
+                    &args.into,
+                    args.bundle_byte_budget,
+                    options,
+                )?;
+                if cli.json {
+                    writeln!(out, "{}", json!({"schema":1,"git_bundle_import":proof}))
+                } else {
+                    writeln!(
+                        out,
+                        "Imported {} Git bundle branches and {} tags (active {}; {} stored bytes, {} pack records).",
+                        proof.branches,
+                        proof.tags,
+                        proof.active_branch,
+                        proof.bundle_bytes,
+                        proof.packed_objects
+                    )
+                }
             } else {
-                writeln!(
-                    out,
-                    "Imported Git bundle branch {} at {} ({} stored bytes, {} pack records).",
-                    proof.selected_branch,
-                    proof.exact_git_commit,
-                    proof.bundle_bytes,
-                    proof.packed_objects
-                )
+                let (Some(branch), Some(expected)) = (&args.branch, &args.expect_git) else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "choose --branch plus --expect-git or --ref-set",
+                    ));
+                };
+                let proof = git_exchange::import_local_bundle_chain(
+                    &args.source,
+                    &bases,
+                    branch,
+                    expected,
+                    &args.into,
+                    args.bundle_byte_budget,
+                    options,
+                )?;
+                if cli.json {
+                    writeln!(out, "{}", json!({"schema":1,"git_bundle_import":proof}))
+                } else {
+                    writeln!(
+                        out,
+                        "Imported Git bundle branch {} at {} ({} stored bytes, {} pack records).",
+                        proof.selected_branch,
+                        proof.exact_git_commit,
+                        proof.bundle_bytes,
+                        proof.packed_objects
+                    )
+                }
             }
         }
         GitCommand::Import(GitImportArgs {

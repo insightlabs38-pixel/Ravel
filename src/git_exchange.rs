@@ -42,7 +42,8 @@ mod ref_set;
 pub use ref_set::{RefSet, capture_ref_set, capture_ref_set_with_reftable, import_pinned_ref_set};
 mod local_bundle;
 pub use local_bundle::{
-    GitBundleBase, GitBundleImport, import_local_bundle, import_local_bundle_chain,
+    GitBundleBase, GitBundleImport, GitBundleRefSetImport, import_local_bundle,
+    import_local_bundle_chain, import_local_bundle_ref_set,
 };
 mod large_stream;
 mod pack_delta;

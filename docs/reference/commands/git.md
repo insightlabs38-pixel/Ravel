@@ -12,7 +12,7 @@ Usage: ravel git [OPTIONS] <COMMAND>
 Commands:
   import-borrowed  Import an exact Commit from a shared Git clone using only approved local donors
   import           Import complete local SHA-1 or SHA-256 history into a new native repository
-  import-bundle    Adopt an exact branch from complete or incremental local Git bundles, without fetching
+  import-bundle    Adopt exactly reviewed refs from complete or incremental local Git bundles, without fetching
   capture-ref-set  Write a JSON manifest of explicitly selected local Git branch and tag object IDs
   gitlinks         Show the exact independent Git submodule pins in a native revision
   edit-gitlinks    Atomically add, repin and remove exact local Gitlinks on an inactive branch
@@ -145,9 +145,9 @@ Options:
 ## `ravel git import-bundle`
 
 ```text
-Adopt an exact branch from complete or incremental local Git bundles, without fetching
+Adopt exactly reviewed refs from complete or incremental local Git bundles, without fetching
 
-Usage: ravel git import-bundle [OPTIONS] --into <INTO> --branch <BRANCH> --expect-git <EXPECT_GIT> <SOURCE>
+Usage: ravel git import-bundle [OPTIONS] --into <INTO> <SOURCE>
 
 Arguments:
   <SOURCE>  
@@ -163,6 +163,10 @@ Options:
           Emit versioned JSON instead of human-readable output
       --expect-git <EXPECT_GIT>
           Full independently expected Git Commit for this branch
+      --ref-set <REF_SET>
+          Select independently reviewed branches and tags advertised by the final bundle
+      --ref-budget <REF_BUDGET>
+          Limit the number of reviewed branch and tag roots
       --base-bundle <BASE_BUNDLES>
           Earlier local bundle providing prerequisites; repeat in oldest-first order
       --bundle-byte-budget <BUNDLE_BYTE_BUDGET>

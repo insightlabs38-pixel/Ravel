@@ -1,11 +1,14 @@
 //! Offline admission for complete and incremental Git bundles. Git installs
 //! explicitly received packs into an isolated repository; the normal adapter
 //! independently verifies and imports the selected exact logical graph.
-use super::{GitAlgorithm, GitId, GitImport, GitImportOptions, git_err, invalid, large_stream};
+use super::{
+    GitAlgorithm, GitId, GitImport, GitImportOptions, ImportSettings, SourceRefs, git_err, invalid,
+    large_stream,
+};
 use crate::refs::BranchName;
 use serde::Serialize;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{self, BufRead, BufReader, Read, Write},
     path::Path,
@@ -19,6 +22,20 @@ const MAX_HEADER: usize = 16 << 20;
 pub struct GitBundleImport {
     pub selected_branch: String,
     pub exact_git_commit: String,
+    pub bundle_bytes: u64,
+    pub packed_objects: u32,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub prerequisites: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub base_bundles: Vec<GitBundleBase>,
+    pub native: GitImport,
+}
+
+#[derive(Debug, Serialize)]
+pub struct GitBundleRefSetImport {
+    pub active_branch: String,
+    pub branches: usize,
+    pub tags: usize,
     pub bundle_bytes: u64,
     pub packed_objects: u32,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -62,16 +79,181 @@ pub fn import_local_bundle_chain(
 ) -> io::Result<GitBundleImport> {
     large_stream::supported_platform()?;
     let limits = options.limits()?;
-    if base_bundles.len() > 64 {
-        return Err(invalid(
-            "local Git bundle import supports at most 64 explicit bases",
-        ));
-    }
     let pin = GitId::from_hex(expected.as_bytes()).map_err(git_err)?;
     let algorithm = GitAlgorithm::from_hash(pin.kind())?;
     if pin.is_null() || pin.to_string() != expected {
         return Err(invalid(
             "the expected Git bundle Commit must be a complete nonzero ID",
+        ));
+    }
+    let advertised = format!("refs/heads/{}", branch.as_str());
+    let prepared = prepare_chain(
+        source,
+        base_bundles,
+        into,
+        bundle_bytes,
+        algorithm,
+        limits.objects,
+        |mut git| {
+            let output = git
+                .args(["bundle", "list-heads", "input.bundle", &advertised])
+                .stdin(Stdio::null())
+                .output()?;
+            if !output.status.success()
+                || output.stdout != format!("{pin} {advertised}\n").as_bytes()
+            {
+                return Err(invalid(
+                    "the nominated Git bundle branch does not match the expected Commit",
+                ));
+            }
+            Ok(())
+        },
+    )?;
+    let git = super::open_local(prepared.scratch.path())?;
+    let native =
+        super::direct_pin::import_pinned_from_open_git(git, into, pin, options, || Ok(()))?;
+    Ok(GitBundleImport {
+        selected_branch: branch.as_str().into(),
+        exact_git_commit: pin.to_string(),
+        bundle_bytes: prepared.stored_bytes,
+        packed_objects: prepared.envelope.objects,
+        prerequisites: prepared.envelope.prerequisite_strings(),
+        base_bundles: prepared.bases,
+        native,
+    })
+}
+
+/// Restore exactly the independently reviewed head, branches, and tags
+/// advertised by the final offline capsule. Base refs never choose roots.
+pub fn import_local_bundle_ref_set(
+    source: &Path,
+    base_bundles: &[&Path],
+    manifest: &Path,
+    into: &Path,
+    bundle_bytes: Option<u64>,
+    options: GitImportOptions,
+) -> io::Result<GitBundleRefSetImport> {
+    large_stream::supported_platform()?;
+    let limits = options.limits()?;
+    let roots = super::ref_set::read_pins_without_config(manifest, limits.refs)?;
+    let prepared = prepare_chain(
+        source,
+        base_bundles,
+        into,
+        bundle_bytes,
+        roots.algorithm,
+        limits.objects,
+        |git| verify_advertised_ref_set(git, &roots),
+    )?;
+    let git = super::open_local(prepared.scratch.path())?;
+    let active_branch = roots.head.as_str().to_owned();
+    let branches = roots.branch.len();
+    let tags = roots.tag.len();
+    let native = crate::bundle::restore_new(
+        into,
+        |target| {
+            Ok(super::import_resolved(
+                git,
+                target,
+                ImportSettings {
+                    limits,
+                    checkout: options.checkout,
+                    precreated: true,
+                    partial_bodies: None,
+                },
+                |_| Ok((roots.clone(), 0)),
+                || Ok(()),
+                || {},
+            )?
+            .0)
+        },
+        || {},
+    )?;
+    Ok(GitBundleRefSetImport {
+        active_branch,
+        branches,
+        tags,
+        bundle_bytes: prepared.stored_bytes,
+        packed_objects: prepared.envelope.objects,
+        prerequisites: prepared.envelope.prerequisite_strings(),
+        base_bundles: prepared.bases,
+        native,
+    })
+}
+
+fn verify_advertised_ref_set(mut git: Command, roots: &SourceRefs) -> io::Result<()> {
+    let expected: BTreeMap<_, _> = roots
+        .branch
+        .iter()
+        .map(|(name, id)| (format!("refs/heads/{name}"), *id))
+        .chain(
+            roots
+                .tag
+                .iter()
+                .map(|(name, id)| (format!("refs/tags/{name}"), *id)),
+        )
+        .collect();
+    // The file is a bounded, already checked private capsule. Asking for
+    // all advertised names keeps this independent of an OS argument limit.
+    let listed = git
+        .args(["bundle", "list-heads", "input.bundle"])
+        .stdin(Stdio::null())
+        .output()?;
+    if !listed.status.success() || listed.stdout.len() > MAX_HEADER {
+        return Err(invalid(
+            "could not read the final Git bundle advertisements",
+        ));
+    }
+    let mut found = BTreeSet::new();
+    for line in listed
+        .stdout
+        .split(|&b| b == b'\n')
+        .filter(|line| !line.is_empty())
+    {
+        let (hex, raw_name) = line.split_at(
+            line.iter()
+                .position(|&b| b == b' ')
+                .ok_or_else(|| invalid("Git bundle advertisement lacks a ref name"))?,
+        );
+        let Some(name) = std::str::from_utf8(&raw_name[1..]).ok() else {
+            continue;
+        };
+        let Some(id) = expected.get(name) else {
+            continue;
+        };
+        if hex != id.to_string().as_bytes() || !found.insert(name) {
+            return Err(invalid(
+                "selected Git bundle ref disagrees with its exact reviewed object",
+            ));
+        }
+    }
+    if found.len() != expected.len() {
+        return Err(invalid(
+            "one or more reviewed Git refs are absent from the final bundle",
+        ));
+    }
+    Ok(())
+}
+
+struct PreparedChain {
+    scratch: tempfile::TempDir,
+    stored_bytes: u64,
+    envelope: Envelope,
+    bases: Vec<GitBundleBase>,
+}
+
+fn prepare_chain(
+    source: &Path,
+    base_bundles: &[&Path],
+    into: &Path,
+    bundle_bytes: Option<u64>,
+    algorithm: GitAlgorithm,
+    object_budget: usize,
+    check_advertisements: impl FnOnce(Command) -> io::Result<()>,
+) -> io::Result<PreparedChain> {
+    if base_bundles.len() > 64 {
+        return Err(invalid(
+            "local Git bundle import supports at most 64 explicit bases",
         ));
     }
     let mut stored_left = bundle_bytes.unwrap_or(DEFAULT_BUNDLE_BYTES);
@@ -102,7 +284,7 @@ pub fn import_local_bundle_chain(
         .tempdir_in(parent)?;
     let packed = scratch.path().join("input.bundle");
     let copied = incoming_file.copy_into(&packed)?;
-    let incoming = inspect_header(&packed, algorithm, limits.objects)?;
+    let incoming = inspect_header(&packed, algorithm, object_budget)?;
     if base_bundles.is_empty() && !incoming.prerequisites.is_empty() {
         return Err(invalid(
             "incremental Git bundle requires prerequisite history from explicit --base-bundle files",
@@ -111,17 +293,8 @@ pub fn import_local_bundle_chain(
     super::borrowed::setup_view(scratch.path(), algorithm)?;
     let executable = large_stream::absolute_git_executable()?;
     let git = || large_stream::local_git(&executable, scratch.path());
-    let advertised = format!("refs/heads/{}", branch.as_str());
-    let output = git()
-        .args(["bundle", "list-heads", "input.bundle", &advertised])
-        .stdin(Stdio::null())
-        .output()?;
-    if !output.status.success() || output.stdout != format!("{pin} {advertised}\n").as_bytes() {
-        return Err(invalid(
-            "the nominated Git bundle branch does not match the expected Commit",
-        ));
-    }
-    let mut remaining_objects = limits.objects - incoming.objects as usize;
+    check_advertisements(git())?;
+    let mut remaining_objects = object_budget - incoming.objects as usize;
     let mut supplied = Vec::with_capacity(base_bundles.len());
     let base = scratch.path().join("base.bundle");
     for input in base_inputs {
@@ -138,17 +311,11 @@ pub fn import_local_bundle_chain(
     }
     install_bundle(&git, scratch.path(), "input.bundle", &incoming)?;
     fs::remove_file(packed)?;
-    let git = super::open_local(scratch.path())?;
-    let native =
-        super::direct_pin::import_pinned_from_open_git(git, into, pin, options, || Ok(()))?;
-    Ok(GitBundleImport {
-        selected_branch: branch.as_str().into(),
-        exact_git_commit: pin.to_string(),
-        bundle_bytes: copied,
-        packed_objects: incoming.objects,
-        prerequisites: incoming.prerequisite_strings(),
-        base_bundles: supplied,
-        native,
+    Ok(PreparedChain {
+        scratch,
+        stored_bytes: copied,
+        envelope: incoming,
+        bases: supplied,
     })
 }
 

@@ -1,0 +1,32 @@
+{
+  "qoi": {
+    "active_branch": "reviewed/0000",
+    "base_stored_bytes": 217831,
+    "exact_annotated_tag": "256ac8d5d15defa11553a8b6a9e73807974645d7",
+    "exact_branches": 512,
+    "extra_advertised_branch_excluded": true,
+    "git_ref_targets_match": true,
+    "git_strict_fsck": true,
+    "increment_stored_bytes": 86778,
+    "input_git_tip": "ffb2d2cb74a1de60819b21b939f7209aa53e91c1",
+    "manifest_sha256": "3c70310ea436daaea9a4a78096625745423ec9ffb4762708b2c57ad57840ea68",
+    "object_format": "sha1",
+    "one_byte_short_refused": true,
+    "sender_offline": true
+  },
+  "ravel": {
+    "active_branch": "reviewed/0000",
+    "base_stored_bytes": 5124752,
+    "exact_annotated_tag": "1c088dc170a23556401bc2f78db84a347667b018f58edd3f19ef161116c1ee03",
+    "exact_branches": 2048,
+    "extra_advertised_branch_excluded": true,
+    "git_ref_targets_match": true,
+    "git_strict_fsck": true,
+    "increment_stored_bytes": 455673,
+    "input_git_tip": "4f3229a684bb37d8e3199dda6edb552123de33da720477d13dad545b56852e1c",
+    "manifest_sha256": "25a0308997db5917b2d22cd795eb6dba12da6bc26781b001aad5909b9dbd0ffc",
+    "object_format": "sha256",
+    "one_byte_short_refused": true,
+    "sender_offline": true
+  }
+}

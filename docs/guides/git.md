@@ -78,6 +78,24 @@ ravel git import-bundle newest.bundle --base-bundle complete-base.bundle \
   --into native-from-increments
 ```
 
+To preserve several branch names and annotated tags, obtain a reviewed
+ref-set receipt separately from the transmitted bundle:
+
+```sh
+ravel git capture-ref-set /path/to/sender --head main \
+  --branch maintenance --tag release-1 > reviewed-refs.json
+ravel git import-bundle latest.bundle --base-bundle baseline.bundle \
+  --ref-set reviewed-refs.json --into native-history
+ravel --at native-history verify --deep
+```
+
+The final capsule must advertise every selected branch and tag at the
+reviewed full object ID. It may advertise more refs; those refs do not
+enter the restore. The reviewed head is the active native branch. The
+[wide-ref holdout](../internal/development/planning/research/exchange/WIDE_OFFLINE_BUNDLE_REF_SET.json)
+recovered 2,048 selected branches from Ravel's SHA-256 history and 512
+from QOI's SHA-1 history. Both annotated tags and all selected ref
+targets matched Git exactly with the cloned sender offline.
 The base bundles provide exact prerequisite objects, not branch or tag
 choices. An incomplete chain, wrong hash format, or filtered bundle is
 refused. Neither the sender nor its configured Git remote needs to be
