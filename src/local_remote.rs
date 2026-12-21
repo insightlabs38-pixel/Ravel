@@ -2,6 +2,7 @@
 //! Transfers copy verified native objects directly; refs move only by CAS.
 use crate::{
     bundle::{self, BundleReceipt},
+    format::Kind,
     local_project_remote::LocalProjectStore,
     materialize::Materialized,
     object::ObjectId,
@@ -15,6 +16,7 @@ use crate::{
 };
 use serde::Serialize;
 use std::{
+    collections::BTreeMap,
     fs, io,
     path::{Path, PathBuf},
 };
@@ -69,6 +71,13 @@ impl Default for PackedCloneOptions {
         }
     }
 }
+
+pub enum LocalCloneOutcome {
+    Loose(BundleReceipt),
+    Packed(Box<bundle::PackedRestoreReceipt>),
+}
+
+type CloneInventory = BTreeMap<ObjectId, Kind>;
 
 pub struct LocalRemote {
     root: PathBuf,
@@ -360,6 +369,68 @@ impl LocalRemote {
         self.clone_with(branch, expected, into, budget, || {}, || {})
     }
 
+    /// Choose packed only if one exact source pack materially beats its
+    /// raw logical Blob bodies and no selected Blob prefers a loose record.
+    /// Either receiver publishes the same independently verified closure.
+    pub fn clone_adaptively(
+        &self,
+        branch: &BranchName,
+        expected: Option<ObjectId>,
+        into: &Path,
+        budget: Option<u64>,
+    ) -> io::Result<LocalCloneOutcome> {
+        let tip = self.tip(branch)?;
+        require_remote_commit(tip, expected)?;
+        match fs::symlink_metadata(into) {
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "clone destination already exists",
+                ));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error),
+        }
+        let pool = self.store.pool();
+        let catalog = pool.root().join("packs/state.sqlite");
+        if !cfg!(any(target_os = "linux", target_os = "macos", windows))
+            || !fs::symlink_metadata(catalog).is_ok_and(|meta| meta.is_file())
+        {
+            return self
+                .clone_loose_at_tip(tip, into, budget, None, || {}, || {})
+                .map(LocalCloneOutcome::Loose);
+        }
+        let records = bundle::closure_for_full_emission(&self.store, &[tip])?;
+        let blobs = || {
+            records
+                .iter()
+                .filter(|(_, kind)| **kind == Kind::Blob)
+                .map(|(&id, _)| id)
+        };
+        if let Some(pack) =
+            crate::pack_catalog::adaptive_clone_pack(pool.root(), blobs(), blobs().count())?
+        {
+            let mut prefers_loose = false;
+            for id in blobs() {
+                if pool.contains_loose_record(id)? {
+                    prefers_loose = true;
+                    break;
+                }
+            }
+            if !prefers_loose {
+                let options = PackedCloneOptions {
+                    byte_budget: budget,
+                    ..PackedCloneOptions::default()
+                };
+                let receipt =
+                    self.clone_packed_at_tip(tip, into, options, Some((records, pack)))?;
+                return Ok(LocalCloneOutcome::Packed(Box::new(receipt)));
+            }
+        }
+        self.clone_loose_at_tip(tip, into, budget, Some(&records), || {}, || {})
+            .map(LocalCloneOutcome::Loose)
+    }
+
     /// Construct an independent packed working clone; no source pool or ref
     /// is modified. The fresh repository carries the packed reader fence.
     pub fn clone_to_packed(
@@ -397,6 +468,16 @@ impl LocalRemote {
         }
         let tip = self.tip(branch)?;
         require_remote_commit(tip, expected)?;
+        self.clone_packed_at_tip(tip, into, options, None)
+    }
+
+    fn clone_packed_at_tip(
+        &self,
+        tip: ObjectId,
+        into: &Path,
+        options: PackedCloneOptions,
+        reuse: Option<(CloneInventory, crate::pack_catalog::ExactClonePack)>,
+    ) -> io::Result<bundle::PackedRestoreReceipt> {
         match fs::symlink_metadata(into) {
             Ok(_) => {
                 return Err(io::Error::new(
@@ -410,7 +491,17 @@ impl LocalRemote {
         let build = |target: &Path| {
             let mut receipt = None;
             let repo = Repository::initialize_bundle_restore(target, None, |repo| {
-                let result = if options.reuse_blob_pack {
+                let result = if let Some((records, pack)) = reuse {
+                    bundle::copy_and_publish_private_packed_inventory_with_pack(
+                        self.store.pool(),
+                        self.store.info().id,
+                        repo,
+                        tip,
+                        &records,
+                        options.byte_budget,
+                        Some(pack),
+                    )?
+                } else if options.reuse_blob_pack {
                     bundle::copy_and_publish_private_packed_clone_with_policy(
                         &self.store,
                         repo,
@@ -468,17 +559,28 @@ impl LocalRemote {
     ) -> io::Result<BundleReceipt> {
         let tip = self.tip(branch)?;
         require_remote_commit(tip, expected)?;
+        self.clone_loose_at_tip(tip, into, budget, None, before_ref, before_visible)
+    }
+
+    fn clone_loose_at_tip(
+        &self,
+        tip: ObjectId,
+        into: &Path,
+        budget: Option<u64>,
+        inventory: Option<&CloneInventory>,
+        before_ref: impl FnOnce(),
+        before_visible: impl FnOnce(),
+    ) -> io::Result<BundleReceipt> {
         let scratch = clone_stage(into)?;
         let native = scratch.path().join("native");
         fs::create_dir(&native)?;
         let mut receipt = None;
         let repo = Repository::initialize_restored(&native, uuid::Uuid::new_v4(), |repo| {
-            receipt = Some(bundle::copy_provisional_clone_objects_budgeted(
-                &self.store,
-                repo,
-                tip,
-                budget,
-            )?);
+            receipt = Some(if let Some(inventory) = inventory {
+                bundle::copy_provisional_clone_inventory(&self.store, repo, tip, inventory, budget)?
+            } else {
+                bundle::copy_provisional_clone_objects_budgeted(&self.store, repo, tip, budget)?
+            });
             before_ref();
             bundle::publish(repo, &"main".parse().map_err(io::Error::other)?, None, tip)
         })?;
@@ -911,6 +1013,99 @@ mod transfer_interruption_tests {
             .push(&advancing, &Revision::Commit(later), &main, Some(pin))
             .unwrap();
         assert_eq!(remote.branches().unwrap(), vec![(main, later)]);
+    }
+
+    #[test]
+    fn adaptive_clone_reuses_only_the_exact_admitted_pack_without_a_loose_owner() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        let seeded = temp.path().join("seeded");
+        fs::create_dir(&source).unwrap();
+        let repo = Repository::initialize(&source).unwrap();
+        let input = vec![b'a'; 8 << 20];
+        let first = commit(&repo, "database.txt", &input);
+        let next = commit(&repo, "successor", b"not in original pack");
+        let seed = LocalRemote::initialize_seeded(&seeded, &repo, first, None).unwrap();
+        let remote = LocalRemote::open(&seeded).unwrap();
+        let main: BranchName = "main".parse().unwrap();
+
+        let output = temp.path().join("automatic");
+        let LocalCloneOutcome::Packed(result) = remote
+            .clone_adaptively(&main, Some(first), &output, None)
+            .unwrap()
+        else {
+            panic!("materially smaller exact pack was not reused")
+        };
+        assert!(result.reused_blob_pack);
+        assert_eq!(result.pack.pack, seed.pack.pack);
+        assert_eq!(fs::read(output.join("database.txt")).unwrap(), input);
+        assert_eq!(
+            Repository::open(&output)
+                .unwrap()
+                .read_branch(&main)
+                .unwrap(),
+            Some(first)
+        );
+        assert!(
+            Repository::open(&output)
+                .unwrap()
+                .verify(true)
+                .unwrap()
+                .objects
+                .blobs
+                > 0
+        );
+
+        let refused = temp.path().join("refused");
+        assert!(
+            remote
+                .clone_adaptively(
+                    &main,
+                    Some(first),
+                    &refused,
+                    Some(result.bundle.payload_bytes - 1)
+                )
+                .is_err()
+        );
+        assert!(!refused.exists());
+        assert!(
+            remote
+                .clone_adaptively(&main, Some(next), &refused, None)
+                .is_err()
+        );
+        assert!(!refused.exists());
+
+        // A loose record has priority in ordinary storage even when the
+        // exact compact pack is present. Do not bypass that route.
+        remote
+            .store
+            .pool()
+            .put_blob(input.as_slice(), input.len() as u64)
+            .unwrap();
+        let with_loose = temp.path().join("loose-priority");
+        assert!(matches!(
+            remote
+                .clone_adaptively(&main, Some(first), &with_loose, None)
+                .unwrap(),
+            LocalCloneOutcome::Loose(_)
+        ));
+        assert_eq!(fs::read(with_loose.join("database.txt")).unwrap(), input);
+
+        // New history with additional Blobs cannot reuse the earlier pack.
+        remote
+            .push(&repo, &Revision::Commit(next), &main, Some(first))
+            .unwrap();
+        let later = temp.path().join("extension");
+        assert!(matches!(
+            remote
+                .clone_adaptively(&main, Some(next), &later, None)
+                .unwrap(),
+            LocalCloneOutcome::Loose(_)
+        ));
+        assert_eq!(
+            fs::read(later.join("successor")).unwrap(),
+            b"not in original pack"
+        );
     }
 
     fn commit(repo: &Repository, file: &str, data: &[u8]) -> ObjectId {

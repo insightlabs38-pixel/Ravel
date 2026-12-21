@@ -145,6 +145,35 @@ pub(crate) fn copy_and_publish_private_packed_inventory(
     byte_budget: Option<u64>,
     reuse_blob_pack: bool,
 ) -> io::Result<PackedRestoreReceipt> {
+    let blobs = records
+        .iter()
+        .filter(|(_, kind)| **kind == Kind::Blob)
+        .map(|(&id, _)| id);
+    let reusable = if reuse_blob_pack {
+        crate::pack_catalog::exact_clone_pack(source_pool.root(), blobs.clone(), blobs.count())?
+    } else {
+        None
+    };
+    copy_and_publish_private_packed_inventory_with_pack(
+        source_pool,
+        source_repository,
+        into,
+        tip,
+        records,
+        byte_budget,
+        reusable,
+    )
+}
+
+pub(crate) fn copy_and_publish_private_packed_inventory_with_pack(
+    source_pool: &crate::pool::LoosePool,
+    source_repository: uuid::Uuid,
+    into: &Repository,
+    tip: ObjectId,
+    records: &BTreeMap<ObjectId, Kind>,
+    byte_budget: Option<u64>,
+    reusable: Option<crate::pack_catalog::ExactClonePack>,
+) -> io::Result<PackedRestoreReceipt> {
     if records.is_empty() || records.len() > super::MAX_COUNT {
         return Err(invalid("packed clone object count exceeds bounds"));
     }
@@ -159,20 +188,19 @@ pub(crate) fn copy_and_publish_private_packed_inventory(
             .filter(|(_, kind)| **kind == Kind::Blob)
             .map(|(&id, _)| id)
     };
-    let reusable = if reuse_blob_pack {
-        crate::pack_catalog::exact_clone_pack(source_pool.root(), blobs(), blobs().count())?
-    } else {
-        None
-    };
     let charge_expected = byte_budget.is_some() || reusable.is_some();
     let mut reserved_blobs = 0;
     if charge_expected {
-        for id in blobs() {
-            charge_clone_bytes(
-                &mut reserved_blobs,
-                source_pool.blob_length(id)?,
-                byte_budget,
-            )?;
+        if let Some(decoded) = reusable.as_ref().and_then(|pack| pack.decoded_bytes) {
+            charge_clone_bytes(&mut reserved_blobs, decoded, byte_budget)?;
+        } else {
+            for id in blobs() {
+                charge_clone_bytes(
+                    &mut reserved_blobs,
+                    source_pool.blob_length(id)?,
+                    byte_budget,
+                )?;
+            }
         }
     }
     let mut total = reserved_blobs;

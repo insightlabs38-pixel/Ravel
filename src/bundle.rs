@@ -27,7 +27,8 @@ pub(crate) use packed_restore::{
     ArchivePackedRecords, PACKED_RESTORE_SCHEMA, PackedArchiveRead,
     copy_and_publish_private_packed_clone, copy_and_publish_private_packed_clone_with_budget,
     copy_and_publish_private_packed_clone_with_policy, copy_and_publish_private_packed_inventory,
-    fence_reader, fence_reader_with_layout, read_multi_packed_records,
+    copy_and_publish_private_packed_inventory_with_pack, fence_reader, fence_reader_with_layout,
+    read_multi_packed_records,
 };
 pub use packed_restore::{PackedRestoreReceipt, restore_packed};
 
@@ -316,7 +317,34 @@ pub(crate) fn copy_local_objects_budgeted(
     base: Option<ObjectId>,
     budget: Option<u64>,
 ) -> io::Result<BundleReceipt> {
-    copy_local_objects_with(source, into, root, base, false, budget)
+    copy_local_objects_with(source, into, root, base, budget)
+}
+
+/// Copy a stable typed inventory planned for this exact private clone.
+pub(crate) fn copy_provisional_clone_inventory(
+    source: &Repository,
+    into: &Repository,
+    root: ObjectId,
+    records: &BTreeMap<ObjectId, Kind>,
+    budget: Option<u64>,
+) -> io::Result<BundleReceipt> {
+    if records.is_empty() || records.len() > MAX_COUNT {
+        return Err(invalid("local transfer object count exceeds bounds"));
+    }
+    let mut total = 0;
+    copy_private_pool_records_with_budget(source.pool(), into.pool(), records, &mut total, budget)?;
+    if closure(into, root)? != *records {
+        return Err(invalid(
+            "installed local transfer inventory differs from exact closure",
+        ));
+    }
+    Ok(BundleReceipt {
+        commit: root.to_string(),
+        source_repository: source.info().id,
+        objects: records.len(),
+        base: None,
+        payload_bytes: total,
+    })
 }
 
 /// Only while initializing an independently provisioned private clone pool.
@@ -334,7 +362,8 @@ pub(crate) fn copy_provisional_clone_objects_budgeted(
     root: ObjectId,
     budget: Option<u64>,
 ) -> io::Result<BundleReceipt> {
-    copy_local_objects_with(source, into, root, None, true, budget)
+    let records = closure_for_full_emission(source, &[root])?;
+    copy_provisional_clone_inventory(source, into, root, &records, budget)
 }
 
 fn copy_local_objects_with(
@@ -342,7 +371,6 @@ fn copy_local_objects_with(
     into: &Repository,
     root: ObjectId,
     base: Option<ObjectId>,
-    provisional_clone: bool,
     budget: Option<u64>,
 ) -> io::Result<BundleReceipt> {
     let (needed, previous) = if let Some(base) = base {
@@ -372,23 +400,12 @@ fn copy_local_objects_with(
         return Err(invalid("local transfer object count exceeds bounds"));
     }
     let mut total = 0;
-    if provisional_clone {
-        copy_private_pool_records_scoped(
-            source.pool(),
-            into.pool(),
-            &needed,
-            &mut total,
-            PrivateRecordScope::All,
-            budget,
-        )?;
-    } else {
-        copy_local_records(
-            source.pool(),
-            &mut into.pool().record_population(),
-            needed.iter(),
-            |n| add_local_transfer_budget(&mut total, n, budget),
-        )?;
-    }
+    copy_local_records(
+        source.pool(),
+        &mut into.pool().record_population(),
+        needed.iter(),
+        |n| add_local_transfer_budget(&mut total, n, budget),
+    )?;
     let received = if let Some(previous) = &previous {
         crate::verify::local_transfer_extension(into.pool(), root, previous)?
     } else {

@@ -321,6 +321,21 @@ impl BlobPack {
             .map(|entry| entry.id)
     }
 
+    pub(crate) fn matches_ids(&self, ids: impl IntoIterator<Item = ObjectId>) -> bool {
+        self.entries.iter().map(|entry| entry.id).eq(ids)
+    }
+
+    /// Read the exact indexed record headers, not their decoded bodies.
+    /// The caller still verifies the entire physical file and every logical
+    /// body before this measurement can influence publication.
+    pub(crate) fn decoded_bytes(&mut self) -> io::Result<u64> {
+        let mut decoded = 0;
+        for index in 0..self.entries.len() {
+            add_decoded(&mut decoded, self.open_entry(index)?.decoded)?;
+        }
+        Ok(decoded)
+    }
+
     pub(crate) fn physical_len(&self) -> io::Result<u64> {
         self.file
             .get_ref()

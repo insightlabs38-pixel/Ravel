@@ -1,0 +1,316 @@
+{
+  "experiment": "verified adaptive working clones from an exactly matching seeded compact pack",
+  "initial_unbalanced_controls": {
+    "entropy": [
+      {
+        "allocated_pool_bytes": 9474048,
+        "arm": "auto",
+        "chose_exact_pack": false,
+        "decoded_bytes": 9437412,
+        "exact_deep_verification": true,
+        "exact_tip": "aa1c22d5ab39984b90fda208cfe92652f399b2005984ea933bb024ab14262446",
+        "milliseconds": 116,
+        "worktree": "4809c1291bf25957a3c9684dd8a41facf32c9c3c1383b5acf411650f2b54c0ce"
+      },
+      {
+        "allocated_pool_bytes": 9474048,
+        "arm": "loose",
+        "chose_exact_pack": false,
+        "decoded_bytes": 9437412,
+        "exact_deep_verification": true,
+        "exact_tip": "aa1c22d5ab39984b90fda208cfe92652f399b2005984ea933bb024ab14262446",
+        "milliseconds": 64,
+        "worktree": "4809c1291bf25957a3c9684dd8a41facf32c9c3c1383b5acf411650f2b54c0ce"
+      }
+    ],
+    "qoi": [
+      {
+        "allocated_pool_bytes": 6955008,
+        "arm": "auto",
+        "chose_exact_pack": false,
+        "decoded_bytes": 2996062,
+        "exact_deep_verification": true,
+        "exact_tip": "ec81f6110c7ab58dcf2623bd37309051bf164463aedbe512ab5ff72a52e9212b",
+        "milliseconds": 785,
+        "worktree": "746876c146f63b37280f6f45ecf6881413a9780745240cda5589d549e87f28be"
+      },
+      {
+        "allocated_pool_bytes": 6955008,
+        "arm": "loose",
+        "chose_exact_pack": false,
+        "decoded_bytes": 2996062,
+        "exact_deep_verification": true,
+        "exact_tip": "ec81f6110c7ab58dcf2623bd37309051bf164463aedbe512ab5ff72a52e9212b",
+        "milliseconds": 489,
+        "worktree": "746876c146f63b37280f6f45ecf6881413a9780745240cda5589d549e87f28be"
+      }
+    ]
+  },
+  "measured_pairs": {
+    "entropy": [
+      {
+        "allocated_pool_bytes": 9474048,
+        "arm": "auto",
+        "chose_exact_pack": false,
+        "decoded_bytes": 9437412,
+        "exact_deep_verification": true,
+        "exact_tip": "c1eaa2cf873bb6b77a47afdd642ab96082f883166bf4b7ea4bee6fe372c03f14",
+        "milliseconds": 80,
+        "worktree": "4809c1291bf25957a3c9684dd8a41facf32c9c3c1383b5acf411650f2b54c0ce"
+      },
+      {
+        "allocated_pool_bytes": 9474048,
+        "arm": "loose",
+        "chose_exact_pack": false,
+        "decoded_bytes": 9437412,
+        "exact_deep_verification": true,
+        "exact_tip": "c1eaa2cf873bb6b77a47afdd642ab96082f883166bf4b7ea4bee6fe372c03f14",
+        "milliseconds": 94,
+        "worktree": "4809c1291bf25957a3c9684dd8a41facf32c9c3c1383b5acf411650f2b54c0ce"
+      },
+      {
+        "allocated_pool_bytes": 9474048,
+        "arm": "loose",
+        "chose_exact_pack": false,
+        "decoded_bytes": 9437412,
+        "exact_deep_verification": true,
+        "exact_tip": "c1eaa2cf873bb6b77a47afdd642ab96082f883166bf4b7ea4bee6fe372c03f14",
+        "milliseconds": 74,
+        "worktree": "4809c1291bf25957a3c9684dd8a41facf32c9c3c1383b5acf411650f2b54c0ce"
+      },
+      {
+        "allocated_pool_bytes": 9474048,
+        "arm": "auto",
+        "chose_exact_pack": false,
+        "decoded_bytes": 9437412,
+        "exact_deep_verification": true,
+        "exact_tip": "c1eaa2cf873bb6b77a47afdd642ab96082f883166bf4b7ea4bee6fe372c03f14",
+        "milliseconds": 78,
+        "worktree": "4809c1291bf25957a3c9684dd8a41facf32c9c3c1383b5acf411650f2b54c0ce"
+      },
+      {
+        "allocated_pool_bytes": 9474048,
+        "arm": "auto",
+        "chose_exact_pack": false,
+        "decoded_bytes": 9437412,
+        "exact_deep_verification": true,
+        "exact_tip": "c1eaa2cf873bb6b77a47afdd642ab96082f883166bf4b7ea4bee6fe372c03f14",
+        "milliseconds": 75,
+        "worktree": "4809c1291bf25957a3c9684dd8a41facf32c9c3c1383b5acf411650f2b54c0ce"
+      },
+      {
+        "allocated_pool_bytes": 9474048,
+        "arm": "loose",
+        "chose_exact_pack": false,
+        "decoded_bytes": 9437412,
+        "exact_deep_verification": true,
+        "exact_tip": "c1eaa2cf873bb6b77a47afdd642ab96082f883166bf4b7ea4bee6fe372c03f14",
+        "milliseconds": 76,
+        "worktree": "4809c1291bf25957a3c9684dd8a41facf32c9c3c1383b5acf411650f2b54c0ce"
+      },
+      {
+        "allocated_pool_bytes": 9474048,
+        "arm": "loose",
+        "chose_exact_pack": false,
+        "decoded_bytes": 9437412,
+        "exact_deep_verification": true,
+        "exact_tip": "c1eaa2cf873bb6b77a47afdd642ab96082f883166bf4b7ea4bee6fe372c03f14",
+        "milliseconds": 62,
+        "worktree": "4809c1291bf25957a3c9684dd8a41facf32c9c3c1383b5acf411650f2b54c0ce"
+      },
+      {
+        "allocated_pool_bytes": 9474048,
+        "arm": "auto",
+        "chose_exact_pack": false,
+        "decoded_bytes": 9437412,
+        "exact_deep_verification": true,
+        "exact_tip": "c1eaa2cf873bb6b77a47afdd642ab96082f883166bf4b7ea4bee6fe372c03f14",
+        "milliseconds": 63,
+        "worktree": "4809c1291bf25957a3c9684dd8a41facf32c9c3c1383b5acf411650f2b54c0ce"
+      }
+    ],
+    "qoi": [
+      {
+        "allocated_pool_bytes": 6955008,
+        "arm": "auto",
+        "chose_exact_pack": false,
+        "decoded_bytes": 2996062,
+        "exact_deep_verification": true,
+        "exact_tip": "ec81f6110c7ab58dcf2623bd37309051bf164463aedbe512ab5ff72a52e9212b",
+        "milliseconds": 682,
+        "worktree": "746876c146f63b37280f6f45ecf6881413a9780745240cda5589d549e87f28be"
+      },
+      {
+        "allocated_pool_bytes": 6955008,
+        "arm": "loose",
+        "chose_exact_pack": false,
+        "decoded_bytes": 2996062,
+        "exact_deep_verification": true,
+        "exact_tip": "ec81f6110c7ab58dcf2623bd37309051bf164463aedbe512ab5ff72a52e9212b",
+        "milliseconds": 412,
+        "worktree": "746876c146f63b37280f6f45ecf6881413a9780745240cda5589d549e87f28be"
+      },
+      {
+        "allocated_pool_bytes": 6955008,
+        "arm": "loose",
+        "chose_exact_pack": false,
+        "decoded_bytes": 2996062,
+        "exact_deep_verification": true,
+        "exact_tip": "ec81f6110c7ab58dcf2623bd37309051bf164463aedbe512ab5ff72a52e9212b",
+        "milliseconds": 427,
+        "worktree": "746876c146f63b37280f6f45ecf6881413a9780745240cda5589d549e87f28be"
+      },
+      {
+        "allocated_pool_bytes": 6955008,
+        "arm": "auto",
+        "chose_exact_pack": false,
+        "decoded_bytes": 2996062,
+        "exact_deep_verification": true,
+        "exact_tip": "ec81f6110c7ab58dcf2623bd37309051bf164463aedbe512ab5ff72a52e9212b",
+        "milliseconds": 428,
+        "worktree": "746876c146f63b37280f6f45ecf6881413a9780745240cda5589d549e87f28be"
+      },
+      {
+        "allocated_pool_bytes": 6955008,
+        "arm": "auto",
+        "chose_exact_pack": false,
+        "decoded_bytes": 2996062,
+        "exact_deep_verification": true,
+        "exact_tip": "ec81f6110c7ab58dcf2623bd37309051bf164463aedbe512ab5ff72a52e9212b",
+        "milliseconds": 555,
+        "worktree": "746876c146f63b37280f6f45ecf6881413a9780745240cda5589d549e87f28be"
+      },
+      {
+        "allocated_pool_bytes": 6955008,
+        "arm": "loose",
+        "chose_exact_pack": false,
+        "decoded_bytes": 2996062,
+        "exact_deep_verification": true,
+        "exact_tip": "ec81f6110c7ab58dcf2623bd37309051bf164463aedbe512ab5ff72a52e9212b",
+        "milliseconds": 456,
+        "worktree": "746876c146f63b37280f6f45ecf6881413a9780745240cda5589d549e87f28be"
+      },
+      {
+        "allocated_pool_bytes": 6955008,
+        "arm": "loose",
+        "chose_exact_pack": false,
+        "decoded_bytes": 2996062,
+        "exact_deep_verification": true,
+        "exact_tip": "ec81f6110c7ab58dcf2623bd37309051bf164463aedbe512ab5ff72a52e9212b",
+        "milliseconds": 466,
+        "worktree": "746876c146f63b37280f6f45ecf6881413a9780745240cda5589d549e87f28be"
+      },
+      {
+        "allocated_pool_bytes": 6955008,
+        "arm": "auto",
+        "chose_exact_pack": false,
+        "decoded_bytes": 2996062,
+        "exact_deep_verification": true,
+        "exact_tip": "ec81f6110c7ab58dcf2623bd37309051bf164463aedbe512ab5ff72a52e9212b",
+        "milliseconds": 460,
+        "worktree": "746876c146f63b37280f6f45ecf6881413a9780745240cda5589d549e87f28be"
+      }
+    ],
+    "ravel": [
+      {
+        "allocated_pool_bytes": 206938112,
+        "arm": "loose",
+        "chose_exact_pack": false,
+        "decoded_bytes": 171834443,
+        "exact_deep_verification": true,
+        "exact_tip": "f8cc0ffc12b48fda6ce09199f9de3af6729f32b6ff51841bb0660d34b74e6c7e",
+        "milliseconds": 9041,
+        "worktree": "dfcdebc318ddc6e246e09b557def332635cda2861830d2d38934e5e70b93b147"
+      },
+      {
+        "allocated_pool_bytes": 57421824,
+        "arm": "auto",
+        "chose_exact_pack": true,
+        "decoded_bytes": 171834443,
+        "exact_deep_verification": true,
+        "exact_tip": "f8cc0ffc12b48fda6ce09199f9de3af6729f32b6ff51841bb0660d34b74e6c7e",
+        "milliseconds": 5963,
+        "worktree": "dfcdebc318ddc6e246e09b557def332635cda2861830d2d38934e5e70b93b147"
+      },
+      {
+        "allocated_pool_bytes": 57421824,
+        "arm": "auto",
+        "chose_exact_pack": true,
+        "decoded_bytes": 171834443,
+        "exact_deep_verification": true,
+        "exact_tip": "f8cc0ffc12b48fda6ce09199f9de3af6729f32b6ff51841bb0660d34b74e6c7e",
+        "milliseconds": 5553,
+        "worktree": "dfcdebc318ddc6e246e09b557def332635cda2861830d2d38934e5e70b93b147"
+      },
+      {
+        "allocated_pool_bytes": 206938112,
+        "arm": "loose",
+        "chose_exact_pack": false,
+        "decoded_bytes": 171834443,
+        "exact_deep_verification": true,
+        "exact_tip": "f8cc0ffc12b48fda6ce09199f9de3af6729f32b6ff51841bb0660d34b74e6c7e",
+        "milliseconds": 10878,
+        "worktree": "dfcdebc318ddc6e246e09b557def332635cda2861830d2d38934e5e70b93b147"
+      },
+      {
+        "allocated_pool_bytes": 206938112,
+        "arm": "loose",
+        "chose_exact_pack": false,
+        "decoded_bytes": 171834443,
+        "exact_deep_verification": true,
+        "exact_tip": "f8cc0ffc12b48fda6ce09199f9de3af6729f32b6ff51841bb0660d34b74e6c7e",
+        "milliseconds": 10928,
+        "worktree": "dfcdebc318ddc6e246e09b557def332635cda2861830d2d38934e5e70b93b147"
+      },
+      {
+        "allocated_pool_bytes": 57421824,
+        "arm": "auto",
+        "chose_exact_pack": true,
+        "decoded_bytes": 171834443,
+        "exact_deep_verification": true,
+        "exact_tip": "f8cc0ffc12b48fda6ce09199f9de3af6729f32b6ff51841bb0660d34b74e6c7e",
+        "milliseconds": 5981,
+        "worktree": "dfcdebc318ddc6e246e09b557def332635cda2861830d2d38934e5e70b93b147"
+      }
+    ]
+  },
+  "notes": "Ravel exact compact receiver reduced allocation and wall time in every measured pairing. Small QOI and low-compressibility controls retained identical loose allocation. The QOI fallback had roughly 66 ms of additional median elapsed time at this scale; entropy timing remained near parity. Expected decoded byte admission, original source ref independence, byte-identical worktree projection and independent typed deep verification all held.",
+  "platform": "native Linux x86-64 (allocated filesystem bytes)",
+  "reproduce": "python3 scripts/adaptive-local-clone-holdout.py RAVEL RAVEL_GIT RAVEL_COMMIT QOI_GIT QOI_COMMIT",
+  "source_git": {
+    "qoi": "ffb2d2cb74a1de60819b21b939f7209aa53e91c1",
+    "ravel": "4f3229a684bb37d8e3199dda6edb552123de33da720477d13dad545b56852e1c"
+  },
+  "summary": {
+    "entropy": {
+      "auto": {
+        "median_milliseconds": 76.5,
+        "median_pool_bytes": 9474048.0
+      },
+      "loose": {
+        "median_milliseconds": 75.0,
+        "median_pool_bytes": 9474048.0
+      }
+    },
+    "qoi": {
+      "auto": {
+        "median_milliseconds": 507.5,
+        "median_pool_bytes": 6955008.0
+      },
+      "loose": {
+        "median_milliseconds": 441.5,
+        "median_pool_bytes": 6955008.0
+      }
+    },
+    "ravel": {
+      "auto": {
+        "median_milliseconds": 5963,
+        "median_pool_bytes": 57421824
+      },
+      "loose": {
+        "median_milliseconds": 10878,
+        "median_pool_bytes": 206938112
+      }
+    }
+  }
+}

@@ -64,6 +64,9 @@ pub(super) struct RemoteCloneArgs {
     /// Publish a fresh packed layout that requires the packed repository reader.
     #[arg(long)]
     packed: bool,
+    /// Keep the compatibility loose receiver instead of selecting an exact compact source pack.
+    #[arg(long, conflicts_with = "packed")]
+    loose: bool,
     /// Admit this many decoded local transfer bytes instead of the usual 2 GiB.
     #[arg(long)]
     byte_budget: Option<u64>,
@@ -73,6 +76,28 @@ pub(super) struct RemoteCloneArgs {
     /// Copy an exact verified source pack instead of encoding it a second time when possible.
     #[arg(long, requires = "packed")]
     reuse_pack: bool,
+}
+
+fn packed_local_clone(
+    packed: ravel::bundle::PackedRestoreReceipt,
+    report_reuse: bool,
+    automatic: bool,
+) -> serde_json::Value {
+    let mut reply = json!({"schema":1,"transfer":packed.bundle,"pack":packed.pack,
+        "minimum_repository_schema":packed.minimum_repository_schema});
+    if let Some(metadata) = packed.metadata_pack {
+        reply["metadata_pack"] = json!(metadata);
+    }
+    if let Some(groups) = packed.metadata_groups {
+        reply["metadata_groups"] = json!(groups);
+    }
+    if report_reuse {
+        reply["reused_blob_pack"] = json!(packed.reused_blob_pack);
+    }
+    if automatic {
+        reply["storage_selection"] = json!("exact_compact_source_pack");
+    }
+    reply
 }
 
 #[derive(clap::Args)]
@@ -473,13 +498,20 @@ pub(super) fn run(cli: &crate::Cli, c: &RemoteCommand) -> io::Result<()> {
             expect_head,
             into,
             packed,
+            loose,
             byte_budget,
             no_checkout,
             reuse_pack,
         }) => {
+            if (!*packed && (*no_checkout || *reuse_pack)) || (*loose && *packed) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "--no-checkout and --reuse-pack require --packed; --loose excludes --packed",
+                ));
+            }
             let remote = LocalRemote::open(path)?;
             if *packed {
-                let packed = remote.clone_to_packed_at_with_options(
+                let result = remote.clone_to_packed_at_with_options(
                     branch,
                     *expect_head,
                     into,
@@ -489,20 +521,15 @@ pub(super) fn run(cli: &crate::Cli, c: &RemoteCommand) -> io::Result<()> {
                         reuse_blob_pack: *reuse_pack,
                     },
                 )?;
-                let mut reply = json!({"schema":1,"transfer":packed.bundle,"pack":packed.pack,
-                    "minimum_repository_schema":packed.minimum_repository_schema});
-                if let Some(metadata) = packed.metadata_pack {
-                    reply["metadata_pack"] = json!(metadata);
-                }
-                if let Some(groups) = packed.metadata_groups {
-                    reply["metadata_groups"] = json!(groups);
-                }
-                if *reuse_pack {
-                    reply["reused_blob_pack"] = json!(packed.reused_blob_pack);
-                }
-                reply
-            } else {
+                packed_local_clone(result, *reuse_pack, false)
+            } else if *loose {
                 json!({"schema":1,"transfer":remote.clone_to_at_with_budget(branch,*expect_head,into,*byte_budget)?})
+            } else {
+                use ravel::local_remote::LocalCloneOutcome::{Loose, Packed};
+                match remote.clone_adaptively(branch, *expect_head, into, *byte_budget)? {
+                    Loose(result) => json!({"schema":1,"transfer":result}),
+                    Packed(result) => packed_local_clone(*result, true, true),
+                }
             }
         }
         RemoteCommand::ExportPaths {

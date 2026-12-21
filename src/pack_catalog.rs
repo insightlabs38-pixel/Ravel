@@ -138,6 +138,7 @@ pub(crate) struct ExactClonePack {
     identity: ObjectId,
     bytes: u64,
     entries: usize,
+    pub(crate) decoded_bytes: Option<u64>,
 }
 
 /// Select a complete reusable pack, not a superset or an unlisted file.
@@ -145,6 +146,25 @@ pub(crate) fn exact_clone_pack(
     pool: &Path,
     wanted: impl IntoIterator<Item = ObjectId>,
     count: usize,
+) -> io::Result<Option<ExactClonePack>> {
+    exact_clone_pack_profile(pool, wanted, count, false)
+}
+
+/// Select a pack only when its encoded size demonstrates a material
+/// reduction versus even the raw Blob bodies of a loose receiver.
+pub(crate) fn adaptive_clone_pack(
+    pool: &Path,
+    wanted: impl IntoIterator<Item = ObjectId>,
+    count: usize,
+) -> io::Result<Option<ExactClonePack>> {
+    exact_clone_pack_profile(pool, wanted, count, true)
+}
+
+fn exact_clone_pack_profile(
+    pool: &Path,
+    wanted: impl IntoIterator<Item = ObjectId>,
+    count: usize,
+    adaptive: bool,
 ) -> io::Result<Option<ExactClonePack>> {
     let Some(root) = directory(pool, false)? else {
         return Ok(None);
@@ -178,19 +198,31 @@ pub(crate) fn exact_clone_pack(
     if physical_size(&input)? != bytes {
         return invalid("reusable pack differs from the committed length");
     }
-    let pack = BlobPack::open_inventory(input.try_clone()?)?;
+    let mut pack = BlobPack::open_inventory(input.try_clone()?)?;
     if pack.len() != count {
         return invalid("reusable pack differs from the committed count");
     }
-    if pack.encoding() != PackEncoding::Compact || !pack.into_ids().eq(wanted) {
+    if pack.encoding() != PackEncoding::Compact || !pack.matches_ids(wanted) {
         return Ok(None);
     }
+    let decoded_bytes = if adaptive {
+        let decoded = pack.decoded_bytes()?;
+        // Ignore filesystem block overhead and metadata savings. This
+        // requires a 20% win and at least 4 MiB even on the Blob payload.
+        if decoded.saturating_sub(bytes) < (4 << 20) || bytes > decoded - decoded.div_ceil(5) {
+            return Ok(None);
+        }
+        Some(decoded)
+    } else {
+        None
+    };
     input.rewind()?;
     Ok(Some(ExactClonePack {
         input,
         identity,
         bytes,
         entries,
+        decoded_bytes,
     }))
 }
 
