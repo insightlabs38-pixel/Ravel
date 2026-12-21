@@ -1,0 +1,59 @@
+name: Exact Ravel milestone qualification
+on:
+  workflow_dispatch:
+    inputs:
+      revision:
+        description: Full committed SHA-256 revision reachable from the selected branch
+        required: true
+        type: string
+      label:
+        description: Immutable milestone label (e.g. h60 or final)
+        required: true
+        type: string
+permissions:
+  contents: read
+env:
+  GIT_DEFAULT_HASH: sha256
+  CARGO_INCREMENTAL: '0'
+  CARGO_BUILD_JOBS: '2'
+  RUST_TEST_THREADS: '2'
+jobs:
+  integrated-linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 23
+    env:
+      SOURCE_REVISION: ${{ inputs.revision }}
+      MILESTONE: ${{ inputs.label }}
+      RUSTUP_TOOLCHAIN: '1.85.1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Bind the explicitly dispatched milestone
+        shell: bash
+        run: |
+          [[ "$SOURCE_REVISION" =~ ^[0-9a-f]{64}$ ]]
+          [[ "$MILESTONE" =~ ^[a-z0-9-]{1,40}$ ]]
+          git merge-base --is-ancestor "$SOURCE_REVISION" "$GITHUB_SHA"
+          git checkout --detach "$SOURCE_REVISION"
+          test "$(git rev-parse HEAD)" = "$SOURCE_REVISION"
+          mkdir -p "$RUNNER_TEMP/milestone"
+          printf 'revision=%s\nlabel=%s\n' "$SOURCE_REVISION" "$MILESTONE" >"$RUNNER_TEMP/milestone/request.txt"
+          git version >>"$RUNNER_TEMP/milestone/request.txt"
+      - run: rustup toolchain install 1.85.1 --profile minimal
+      - name: Locked full Linux, actual integrated workflows and native reftable
+        shell: bash
+        run: |
+          set -o pipefail
+          export RAVEL_PACKAGE_REVISION="$SOURCE_REVISION"
+          {
+            bash scripts/qualify-local.sh --full
+            cargo test --locked --all-features --test git_reftable_selection -- --ignored
+          } 2>&1 | tee "$RUNNER_TEMP/milestone/qualification.log"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: qualification-${{ inputs.label }}
+          path: ${{ runner.temp }}/milestone/
+          retention-days: 14

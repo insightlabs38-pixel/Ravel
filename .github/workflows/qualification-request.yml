@@ -1,0 +1,34 @@
+name: Route an explicit milestone request
+on:
+  push:
+    branches: [develop, main]
+    paths: ['.github/ravel-milestone-request.json']
+permissions:
+  contents: read
+  actions: write
+jobs:
+  dispatch:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        env:
+          GIT_DEFAULT_HASH: sha256
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Dispatch the requested exact standalone qualification
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re, pathlib, subprocess
+          data = json.loads(pathlib.Path(".github/ravel-milestone-request.json").read_text())
+          assert set(data) == {"revision", "label"}
+          assert re.fullmatch("[0-9a-f]{64}", data["revision"])
+          assert re.fullmatch("[a-z0-9-]{1,40}", data["label"])
+          ref = os.environ["GITHUB_REF_NAME"]
+          assert ref in ("develop", "main")
+          subprocess.run(["git", "merge-base", "--is-ancestor", data["revision"], os.environ["GITHUB_SHA"]], check=True)
+          subprocess.run(["gh", "workflow", "run", "milestone.yml", "--ref", ref, "--json"],
+                         input=json.dumps(data), text=True, check=True)
+          PY

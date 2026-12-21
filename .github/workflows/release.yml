@@ -1,0 +1,133 @@
+name: Versioned Ravel release
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "New version tag, for example v0.1.0"
+        required: true
+        type: string
+      revision:
+        description: "Full SHA-256 commit already present on main"
+        required: true
+        type: string
+  push:
+    branches: [main]
+    paths: ['.github/ravel-release-request.json']
+permissions:
+  contents: read
+concurrency:
+  group: ravel-public-release
+  cancel-in-progress: false
+env:
+  GIT_DEFAULT_HASH: sha256
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_RELEASE_DEBUG: '0'
+jobs:
+  select:
+    runs-on: ubuntu-24.04
+    outputs:
+      revision: ${{ steps.request.outputs.revision }}
+      version: ${{ steps.request.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Resolve the exact qualified source
+        id: request
+        env:
+          REQUEST_REVISION: ${{ inputs.revision }}
+          REQUEST_VERSION: ${{ inputs.version }}
+        run: python3 scripts/release-evidence.py select
+  package:
+    needs: select
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 22
+    continue-on-error: ${{ matrix.optional }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: ubuntu-24.04, id: linux-x86_64-static-full, target: x86_64-unknown-linux-musl, python: x64, profile: full, kind: musl, optional: false}
+          - {runner: ubuntu-24.04-arm, id: linux-arm64-core, target: aarch64-unknown-linux-gnu, python: arm64, profile: core, kind: linux, optional: true}
+          - {runner: windows-2022, id: windows-x64-full, target: x86_64-pc-windows-msvc, python: x64, profile: full, kind: native, optional: true}
+          - {runner: windows-11-arm, id: windows-arm64-core, target: aarch64-pc-windows-msvc, python: arm64, profile: core, kind: native, optional: true}
+          - {runner: macos-15, id: macos-apple-silicon-full, target: aarch64-apple-darwin, python: arm64, profile: full, kind: native, optional: true}
+          - {runner: macos-15-intel, id: macos-intel-core, target: x86_64-apple-darwin, python: x64, profile: core, kind: native, optional: true}
+    env:
+      SOURCE_REVISION: ${{ needs.select.outputs.revision }}
+      RELEASE_VERSION: ${{ needs.select.outputs.version }}
+      RELEASE_PROFILE_ID: ${{ matrix.id }}
+      RELEASE_TARGET: ${{ matrix.target }}
+      RELEASE_PROFILE: ${{ matrix.profile }}
+      PACKAGE_KIND: ${{ matrix.kind }}
+      RUSTUP_TOOLCHAIN: '1.85.1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Preserve the release harness and select the pinned source
+        shell: bash
+        run: |
+          cp scripts/release-evidence.py "$RUNNER_TEMP/release-evidence.py"
+          git checkout --detach "$SOURCE_REVISION"
+          test "$(git rev-parse HEAD)" = "$SOURCE_REVISION"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: ${{ matrix.python }}
+      - run: rustup toolchain install 1.85.1 --profile minimal
+      - name: Install musl target and linker
+        if: matrix.kind == 'musl'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+          rustup target add --toolchain 1.85.1 x86_64-unknown-linux-musl
+      - name: Build and exercise the exact distributable
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/release-output"
+          name="$RUNNER_TEMP/release-output/ravel-$RELEASE_VERSION-$RELEASE_PROFILE_ID"
+          if [[ "$PACKAGE_KIND" == native ]]; then
+            python scripts/package-portable.py "$SOURCE_REVISION" "$name.zip" "$RELEASE_PROFILE" --expect-target "$RELEASE_TARGET"
+          elif [[ "$PACKAGE_KIND" == musl ]]; then
+            bash scripts/package-local.sh "$SOURCE_REVISION" "$name.tar.gz" "$RELEASE_PROFILE" --static-musl
+          else
+            bash scripts/package-local.sh "$SOURCE_REVISION" "$name.tar.gz" "$RELEASE_PROFILE"
+          fi
+          if [[ "$PACKAGE_KIND" != native ]]; then
+            mkdir "$RUNNER_TEMP/release-unpacked"
+            tar -xzf "$name.tar.gz" -C "$RUNNER_TEMP/release-unpacked"
+            installed="$RUNNER_TEMP/release-unpacked/ravel/ravel"
+            python scripts/portable_demo.py "$installed" --json
+            bash scripts/qualify-cli-stack.sh "$installed"
+          fi
+          python "$RUNNER_TEMP/release-evidence.py" inspect "$RUNNER_TEMP/release-output"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.id }}
+          path: ${{ runner.temp }}/release-output/*
+          if-no-files-found: error
+          retention-days: 7
+  publish:
+    needs: [select, package]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      SOURCE_REVISION: ${{ needs.select.outputs.revision }}
+      RELEASE_VERSION: ${{ needs.select.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: dist
+      - name: Bind assets and publish the versioned release
+        run: python3 scripts/release-evidence.py publish dist
