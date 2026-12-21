@@ -1,0 +1,11 @@
+{
+  "base": "de0f40840c444aff87789338fe96ad09e2af6ab11910ae65c1c88370fa1b77d6",
+  "scenario": "A native Project has 4,203 published Snapshots followed by a genuine additional component update. The history is also archived, recovered with the original owner offline, and traversed by stable pages.",
+  "result": "The former fixed 4,096-edge limit would refuse this rollback. The changed implementation prepared and published the exact original pinned content as a new child without moving the component branch or changing its dirty checkout.",
+  "safety": "The previous 65,536-pin budget still bounds the work, with a minimum cost of one per intermediate row. Each Snapshot is independently assembled and checked even when its exact manifest is reused inside one read transaction. The exact budget succeeded; one unit less or an altered intermediate pin refused.",
+  "reproduce": [
+    "cargo test --locked --all-features --lib exact_revert_ancestry_enforces_the_pin_budget_and_checks_stored_rows",
+    "cargo test --locked --all-features --test snapshot exact_history_pages_walk_beyond_4096_without_revisiting_a_moving_ref"
+  ],
+  "qualification": "24 focused integration tests and the new unit passed natively on Linux, including the original protected and proposal-preview controls; both strict lint profiles and the 1 MiB CLI stack check passed. Windows x64 cross-compilation passed, not a native test."
+}

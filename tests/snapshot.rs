@@ -3123,6 +3123,7 @@ fn exact_history_pages_walk_beyond_4096_without_revisiting_a_moving_ref() {
         contains.extend(page.rows.into_iter().map(|row| row.snapshot));
         included_next = page.next_anchor;
     }
+    let middle = chronological[2_100];
     let expected: Vec<_> = chronological
         .into_iter()
         .rev()
@@ -3131,6 +3132,61 @@ fn exact_history_pages_walk_beyond_4096_without_revisiting_a_moving_ref() {
     assert_eq!(seen, expected);
     assert_eq!(contains, expected);
     assert_eq!(project.snapshot_ref(&branch).unwrap(), Some(initial.id));
+
+    // Start a real compensating change above the whole generated chain.
+    // The underlying owner will retain its newer tip and unrelated dirt.
+    connection
+        .execute(
+            "UPDATE snapshot_refs SET id=?1 WHERE name='main'",
+            [binary(parent)],
+        )
+        .unwrap();
+    let newer = native(&source, b"new native edit above the deep ancestry");
+    let fresh = project
+        .prepare_snapshot(
+            &branch,
+            Some(parent),
+            &BTreeMap::from([("app".to_owned(), Revision::Commit(newer))]),
+        )
+        .unwrap();
+    let fresh = project.resume_snapshot(fresh.operation).unwrap();
+    fs::write(source.info().root.join("f"), b"untouched owner edit").unwrap();
+    let target = initial.id.to_string().parse().unwrap();
+    let attempt = || {
+        project.prepare_snapshot_revert_components(
+            &branch,
+            fresh.id,
+            &target,
+            &["app".to_owned()],
+            false,
+        )
+    };
+    let mutate = |tree| {
+        connection
+            .execute(
+                "UPDATE snapshot_pins SET tree_id=?2 WHERE snapshot=?1",
+                rusqlite::params![binary(middle), binary(tree)],
+            )
+            .unwrap()
+    };
+    assert_eq!(mutate(newer), 1);
+    assert!(
+        attempt()
+            .unwrap_err()
+            .to_string()
+            .contains("stored Snapshot identity does not match")
+    );
+    assert_eq!(project.snapshot_ref(&branch).unwrap(), Some(fresh.id));
+    assert_eq!(mutate(initial.pins[0].tree), 1);
+    let proposal = attempt().unwrap();
+    let reverted = project.resume_snapshot(proposal.operation).unwrap();
+    assert_eq!(reverted.parents, [fresh.id]);
+    assert_eq!(reverted.pins, initial.pins);
+    assert_eq!(source.read_branch(&branch).unwrap(), Some(newer));
+    assert_eq!(
+        fs::read(source.info().root.join("f")).unwrap(),
+        b"untouched owner edit"
+    );
 }
 
 #[test]

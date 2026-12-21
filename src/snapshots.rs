@@ -779,29 +779,7 @@ impl Project {
                 "Snapshot revert requires the expected current composition; a whole revert also requires the same historical composition",
             ));
         }
-        let mut ancestor = parent.parents.first().copied();
-        let mut examined = 0;
-        let mut pins_seen = 0;
-        while ancestor != Some(selected.id) {
-            let Some(id) = ancestor else {
-                return Err(invalid(
-                    "Snapshot revert target is not an ancestor of the expected ref",
-                ));
-            };
-            if examined == 4096 {
-                return Err(invalid("Snapshot revert ancestor scan exceeds its budget"));
-            }
-            let earlier =
-                read_snapshot(&tx, id)?.ok_or_else(|| invalid("missing Snapshot ancestor"))?;
-            examined += 1;
-            pins_seen += earlier.pins.len();
-            if pins_seen > 65_536 {
-                return Err(invalid(
-                    "Snapshot revert ancestor scan exceeds its pin budget",
-                ));
-            }
-            ancestor = earlier.parents.first().copied();
-        }
+        verify_revert_ancestry(&tx, &parent, selected.id, &manifest, 65_536)?;
         let selected_components = selection
             .map(|(paths, dependencies)| {
                 crate::project_workspace::select_components(&manifest.manifest, paths, dependencies)
@@ -1538,6 +1516,45 @@ struct StoredSnapshot {
     parent: Option<ObjectId>,
     content: ObjectId,
     count: usize,
+}
+
+// Each intermediate Snapshot gets one unit even when it declares no
+// pins. Charge additional pin work before assembling the row, and reuse
+// only a previously verified manifest in this consistent read transaction.
+fn verify_revert_ancestry(
+    c: &Connection,
+    parent: &Snapshot,
+    target: ObjectId,
+    current_manifest: &ManifestVersion,
+    mut remaining: usize,
+) -> io::Result<()> {
+    let mut ancestor = parent.parents.first().copied();
+    let mut previous_manifest: Option<ManifestVersion> = None;
+    while ancestor != Some(target) {
+        let id = ancestor.ok_or_else(|| {
+            invalid("Snapshot revert target is not an ancestor of the expected ref")
+        })?;
+        let row = read_snapshot_row(c, id)?.ok_or_else(|| invalid("missing Snapshot ancestor"))?;
+        remaining = remaining
+            .checked_sub(row.count.max(1))
+            .ok_or_else(|| invalid("Snapshot revert ancestor scan exceeds its pin budget"))?;
+        let manifest = if row.manifest == current_manifest.id {
+            current_manifest
+        } else {
+            if previous_manifest
+                .as_ref()
+                .is_none_or(|manifest| manifest.id != row.manifest)
+            {
+                previous_manifest = Some(load_manifest(c, row.manifest)?);
+            }
+            previous_manifest
+                .as_ref()
+                .ok_or_else(|| invalid("missing Snapshot ancestor manifest"))?
+        };
+        let exact = verify_snapshot_row(c, id, row, manifest)?;
+        ancestor = exact.parents.first().copied();
+    }
+    Ok(())
 }
 
 fn read_snapshot_row(c: &Connection, id: ObjectId) -> io::Result<Option<StoredSnapshot>> {
@@ -2417,6 +2434,44 @@ mod tests {
         )
         .unwrap();
         assert!(project.prove_snapshot_ancestor(&head, first.id, 2).is_err());
+    }
+
+    #[test]
+    fn exact_revert_ancestry_enforces_the_pin_budget_and_checks_stored_rows() {
+        let t = tempfile::tempdir().unwrap();
+        let (project, _, _, pending) = fixture(t.path());
+        let branch = "main".parse().unwrap();
+        let first = project.resume_snapshot(pending.operation).unwrap();
+        let create = |id| {
+            let intent = project
+                .prepare_snapshot(&branch, Some(id), &BTreeMap::new())
+                .unwrap();
+            project.resume_snapshot(intent.operation).unwrap()
+        };
+        let second = create(first.id);
+        let third = create(second.id);
+        let c = project.connection().unwrap();
+        let manifest = load_manifest(&c, third.manifest).unwrap();
+        let cost = second.pins.len();
+        assert!(cost >= 1);
+        assert!(verify_revert_ancestry(&c, &third, first.id, &manifest, cost).is_ok());
+        assert!(
+            verify_revert_ancestry(&c, &third, first.id, &manifest, cost - 1)
+                .unwrap_err()
+                .to_string()
+                .contains("pin budget")
+        );
+        c.execute(
+            "UPDATE snapshot_pins SET tree_id=?2 WHERE snapshot=?1",
+            params![&second.id.0[..], &[0x21u8; 32][..]],
+        )
+        .unwrap();
+        assert!(
+            verify_revert_ancestry(&c, &third, first.id, &manifest, cost)
+                .unwrap_err()
+                .to_string()
+                .contains("identity does not match")
+        );
     }
 
     #[test]
