@@ -14,6 +14,11 @@ jobs:
   fast:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    env:
+      # CI needs source locations in failure traces, not variable debug data.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+      CARGO_INCREMENTAL: '0'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -21,16 +26,22 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install 1.85.1 --profile minimal --component rustfmt --component clippy
       - uses: actions/cache@v4
+        id: dependency-cache
         with:
           path: |
             ~/.cargo/registry
             target
-          key: ravel-linux-1.85.1-${{ hashFiles('Cargo.lock') }}
+          key: ravel-linux-deps-v2-1.85.1-${{ hashFiles('Cargo.lock') }}
       - run: cargo +1.85.1 fmt --all -- --check
       - run: cargo +1.85.1 clippy --locked --workspace --all-targets -- -D warnings
       - run: bash scripts/qualify-local.sh
         env:
           RUSTUP_TOOLCHAIN: 1.85.1
+      - name: Keep only dependency outputs in a new cache
+        if: steps.dependency-cache.outputs.cache-hit != 'true'
+        run: |
+          cargo +1.85.1 clean -p ravel
+          du -sh target ~/.cargo/registry
   milestone:
     if: github.event_name == 'workflow_dispatch'
     timeout-minutes: 20
