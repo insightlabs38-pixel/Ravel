@@ -5,6 +5,7 @@ on:
     paths:
       - '.github/workflows/native-package.yml'
       - 'scripts/package-portable.py'
+      - 'scripts/package-local.sh'
       - 'scripts/package_assets.py'
       - 'packaging/**'
       - 'LICENSE'
@@ -73,3 +74,36 @@ jobs:
         run: |
           python scripts/package-portable.py HEAD "${{ runner.temp }}/ravel-native-core-repeat.zip" core --expect-target ${{ matrix.target }}
           python scripts/compare-native-zips.py "${{ runner.temp }}/ravel-native-core.zip" "${{ runner.temp }}/ravel-native-core-repeat.zip"
+  linux-arm64-distributable:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 18
+    env:
+      RUSTUP_TOOLCHAIN: '1.85.1'
+      GIT_DEFAULT_HASH: sha256
+      RELEASE_PROFILE_ID: linux-arm64-core
+      RELEASE_TARGET: aarch64-unknown-linux-gnu
+      RELEASE_PROFILE: core
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: arm64
+      - run: rustup toolchain install 1.85.1 --profile minimal
+      - name: Build and inspect the actual core TAR on native ARM64
+        shell: bash
+        run: |
+          set -euo pipefail
+          export SOURCE_REVISION="$GITHUB_SHA"
+          test "$(git rev-parse HEAD)" = "$SOURCE_REVISION"
+          test "$(rustc -vV | sed -n 's/^host: //p')" = "$RELEASE_TARGET"
+          export RELEASE_VERSION="$(python3 -c 'import tomllib; print("v" + tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')"
+          mkdir "$RUNNER_TEMP/release-output" "$RUNNER_TEMP/release-unpacked"
+          archive="$RUNNER_TEMP/release-output/ravel-$RELEASE_VERSION-$RELEASE_PROFILE_ID.tar.gz"
+          bash scripts/package-local.sh "$SOURCE_REVISION" "$archive" "$RELEASE_PROFILE"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/release-unpacked"
+          bash scripts/qualify-cli-stack.sh "$RUNNER_TEMP/release-unpacked/ravel/ravel"
+          python3 scripts/release-evidence.py inspect "$RUNNER_TEMP/release-output"
