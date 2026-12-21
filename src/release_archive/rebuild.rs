@@ -126,6 +126,7 @@ pub struct ArchiveRebuildPlan {
     pub archive: ReleaseArchiveReceipt,
     pub location: ArchivePipelineLocation,
     pub provider: &'static str,
+    pub target_platform: String,
     pub prerequisites: Vec<ArchiveTaskPrerequisite>,
     pub archived_outputs: ArchivedOutputCheck,
     /// Provider support on this platform, not an installed-tool check.
@@ -381,6 +382,7 @@ pub fn plan_static_generation_rebuild(
             packed_source: false,
         },
         ArchivedOutputCheck::VerifiedBodies,
+        None,
     )
 }
 
@@ -391,7 +393,12 @@ pub fn plan_static_generation_rebuild_profile(
     services: &[String],
     verification: ReleaseArchiveVerification,
     archived_outputs: ArchivedOutputCheck,
+    target_platform: Option<&str>,
 ) -> io::Result<ArchiveRebuildPlan> {
+    if target_platform.is_some_and(|os| !matches!(os, "linux" | "macos" | "windows")) {
+        return invalid("archive rebuild plans only accept Linux, macOS, or Windows targets");
+    }
+    let target_platform = target_platform.unwrap_or(std::env::consts::OS);
     let checked = checked_build(
         path,
         expected,
@@ -409,7 +416,7 @@ pub fn plan_static_generation_rebuild_profile(
             .map(|task| task.name.as_str())
             .collect::<BTreeSet<_>>()
     });
-    let execution_supported_on_platform = cfg!(unix)
+    let execution_supported_on_platform = target_platform != "windows"
         || (!checked.plan.definition.uses_oci()
             && !checked
                 .plan
@@ -443,7 +450,7 @@ pub fn plan_static_generation_rebuild_profile(
                 .remove(name)
                 .ok_or_else(|| io::Error::other("archive plan lost a task"))?;
             let program = task
-                .native_argv(std::env::consts::OS)
+                .native_argv(target_platform)
                 .first()
                 .cloned()
                 .ok_or_else(|| io::Error::other("archived task does not name an executable"))?;
@@ -460,6 +467,7 @@ pub fn plan_static_generation_rebuild_profile(
         archive: checked.archive,
         location: checked.location,
         provider,
+        target_platform: target_platform.to_owned(),
         prerequisites,
         archived_outputs,
         execution_supported_on_platform,

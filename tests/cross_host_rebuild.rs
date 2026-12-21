@@ -31,6 +31,39 @@ fn trusted_host_rebuilds_selected_service_of_a_verified_linux_release_with_nativ
     let plan = invoke("--plan");
     let plan = &plan["archive_rebuild_plan"];
     assert_eq!(plan["execution_supported_on_platform"], true);
+    assert_eq!(plan["target_platform"], std::env::consts::OS);
+    let for_target = |os: &str, mode: &str| {
+        Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .args(["--json", "project", "rebuild-release-archive"])
+            .arg(&archive)
+            .args([
+                "--expect",
+                id,
+                "--service",
+                "page",
+                "--target-platform",
+                os,
+                mode,
+            ])
+            .output()
+            .unwrap()
+    };
+    for (target, program) in [
+        ("linux", "/bin/sh"),
+        ("macos", "/bin/sh"),
+        ("windows", "powershell"),
+    ] {
+        let outcome = for_target(target, "--plan");
+        assert!(outcome.status.success(), "{outcome:?}");
+        let remote = serde_json::from_slice::<Value>(&outcome.stdout).unwrap();
+        let remote = &remote["archive_rebuild_plan"];
+        assert_eq!(remote["target_platform"], target);
+        assert_eq!(remote["prerequisites"][0]["program"], program);
+        assert_eq!(remote["prerequisites"][1]["program"], program);
+        assert_eq!(remote["publication_eligible"], false);
+        assert!(remote.get("rebuilt").is_none());
+    }
+    assert!(!for_target("windows", "--trusted-host").status.success());
     assert_eq!(plan["archive"]["archived_native_programs"]["os"], "linux");
     let phases: Vec<_> = plan["prerequisites"]
         .as_array()

@@ -232,6 +232,9 @@ pub(super) struct ProjectRebuildReleaseArchiveArgs {
     /// Verify inputs and list requirements without executing a build.
     #[arg(long, conflicts_with_all = ["trusted_host", "docker", "output_budget"])]
     plan: bool,
+    /// Preview prerequisites for a different platform without executing on it.
+    #[arg(long, requires = "plan", value_parser = ["linux", "macos", "windows"])]
+    target_platform: Option<String>,
     /// Rebuild only these exact archived services and their task dependencies.
     #[arg(long = "service")]
     services: Vec<String>,
@@ -1325,6 +1328,7 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
         component,
         pipeline,
         plan,
+        target_platform,
         services,
         trusted_host: _,
         docker,
@@ -1337,6 +1341,9 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
         max_output_differences,
     }) = command
     {
+        if !*plan && target_platform.is_some() {
+            return Err(invalid("--target-platform is only available with --plan"));
+        }
         use ravel::release_archive::ArchivedOutputCheck;
         let location = component.as_deref().zip(pipeline.as_ref());
         let archived_outputs = if *source_only {
@@ -1356,6 +1363,7 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
                     packed_source: *packed_source,
                 },
                 archived_outputs,
+                target_platform.as_deref(),
             )?;
             if cli.json {
                 writeln!(
@@ -1366,11 +1374,12 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
             } else {
                 writeln!(
                     out,
-                    "Verified {} at {}:{}; provider {}. Nothing ran.",
+                    "Verified {} at {}:{}; provider {} for {}. Nothing ran.",
                     report.archive.snapshot,
                     report.location.component,
                     report.location.path,
-                    report.provider
+                    report.provider,
+                    report.target_platform
                 )?;
                 if *source_only {
                     writeln!(out, "Original archived output bodies were not verified.")?;
