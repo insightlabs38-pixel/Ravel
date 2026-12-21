@@ -43,6 +43,7 @@ pub use ref_set::{RefSet, capture_ref_set, capture_ref_set_with_reftable, import
 mod local_bundle;
 pub use local_bundle::{GitBundleImport, import_local_bundle};
 mod large_stream;
+mod pack_delta;
 mod packed_export;
 pub use bridge::{
     GitBridgeBoundary, GitBridgeFetch, GitBridgeFetchOptions, GitBridgeRequest, fetch_bridge,
@@ -1391,7 +1392,7 @@ impl<'a> ImportReader<'a, '_> {
                 let native_loose = self.limits.stream_direct_blobs
                     && matches!(header, gix::odb::find::Header::Loose { .. });
                 let native_packed =
-                    self.limits.stream_direct_blobs && header.num_deltas() == Some(0);
+                    self.limits.stream_direct_blobs && header.num_deltas().is_some();
                 if !native_loose && !native_packed && self.limits.large_blob_budget.is_none() {
                     if self.limits.stream_direct_blobs {
                         return Err(invalid(
@@ -1412,7 +1413,8 @@ impl<'a> ImportReader<'a, '_> {
                 let native = if native_loose {
                     large_stream::import_loose_blob(git, self.pool, id, header.size())?
                 } else if native_packed {
-                    match large_stream::import_packed_base_blob(git, self.pool, id, header.size()) {
+                    match large_stream::import_direct_packed_blob(git, self.pool, id, header.size())
+                    {
                         Err(error)
                             if error.kind() == io::ErrorKind::Unsupported
                                 && self.limits.large_blob_budget.is_some() =>

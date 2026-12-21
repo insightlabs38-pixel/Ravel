@@ -1,0 +1,36 @@
+{
+    "baseline_binary_sha256": "19a1fb53c3f4a09929d1bc2fafd39c6504440353a5e76d628fbe7956831f9302",
+    "baseline_default_refused": true,
+    "candidate_binary_sha256": "54783f85cbce5d7d74134342e25f4fa1b36a8c91ecc16e12a4692209aa1d683f",
+    "checked_blob_bytes": 138479344,
+    "exact_git_blob": "8c9a185097852c7493362f990277cfb5f4d6cc44",
+    "exact_git_strict_fsck": "pass",
+    "exact_git_tip": "e6437c1f491d18134f448aa8e1978c2480c6bd60",
+    "final_payload_sha256": "655d2bc761fcf022977faab11127226c8817c1b409426baf9574b4c01816cb16",
+    "format_reference": "https://git-scm.com/docs/gitformat-pack",
+    "loose_equivalent_encoded_bytes": 57733224,
+    "measured_native_import": null,
+    "native_objects": {
+        "blobs": 280,
+        "commits": 383,
+        "tags": 0,
+        "trees": 277
+    },
+    "no_external_git_executable_on_ravel_path": true,
+    "pinned_base": "ffb2d2cb74a1de60819b21b939f7209aa53e91c1",
+    "real_source_history": "QOI",
+    "source_blob_representation": "offset_delta_pack",
+    "source_delta_rows": [
+        [
+            "2fe68c0324ec3910c5a3e187a2cbd97ac53a0a4d",
+            "blob",
+            "8214",
+            "3973",
+            "52994345",
+            "1",
+            "8c9a185097852c7493362f990277cfb5f4d6cc44"
+        ]
+    ],
+    "source_unavailable_during_native_verify_and_reverse": true,
+    "toolchain_file_sha256": "188d0a5fea089ec6f982713821ec25de50e02214f9d7285f4499988c6b1c69fb"
+}

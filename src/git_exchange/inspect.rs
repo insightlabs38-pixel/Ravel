@@ -186,6 +186,16 @@ fn inspect_limited(
                 "Git object has the wrong kind or exceeds the decoded size bound",
             ));
         }
+        if preserve_metadata
+            && expected == GitKind::Blob
+            && header.size() > MAX_OBJECT_BYTES
+            && header.num_deltas().is_some_and(|depth| depth > 0)
+        {
+            // The advisory walk does not prove a packed delta's physical
+            // base chain. An exact migration check can resolve it.
+            report.result = GitInspectionResult::InspectionBudgetReached;
+            break;
+        }
         if header.size() > MAX_OBJECT_BYTES {
             if preserve_metadata
                 && expected == GitKind::Blob

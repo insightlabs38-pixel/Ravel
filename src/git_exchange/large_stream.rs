@@ -153,11 +153,11 @@ pub(super) fn import_loose_blob(
     Ok(native)
 }
 
-/// Stream a non-delta packed Blob through a verified compressed byte
-/// region. Never call the object location helper that first expands the
+/// Stream a packed Blob through a verified compressed byte region.
+/// Same-pack offset deltas use bounded private intermediates. Never call the object location helper that first expands the
 /// full body. All pack and index file opens stay under the admitted
 /// common object directory.
-pub(super) fn import_packed_base_blob(
+pub(super) fn import_direct_packed_blob(
     source: &gix::Repository,
     pool: &mut crate::pool::RecordPopulation<'_>,
     id: GitId,
@@ -287,12 +287,16 @@ pub(super) fn import_packed_base_blob(
         }
         file.seek(SeekFrom::Start(start))?;
         let mut compressed = PackCrc {
-            source: file.take(end - start),
+            source: (&mut file).take(end - start),
             crc: 0,
         };
         let entry = pack::data::Entry::from_read(&mut compressed, start, hash_size)?;
+        if matches!(entry.header, pack::data::entry::Header::OfsDelta { .. }) {
+            return import_offset_chain(file, &index, trailer_offset, start, id, length, pool);
+        }
         if !matches!(entry.header, pack::data::entry::Header::Blob) {
-            // A second admitted pack may store the same ID as a base.
+            // A second admitted pack may store the same ID as a base or
+            // a self-contained same-pack offset chain.
             continue;
         }
         if entry.decompressed_size != length {
@@ -330,8 +334,278 @@ pub(super) fn import_packed_base_blob(
         return Ok(native);
     }
     Err(unavailable(
-        "a checked directly stored packed Blob is unavailable; use --large-blob-budget explicitly",
+        "a checked base or same-pack offset delta is unavailable; use --large-blob-budget explicitly",
     ))
+}
+
+type PackIndex = gix::odb::pack::index::File<Vec<u8>>;
+type PackedDecoder<'a> = LooseZlib<io::BufReader<PackCrc<io::Take<&'a mut std::fs::File>>>>;
+
+struct Region {
+    start: u64,
+    end: u64,
+    git: GitId,
+    crc: Option<u32>,
+}
+
+fn region_at(index: &PackIndex, start: u64, data_end: u64) -> io::Result<Region> {
+    let mut end = data_end;
+    let mut row_index = None;
+    for ordinal in 0..index.num_objects() {
+        let at = index.pack_offset_at_index(ordinal);
+        if at < 12 || at >= data_end {
+            return Err(invalid(
+                "Git pack index references outside the selected pack",
+            ));
+        }
+        if at == start && row_index.replace(ordinal).is_some() {
+            return Err(invalid("Git pack indexes an offset more than once"));
+        }
+        if at > start {
+            end = end.min(at);
+        }
+    }
+    let row = row_index
+        .ok_or_else(|| invalid("same-pack delta base is missing from the verified index"))?;
+    Ok(Region {
+        start,
+        end,
+        git: index.oid_at_index(row).to_owned(),
+        crc: index.crc32_at_index(row),
+    })
+}
+
+fn packed_decoder<'a>(
+    file: &'a mut std::fs::File,
+    region: &Region,
+    hash_size: usize,
+) -> io::Result<(gix::odb::pack::data::Entry, PackedDecoder<'a>)> {
+    use std::io::{Seek as _, SeekFrom};
+    file.seek(SeekFrom::Start(region.start))?;
+    let mut raw = PackCrc {
+        source: file.take(region.end - region.start),
+        crc: 0,
+    };
+    let entry = gix::odb::pack::data::Entry::from_read(&mut raw, region.start, hash_size)?;
+    let bound = entry
+        .decompressed_size
+        .checked_add(entry.decompressed_size / 16)
+        .and_then(|bytes| bytes.checked_add(16 << 20))
+        .ok_or_else(|| invalid("packed Git entry encoded allowance overflows"))?;
+    if region.end - region.start > bound {
+        return Err(invalid(
+            "packed Git delta chain entry exceeds encoded byte allowance",
+        ));
+    }
+    let decoder = LooseZlib {
+        input: io::BufReader::with_capacity(64 << 10, raw),
+        inflater: gix::features::zlib::Decompress::new(),
+        ended: false,
+    };
+    Ok((entry, decoder))
+}
+
+fn finish_region(decoder: PackedDecoder<'_>, region: &Region) -> io::Result<()> {
+    let raw = decoder.input.into_inner();
+    if !decoder.ended || raw.source.limit() != 0 || region.crc.is_some_and(|crc| crc != raw.crc) {
+        return Err(invalid(
+            "exact Git packed delta extent or CRC did not match its index",
+        ));
+    }
+    Ok(())
+}
+
+struct DeltaNode {
+    region: Region,
+    decoded: u64,
+    result: u64,
+    base: Option<(u64, u64)>, // (pack offset, decoded base Blob bytes)
+}
+
+fn import_offset_chain(
+    mut file: std::fs::File,
+    index: &PackIndex,
+    data_end: u64,
+    start: u64,
+    id: GitId,
+    length: u64,
+    pool: &mut crate::pool::RecordPopulation<'_>,
+) -> io::Result<ObjectId> {
+    use gix::odb::pack::data::entry::Header;
+    use std::io::Seek as _;
+    const MAX_NODES: usize = 24;
+    const MAX_CHAIN_IO: u64 = 2 << 30;
+    let unsupported = |message| io::Error::new(io::ErrorKind::Unsupported, message);
+    let algorithm = id.kind();
+    let hash_size = algorithm.len_in_bytes();
+    let mut chain = Vec::new();
+    let mut expected = length;
+    let mut offset = start;
+    let mut allowance = MAX_CHAIN_IO;
+    loop {
+        if chain.len() == MAX_NODES {
+            return Err(unsupported(
+                "same-pack delta depth exceeds native admission; use --large-blob-budget",
+            ));
+        }
+        let region = region_at(index, offset, data_end)?;
+        if chain.is_empty() && region.git != id {
+            return Err(invalid(
+                "Git pack index changed the selected delta identity",
+            ));
+        }
+        let (entry, mut reader) = packed_decoder(&mut file, &region, hash_size)?;
+        let base = match entry.header {
+            Header::Blob => {
+                if entry.decompressed_size != expected {
+                    return Err(invalid(
+                        "same-pack delta base length differs from its header",
+                    ));
+                }
+                None
+            }
+            Header::OfsDelta { base_distance } => {
+                let next = entry
+                    .checked_base_pack_offset(base_distance)
+                    .filter(|&position| position < offset)
+                    .ok_or_else(|| {
+                        invalid("Git offset delta does not refer to an earlier pack entry")
+                    })?;
+                let (base_size, result) = super::pack_delta::sizes(&mut reader)?;
+                if result != expected {
+                    return Err(invalid(
+                        "Git offset delta output size differs from the selected object",
+                    ));
+                }
+                if entry.decompressed_size > result.saturating_mul(8).saturating_add(20) {
+                    return Err(invalid(
+                        "Git offset delta instruction bytes exceed the result's format bound",
+                    ));
+                }
+                Some((next, base_size))
+            }
+            Header::RefDelta { .. } => {
+                return Err(unsupported(
+                    "reference-based pack delta requires an explicit --large-blob-budget for trusted local Git",
+                ));
+            }
+            _ => return Err(invalid("same-pack Git delta has a non-Blob base")),
+        };
+        allowance = allowance
+            .checked_sub(entry.decompressed_size)
+            .and_then(|left| left.checked_sub(expected))
+            .ok_or_else(|| {
+                unsupported(
+                    "same-pack delta work exceeds native byte admission; use --large-blob-budget",
+                )
+            })?;
+        chain.push(DeltaNode {
+            region,
+            decoded: entry.decompressed_size,
+            result: expected,
+            base,
+        });
+        let Some((next, base_size)) = base else { break };
+        offset = next;
+        expected = base_size;
+    }
+
+    let mut previous = None;
+    for node in chain.into_iter().rev() {
+        let mut out = pool.scratch_blob_file()?;
+        let (entry, decoder) = packed_decoder(&mut file, &node.region, hash_size)?;
+        if entry.decompressed_size != node.decoded {
+            return Err(invalid("packed Git delta header changed after planning"));
+        }
+        let mut hash = gix::hash::hasher(algorithm);
+        hash.update(&objs::encode::loose_header(GitKind::Blob, node.result));
+        if let Some((base_offset, bytes)) = node.base {
+            let Header::OfsDelta { base_distance } = entry.header else {
+                return Err(invalid("planned offset delta changed its packed type"));
+            };
+            if entry.checked_base_pack_offset(base_distance) != Some(base_offset) {
+                return Err(invalid("planned offset delta points to a different base"));
+            }
+            let mut stream = CountRead {
+                inner: decoder,
+                bytes: 0,
+            };
+            if super::pack_delta::sizes(&mut stream)? != (bytes, node.result) {
+                return Err(invalid("planned delta sizes changed before decoding"));
+            }
+            let prior = previous
+                .as_mut()
+                .ok_or_else(|| invalid("planned offset delta has no verified base"))?;
+            let mut writer = HashWrite {
+                inner: &mut out,
+                hash,
+            };
+            super::pack_delta::apply(prior, bytes, &mut stream, node.result, &mut writer)?;
+            if stream.bytes != node.decoded
+                || writer.hash.try_finalize().map_err(git_err)? != node.region.git
+            {
+                return Err(invalid(
+                    "Git offset delta decoded length or exact result ID differs",
+                ));
+            }
+            finish_region(stream.inner, &node.region)?;
+        } else {
+            if !matches!(entry.header, Header::Blob) {
+                return Err(invalid("planned Git delta base changed its packed type"));
+            }
+            let mut decoded = decoder;
+            let mut checked = BodyReader {
+                source: &mut decoded,
+                left: node.result,
+                check: Some(GitSeal {
+                    hash,
+                    expected: node.region.git,
+                }),
+                ended: false,
+            };
+            if io::copy(&mut checked, &mut out)? != node.result || !checked.ended {
+                return Err(invalid("could not consume the same-pack base exactly"));
+            }
+            finish_region(decoded, &node.region)?;
+        }
+        out.rewind()?;
+        // At most the old base and the newly verified result are retained.
+        previous = Some(out);
+    }
+    let exact = previous.ok_or_else(|| invalid("missing verified offset delta result"))?;
+    pool.store_imported_blob(exact, length)
+}
+
+struct CountRead<R> {
+    inner: R,
+    bytes: u64,
+}
+
+impl<R: Read> Read for CountRead<R> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(out)?;
+        self.bytes = self
+            .bytes
+            .checked_add(n as u64)
+            .ok_or_else(|| invalid("Git delta decoded byte count overflow"))?;
+        Ok(n)
+    }
+}
+
+struct HashWrite<W> {
+    inner: W,
+    hash: gix::hash::Hasher,
+}
+
+impl<W: io::Write> io::Write for HashWrite<W> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write(data)?;
+        self.hash.update(&data[..n]);
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
 }
 
 struct PackCrc<R> {

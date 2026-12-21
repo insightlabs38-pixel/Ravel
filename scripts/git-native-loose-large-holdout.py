@@ -18,7 +18,10 @@ def main():
     parser.add_argument("qoi_git", type=Path)
     parser.add_argument("large_file", type=Path)
     parser.add_argument("scratch", type=Path)
-    parser.add_argument("--packed", action="store_true", help="exercise a base Blob stored in a Git pack")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--packed", action="store_true", help="exercise a base Blob stored in a Git pack")
+    mode.add_argument("--offset-delta", action="store_true",
+                      help="exercise Git's same-pack deltas between real compiler-binary revisions")
     args = parser.parse_args()
     candidate, old, qoi, real = (p.resolve(strict=True) for p in (
         args.ravel, args.baseline, args.qoi_git, args.large_file))
@@ -51,19 +54,42 @@ def main():
         git("add", payload.name)
         git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
             "-c", "commit.gpgSign=false", "commit", "-m", "Add one real toolchain binary")
+        first_blob = git("rev-parse", f"HEAD:{payload.name}").strip().decode()
+        if args.offset_delta:
+            with payload.open("r+b") as changed:
+                changed.seek(payload.stat().st_size // 2)
+                byte = changed.read(1)[0]
+                changed.seek(payload.stat().st_size // 2)
+                changed.write(bytes([byte ^ 0x15]))
+            git("add", payload.name)
+            git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
+                "-c", "commit.gpgSign=false", "commit", "-m", "Edit one byte in the recorded compiler fixture")
         tip = git("rev-parse", "HEAD").strip().decode()
         blob = git("rev-parse", f"HEAD:{payload.name}").strip().decode()
         loose = source / ".git/objects" / blob[:2] / blob[2:]
         assert loose.is_file()
         actual_length = payload.stat().st_size
+        final_payload_sha256 = digest(payload)
         encoded_length = loose.stat().st_size
+        observed_delta_rows = []
         if args.packed:
             git("-c", "pack.window=0", "-c", "pack.depth=0", "gc", "--prune=now")
             assert not loose.exists()
+        if args.offset_delta:
+            git("-c", "core.bigFileThreshold=1g", "-c", "repack.useDeltaBaseOffset=true",
+                "repack", "-a", "-d", "-f", "--window=10", "--depth=10")
+            git("prune-packed")
+            for index in (source / ".git/objects/pack").glob("*.idx"):
+                body = git("verify-pack", "-v", str(index)).decode()
+                for line in body.splitlines():
+                    record = line.split()
+                    if record and record[0] in (first_blob, blob) and len(record) == 7:
+                        observed_delta_rows.append(record)
+            assert observed_delta_rows and not loose.exists(), "fixture must contain a genuine packed Blob delta"
         result = run([old, "--json", "git", "import", source, "--branch", "loose-fixture",
                       "--into", root / "old-refused"], root, disabled_git, ok=False)
         assert not (root / "old-refused").exists()
-        assert (b"--large-blob-budget" if args.packed else b"size bound") in result.stderr
+        assert (b"--large-blob-budget" if args.packed or args.offset_delta else b"size bound") in result.stderr
 
         # No shell or external Git on PATH for the complete native cycle.
         native = root / "native"
@@ -82,7 +108,7 @@ def main():
         source.rename(root / "original-offline")
         verified = json.loads(run([candidate, "--json", "verify", "--deep"],
                                   native, disabled_git).stdout)["verification"]
-        assert digest(native / payload.name) == digest(real)
+        assert digest(native / payload.name) == final_payload_sha256
         returned = root / "returned.git"
         run([candidate, "git", "export", "--into", returned], native, disabled_git)
         assert git("rev-parse", "HEAD", at=returned).strip().decode() == tip
@@ -95,7 +121,10 @@ def main():
             "exact_git_tip": tip,
             "exact_git_blob": blob,
             "loose_equivalent_encoded_bytes": encoded_length,
-            "source_blob_representation": "nondelta_pack" if args.packed else "loose",
+            "source_blob_representation": ("offset_delta_pack" if args.offset_delta
+                                           else "nondelta_pack" if args.packed else "loose"),
+            "source_delta_rows": observed_delta_rows,
+            "final_payload_sha256": final_payload_sha256,
             "checked_blob_bytes": actual_length,
             "toolchain_file_sha256": digest(real),
             "measured_native_import": physical,
@@ -106,7 +135,7 @@ def main():
             "source_unavailable_during_native_verify_and_reverse": True,
             "native_objects": verified["objects"],
             "exact_git_strict_fsck": "pass",
-            "format_reference": ("https://git-scm.com/docs/gitformat-pack" if args.packed
+            "format_reference": ("https://git-scm.com/docs/gitformat-pack" if args.packed or args.offset_delta
                                  else "https://git-scm.com/docs/gitformat-loose"),
         }, sort_keys=True))
 

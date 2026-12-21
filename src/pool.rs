@@ -90,6 +90,12 @@ impl Publication {
 }
 
 impl RecordPopulation<'_> {
+    /// Keep private streamed intermediates on the selected object pool's
+    /// filesystem, not an unrelated or possibly RAM-backed system temp.
+    pub(crate) fn scratch_blob_file(&self) -> io::Result<std::fs::File> {
+        tempfile::tempfile_in(self.pool.root())
+    }
+
     pub(crate) fn put_blob(
         &mut self,
         source: impl Read,
