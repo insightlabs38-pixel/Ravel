@@ -1,0 +1,36 @@
+{
+  "experiment": "case-distinct names in exact historical Git trees and ordinary-file recovery",
+  "platform": "native Linux x86-64",
+  "real_cohorts": {
+    "qoi": {
+      "active_incompatible_checkout_refused": true,
+      "case_distinct_commit": "2223ed2c05c48a97fc59613e2075cf3e70f0edf5",
+      "exact_restored_tip": "4e764b98c5ad19854ea9fe5f3146bb5763cdd09c",
+      "git_algorithm": "sha1",
+      "lower_blob": "19d100d73fdd210163cde007ed0260b3d598cc6e",
+      "parent_rows": 383,
+      "portable_tip_checked_out": true,
+      "selected_exact_spelling_recovered": true,
+      "source": "ffb2d2cb74a1de60819b21b939f7209aa53e91c1",
+      "strict_fsck_with_source_offline": true,
+      "upper_blob": "3828796c3e91ead24f905396fc3b360aa62b8139"
+    },
+    "ravel": {
+      "active_incompatible_checkout_refused": true,
+      "case_distinct_commit": "32151c5d4ea06e9ea26f9a71c98fa9bd41ab8382c547e9f9b4fe404e1a71ca35",
+      "exact_restored_tip": "df1d2efae5ca046966a6657a3e1b0fc8f3c635e7a082d3da74bbcc083f2f99c6",
+      "git_algorithm": "sha256",
+      "lower_blob": "c51c09b5b3e6441cbb03102db6e95713febe36e17641006e99042a26aa049b86",
+      "parent_rows": 939,
+      "portable_tip_checked_out": true,
+      "selected_exact_spelling_recovered": true,
+      "source": "4f3229a684bb37d8e3199dda6edb552123de33da720477d13dad545b56852e1c",
+      "strict_fsck_with_source_offline": true,
+      "upper_blob": "8e46ff470051a39a47e39972f8b9ef0ff7677f0ca06099f0617588d733e929d0"
+    }
+  },
+  "receiver_publication_check": "Before exposing a fresh destination, enumerate the actual receiver names and types and compare them to the expected literal file and directory inventory. Alias or silent spelling normalization cannot publish a partial result.",
+  "reference": "Git mktree constructs tree objects independently of a worktree: https://git-scm.com/docs/git-mktree/",
+  "reproduce": "python3 scripts/git-case-distinct-history-holdout.py RAVEL RAVEL_GIT RAVEL_COMMIT QOI_GIT QOI_COMMIT",
+  "scope": "Fresh imports and bare export retain both valid spellings in immutable history. A nonportable active tree remains outside the ordinary checkout contract. One selected exact spelling can be recovered, and a receiver that cannot represent both names cannot publish a multi-name exact-case export."
+}

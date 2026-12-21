@@ -89,6 +89,7 @@ struct ImportLimits {
     preserve_object_tags: bool,
     preserve_encoding: bool,
     preserve_device_names: bool,
+    preserve_case_aliases: bool,
     compact_blobs: bool,
     reuse_verified_blobs: bool,
     group_metadata: bool,
@@ -107,6 +108,7 @@ const NORMAL_IMPORT: ImportLimits = ImportLimits {
     preserve_object_tags: false,
     preserve_encoding: false,
     preserve_device_names: false,
+    preserve_case_aliases: false,
     compact_blobs: false,
     reuse_verified_blobs: false,
     group_metadata: false,
@@ -125,6 +127,7 @@ const DISPOSABLE_CHECK: ImportLimits = ImportLimits {
     preserve_object_tags: false,
     preserve_encoding: false,
     preserve_device_names: false,
+    preserve_case_aliases: false,
     compact_blobs: false,
     reuse_verified_blobs: false,
     group_metadata: false,
@@ -236,6 +239,9 @@ pub struct GitImport {
     pub preserved_encoded_commits: usize,
     pub preserved_merge_tags: usize,
     pub preserved_device_names: usize,
+    /// Additional case-equivalent entries across distinct imported Trees.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub preserved_case_aliases: usize,
     pub compact_packs: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub grouped_metadata: Option<crate::pool::GroupedMetadataStorage>,
@@ -547,11 +553,15 @@ fn import_resolved(
     before_ready: impl FnOnce(),
 ) -> io::Result<(GitImport, SourceRefs)> {
     let ImportSettings {
-        limits,
+        mut limits,
         checkout,
         precreated,
         partial_bodies,
     } = settings;
+    // Fresh exact migrations retain immutable spelling. In-place
+    // bridge intake and direct bound donor projections keep their
+    // prior stricter reader policy.
+    limits.preserve_case_aliases = true;
     source.object_cache_size(8 << 20);
     let (refs, excluded) = read_selection(&source)?;
     limits.observe(GitMigrationPhase::Translating, 0);
@@ -568,6 +578,7 @@ fn import_resolved(
     let mut preserved_encoded_commits = 0;
     let mut preserved_merge_tags = 0;
     let mut preserved_device_names = 0;
+    let mut preserved_case_aliases = 0;
     let mut compact_packs = 0;
     let mut grouped_metadata = None;
     let mut metadata_groups = None;
@@ -603,6 +614,7 @@ fn import_resolved(
                 preserved_encoded_commits: 0,
                 preserved_merge_tags: 0,
                 preserved_device_names: 0,
+                preserved_case_aliases: 0,
             };
             for &commit in refs.branch.values() {
                 reader.translate(commit, GitKind::Commit)?;
@@ -625,6 +637,7 @@ fn import_resolved(
             preserved_encoded_commits = reader.preserved_encoded_commits;
             preserved_merge_tags = reader.preserved_merge_tags;
             preserved_device_names = reader.preserved_device_names;
+            preserved_case_aliases = reader.preserved_case_aliases;
             locally_recovered_objects = reader.locally_recovered_objects;
             Ok(reader.map)
         })?;
@@ -681,6 +694,7 @@ fn import_resolved(
         preserved_encoded_commits,
         preserved_merge_tags,
         preserved_device_names,
+        preserved_case_aliases,
         compact_packs,
         grouped_metadata,
         metadata_groups,
@@ -1327,6 +1341,7 @@ struct ImportReader<'a, 'pool> {
     preserved_encoded_commits: usize,
     preserved_merge_tags: usize,
     preserved_device_names: usize,
+    preserved_case_aliases: usize,
 }
 
 fn offline_object_source<'a>(
@@ -1622,12 +1637,18 @@ impl<'a> ImportReader<'a, '_> {
                         from_git_mode(entry.mode.kind())?
                     };
                     let filename = utf8(entry.filename)?;
-                    if filename.contains('/')
-                        || !folded.insert(crate::path::portable_spelling(filename))
-                    {
-                        return Err(invalid(
-                            "Git tree has a non-component or a case-colliding name",
-                        ));
+                    if filename.contains('/') {
+                        return Err(invalid("Git tree has a non-component name"));
+                    }
+                    // Store case-distinct names losslessly as immutable
+                    // history. The native Tree format still rejects raw
+                    // duplicates. Worktree and pipeline boundaries separately
+                    // require portable names that do not alias one another.
+                    if !folded.insert(crate::path::portable_spelling(filename)) {
+                        if !self.limits.preserve_case_aliases {
+                            return Err(invalid("Git tree has a case-colliding name"));
+                        }
+                        self.preserved_case_aliases += 1;
                     }
                     self.preserved_device_names += usize::from(git_history_component(
                         filename,
@@ -2957,13 +2978,10 @@ impl ExportWriter<'_> {
             }
             MetadataObject::Tree(items) => {
                 let mut entries = Vec::with_capacity(items.len());
-                let mut folded = BTreeSet::new();
                 for item in items {
                     let name = utf8(&item.name)?;
-                    if name.contains('/') || !folded.insert(crate::path::portable_spelling(name)) {
-                        return Err(invalid(
-                            "native tree has a non-component or case-aliased name",
-                        ));
+                    if name.contains('/') {
+                        return Err(invalid("native tree has a non-component name"));
                     }
                     git_history_component(name, self.preserve_device_names)?;
                     let oid = if item.mode == Mode::Gitlink {

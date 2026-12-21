@@ -200,6 +200,72 @@ impl Repository {
         })
     }
 
+    /// Recover exact case-distinct names as ordinary files at a new location.
+    /// The private receiver must create every requested entry exclusively;
+    /// a filesystem that aliases two selected names refuses the entire view.
+    pub fn materialize_exact_case(
+        &self,
+        revision: &Revision,
+        into: &Path,
+        paths: &[RepoPath],
+    ) -> io::Result<Materialized> {
+        if !cfg!(any(target_os = "linux", target_os = "macos", windows)) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "exact-case exports require atomic directory publication",
+            ));
+        }
+        let parent = into
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or(Path::new("."))
+            .canonicalize()?;
+        let name = into
+            .file_name()
+            .ok_or_else(|| invalid("exact-case export needs a new named directory"))?;
+        let destination = parent.join(name);
+        if destination.starts_with(self.info().root.join(MARKER))
+            || destination.starts_with(self.pool().root())
+        {
+            return Err(invalid(
+                "exact-case export cannot write into native metadata",
+            ));
+        }
+        let found = self.inspect_revision(revision)?;
+        let picks = (!paths.is_empty())
+            .then(|| selected_paths(paths))
+            .transpose()?;
+        let manifest = Manifest::collect_policy(
+            found.commit.root,
+            picks.as_ref(),
+            |id| self.pool().get_metadata(id, Kind::Tree),
+            false,
+            false,
+            true,
+        )?;
+        let expected = manifest
+            .entries
+            .iter()
+            .map(|(path, (mode, _))| (path.clone(), *mode == Mode::Directory))
+            .collect();
+        crate::bundle::restore_new(
+            &destination,
+            |stage| {
+                let receipt = write_materialized(
+                    found.id,
+                    manifest,
+                    stage,
+                    true,
+                    MaterializeRoot::Private,
+                    |id, output| self.pool().copy_blob(id, output),
+                )?;
+                verify_exact_export_names(stage, expected)?;
+                Ok(receipt)
+            },
+            || {},
+        )
+    }
+
     /// Export exact native paths into a fresh, non-authoritative directory.
     pub fn materialize_paths(
         &self,
@@ -739,6 +805,53 @@ fn install_materialized(
     Ok(())
 }
 
+/// Check the names returned by the destination filesystem. Some filesystems
+/// can normalize a spelling even when file creation itself succeeds.
+fn verify_exact_export_names(
+    stage: &Path,
+    mut expected: BTreeMap<RepoPath, bool>,
+) -> io::Result<()> {
+    fn visit(
+        directory: &Dir,
+        prefix: &str,
+        expected: &mut BTreeMap<RepoPath, bool>,
+    ) -> io::Result<()> {
+        for item in directory.entries()? {
+            let item = item?;
+            let name = item.file_name();
+            let name = name
+                .to_str()
+                .ok_or_else(|| invalid("destination returned a non-UTF-8 name"))?;
+            let spelling = if prefix.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            let kind = item.file_type()?;
+            if !(kind.is_file() || kind.is_dir())
+                || expected.remove(spelling.as_str()) != Some(kind.is_dir())
+            {
+                return Err(invalid(
+                    "destination did not preserve the exact selected names and file types",
+                ));
+            }
+            if kind.is_dir() {
+                let child = crate::restore::open_directory(directory.try_clone()?, name)?;
+                visit(&child, &spelling, expected)?;
+            }
+        }
+        Ok(())
+    }
+    let root = Dir::open_ambient_dir(stage, ambient_authority())?;
+    visit(&root, "", &mut expected)?;
+    if !expected.is_empty() {
+        return Err(invalid(
+            "destination omitted one or more exact selected names",
+        ));
+    }
+    Ok(())
+}
+
 fn selected_paths(paths: &[RepoPath]) -> io::Result<BTreeSet<String>> {
     if !(1..=1024).contains(&paths.len()) {
         return Err(invalid(
@@ -795,7 +908,7 @@ impl Manifest {
         reader: impl FnMut(ObjectId) -> io::Result<MetadataObject>,
         allow_links: bool,
     ) -> io::Result<Self> {
-        Self::collect_policy(tree, selection, reader, allow_links, false)
+        Self::collect_policy(tree, selection, reader, allow_links, false, false)
     }
 
     fn collect_policy(
@@ -804,6 +917,7 @@ impl Manifest {
         mut reader: impl FnMut(ObjectId) -> io::Result<MetadataObject>,
         allow_links: bool,
         allow_gitlinks: bool,
+        exact_case: bool,
     ) -> io::Result<Self> {
         let mut entries = BTreeMap::new();
         let mut pending = vec![(String::new(), tree, 0u16)];
@@ -819,7 +933,7 @@ impl Manifest {
             let MetadataObject::Tree(tree) = reader(tree)? else {
                 return Err(invalid("snapshot root is not a Tree"));
             };
-            let canonical_ascii = tree.len() >= 64 && sorted_folded_ascii(&tree);
+            let canonical_ascii = !exact_case && tree.len() >= 64 && sorted_folded_ascii(&tree);
             let mut names = BTreeSet::new();
             let mut child_path = prefix.clone();
             if !child_path.is_empty() {
@@ -833,7 +947,9 @@ impl Manifest {
                 }
                 let name = std::str::from_utf8(&entry.name).map_err(io::Error::other)?;
                 if name.contains('/')
-                    || (!canonical_ascii && !names.insert(crate::path::portable_spelling(name)))
+                    || (!exact_case
+                        && !canonical_ascii
+                        && !names.insert(crate::path::portable_spelling(name)))
                 {
                     return Err(invalid("snapshot has an invalid or case-aliased name"));
                 }
@@ -953,6 +1069,35 @@ fn sync_dir(dir: &Dir) -> io::Result<()> {
 
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+#[cfg(test)]
+mod exact_export_inventory_tests {
+    use super::*;
+
+    #[test]
+    fn receiver_checks_reported_spelling_and_entry_types_before_publication() {
+        let stage = tempfile::tempdir().unwrap();
+        fs::create_dir(stage.path().join("Docs")).unwrap();
+        fs::write(stage.path().join("Docs/Guide.txt"), b"checked body").unwrap();
+        let original = BTreeMap::from([
+            ("Docs".parse().unwrap(), true),
+            ("Docs/Guide.txt".parse().unwrap(), false),
+        ]);
+        verify_exact_export_names(stage.path(), original.clone()).unwrap();
+        let misspelled = BTreeMap::from([
+            ("docs".parse().unwrap(), true),
+            ("docs/Guide.txt".parse().unwrap(), false),
+        ]);
+        assert!(verify_exact_export_names(stage.path(), misspelled).is_err());
+        let wrong_type = BTreeMap::from([
+            ("Docs".parse().unwrap(), true),
+            ("Docs/Guide.txt".parse().unwrap(), true),
+        ]);
+        assert!(verify_exact_export_names(stage.path(), wrong_type).is_err());
+        fs::write(stage.path().join("extra"), b"unlisted ordinary file").unwrap();
+        assert!(verify_exact_export_names(stage.path(), original).is_err());
+    }
 }
 
 #[cfg(all(test, unix))]

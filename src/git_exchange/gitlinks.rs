@@ -146,6 +146,7 @@ pub(crate) fn translate_bound_tree(
             preserved_encoded_commits: 0,
             preserved_merge_tags: 0,
             preserved_device_names: 0,
+            preserved_case_aliases: 0,
             partial_bodies: None,
             locally_recovered_objects: 0,
         };

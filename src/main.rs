@@ -332,6 +332,9 @@ enum LocalCommand {
         /// Export stored link target bytes as ordinary files; never create or follow links.
         #[arg(long, conflicts_with = "safe_links")]
         literal_links: bool,
+        /// Preserve case-distinct ordinary files in a fresh directory when the receiver can represent them.
+        #[arg(long, conflicts_with_all = ["safe_links", "literal_links"])]
+        exact_case: bool,
     },
 }
 
@@ -1309,7 +1312,16 @@ fn main() -> ExitCode {
             paths,
             safe_links,
             literal_links,
-        }) => materialize(&cli, revision, into, paths, *safe_links, *literal_links),
+            exact_case,
+        }) => materialize(
+            &cli,
+            revision,
+            into,
+            paths,
+            *safe_links,
+            *literal_links,
+            *exact_case,
+        ),
         Command::Exchange(ExchangeCommand::Reflog { branch, limit }) => {
             reflog(&cli, branch.as_ref(), *limit)
         }
@@ -2236,8 +2248,28 @@ fn materialize(
     paths: &[ravel::path::RepoPath],
     safe_links: bool,
     literal_links: bool,
+    exact_case: bool,
 ) -> io::Result<()> {
     let repo = repository_at(cli)?;
+    if exact_case {
+        if safe_links || literal_links {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "--exact-case is an ordinary file export and cannot be combined with link modes",
+            ));
+        }
+        let report = repo.materialize_exact_case(revision, into, paths)?;
+        let mut out = io::stdout().lock();
+        return if cli.json {
+            writeln!(out, "{}", json!({"schema":1,"exact_case_export":report}))
+        } else {
+            writeln!(
+                out,
+                "Exported {} ordinary files with exact name spelling from {}.",
+                report.files, report.commit,
+            )
+        };
+    }
     if literal_links {
         let report = repo.materialize_with_literal_links(revision, into, paths)?;
         let mut out = io::stdout().lock();
@@ -2591,7 +2623,15 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
                     } else {
                         "Working files were not checked out."
                     }
-                )
+                )?;
+                if report.preserved_case_aliases != 0 {
+                    writeln!(
+                        out,
+                        "Retained {} case-equivalent names in Git history. A tree with both spellings cannot be checked out.",
+                        report.preserved_case_aliases,
+                    )?;
+                }
+                Ok(())
             }
         }
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]

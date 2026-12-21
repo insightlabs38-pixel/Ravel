@@ -2927,6 +2927,196 @@ fn compact_git_import_packs_history_directly_and_preserves_exact_native_and_git_
 }
 
 #[test]
+fn case_distinct_historical_git_names_survive_without_aliasing_a_checkout() {
+    use std::{io::Write, process::Stdio};
+    if !external_git() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    for algorithm in ["sha1", "sha256"] {
+        let home = temp.path().join(algorithm);
+        fs::create_dir(&home).unwrap();
+        let source = source_with_algorithm(&home, "source", algorithm);
+        let base = git(&source, &["rev-parse", "HEAD"]);
+        let plain = git(&source, &["rev-parse", "HEAD^{tree}"]);
+        let first = git(&source, &["rev-parse", "HEAD:blob"]);
+        let second_body = home.join("second-body");
+        fs::write(&second_body, b"the second exact spelling").unwrap();
+        let second = git(
+            &source,
+            &["hash-object", "-w", second_body.to_str().unwrap()],
+        );
+        assert_ne!(first, second);
+
+        let mut maker = Command::new("git")
+            .current_dir(&source)
+            .arg("mktree")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        write!(
+            maker.stdin.take().unwrap(),
+            "100644 blob {first}\tNotes.txt\n100644 blob {second}\tnotes.txt\n"
+        )
+        .unwrap();
+        let made = maker.wait_with_output().unwrap();
+        assert!(made.status.success());
+        let tree = String::from_utf8(made.stdout).unwrap();
+        let alias = git(
+            &source,
+            &[
+                "commit-tree",
+                tree.trim(),
+                "-p",
+                &base,
+                "-m",
+                "both exact historical spellings",
+            ],
+        );
+        let clean = git(
+            &source,
+            &[
+                "commit-tree",
+                &plain,
+                "-p",
+                &alias,
+                "-m",
+                "portable current tree",
+            ],
+        );
+        git(&source, &["update-ref", "refs/heads/main", &clean, &base]);
+        git(&source, &["update-ref", "refs/heads/case-history", &alias]);
+
+        let refused = home.join("refused");
+        let expect_denied = |at: &std::path::Path, words: &[&str]| {
+            let response = Command::new(env!("CARGO_BIN_EXE_ravel"))
+                .arg("--at")
+                .arg(at)
+                .args(words)
+                .output()
+                .unwrap();
+            assert!(!response.status.success(), "{response:?}");
+            let error = String::from_utf8_lossy(&response.stderr).to_lowercase();
+            assert!(error.contains("case-alias"), "{response:?}");
+        };
+        expect_denied(
+            &home,
+            &[
+                "git",
+                "import",
+                source.to_str().unwrap(),
+                "--branch",
+                "case-history",
+                "--checkout",
+                "--into",
+                refused.to_str().unwrap(),
+            ],
+        );
+        assert!(!refused.exists());
+
+        let native = home.join("native");
+        let imported = cli(
+            &home,
+            &[
+                "git",
+                "import",
+                source.to_str().unwrap(),
+                "--checkout",
+                "--into",
+                native.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(imported["import"]["preserved_case_aliases"], 1);
+        assert!(native.join("blob").is_file());
+        assert!(!native.join("Notes.txt").exists());
+        cli(&native, &["verify", "--deep"]);
+        let original = cli(&native, &["show", "@"])["id"].clone();
+        expect_denied(&native, &["switch", "case-history"]);
+        assert_eq!(cli(&native, &["show", "@"])["id"], original);
+        assert!(!native.join("Notes.txt").exists());
+
+        for (path, blob) in [("Notes.txt", &first), ("notes.txt", &second)] {
+            let picked = home.join(format!("only-{blob}"));
+            let export = cli(
+                &native,
+                &[
+                    "materialize",
+                    "case-history",
+                    "--exact-case",
+                    "--path",
+                    path,
+                    "--into",
+                    picked.to_str().unwrap(),
+                ],
+            );
+            assert_eq!(export["exact_case_export"]["files"], 1);
+            assert_eq!(
+                fs::read(picked.join(path)).unwrap(),
+                Command::new("git")
+                    .current_dir(&source)
+                    .args(["cat-file", "blob", blob])
+                    .output()
+                    .unwrap()
+                    .stdout,
+            );
+        }
+        let probe = home.join("one-volume-case-probe");
+        fs::create_dir(&probe).unwrap();
+        fs::create_dir(probe.join("Upper")).unwrap();
+        let supports_both = match fs::create_dir(probe.join("upper")) {
+            Ok(()) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => false,
+            Err(error) => panic!("could not characterize the destination volume: {error}"),
+        };
+        let both = home.join("all-case-distinct");
+        let response = Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .arg("--at")
+            .arg(&native)
+            .args(["materialize", "case-history", "--exact-case", "--into"])
+            .arg(&both)
+            .output()
+            .unwrap();
+        if supports_both {
+            assert!(response.status.success(), "{response:?}");
+            assert_ne!(
+                fs::read(both.join("Notes.txt")).unwrap(),
+                fs::read(both.join("notes.txt")).unwrap(),
+            );
+        } else {
+            assert!(!response.status.success(), "{response:?}");
+            assert!(!both.exists());
+        }
+
+        fs::rename(&source, home.join("offline-source")).unwrap();
+        let returned = home.join("returned.git");
+        cli(
+            &native,
+            &[
+                "git",
+                "export",
+                "--algorithm",
+                algorithm,
+                "--packed",
+                "--into",
+                returned.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(git(&returned, &["rev-parse", "HEAD"]), clean);
+        assert_eq!(git(&returned, &["rev-parse", "case-history"]), alias);
+        assert_eq!(
+            git(&returned, &["rev-parse", "case-history:Notes.txt"]),
+            first
+        );
+        assert_eq!(
+            git(&returned, &["rev-parse", "case-history:notes.txt"]),
+            second
+        );
+        git(&returned, &["fsck", "--full", "--strict"]);
+    }
+}
+
+#[test]
 fn reserved_windows_devices_can_roundtrip_only_as_bare_git_history() {
     use std::{io::Write, process::Stdio};
     if !external_git() {

@@ -189,6 +189,7 @@ impl Repository {
             |id| self.pool().get_metadata(id, Kind::Tree),
             safe_links || literal_links,
             true,
+            false,
         )?;
         let mut pending = BTreeMap::new();
         for (path, (mode, id)) in &manifest.entries {
@@ -289,6 +290,7 @@ impl Repository {
                 |id| pool.get_metadata(id, Kind::Tree),
                 safe_links || literal_links,
                 true,
+                false,
             )?;
             if manifest.entries.len() + child.entries.len() > MAX_ENTRIES {
                 return Err(invalid("combined Gitlink export exceeds entry budget"));
