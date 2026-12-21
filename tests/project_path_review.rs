@@ -133,6 +133,36 @@ fn names_only_review_omits_unselected_owners_and_never_reads_blob_bodies() {
         assert_eq!(diff["payload_verified"], false);
         assert_eq!(diff["paths"], serde_json::json!(["pack/app/version.txt"]));
     }
+    let selections = dir.path().join("mount-paths.txt");
+    let mut text = String::from("pack/app/version.txt\r\n");
+    for n in 0..100 {
+        text.push_str(&format!("pack/app/not-tracked-{n}\r\n"));
+    }
+    fs::write(&selections, &text).unwrap();
+    let limit = text.len().to_string();
+    assert_eq!(
+        report(&[
+            "--name-only",
+            "--paths-from",
+            selections.to_str().unwrap(),
+            "--paths-byte-budget",
+            &limit
+        ])["diff"]["paths"],
+        serde_json::json!(["pack/app/version.txt"])
+    );
+    let short = (text.len() - 1).to_string();
+    let refused = run(
+        &project_path,
+        &[
+            "--name-only",
+            "--paths-from",
+            selections.to_str().unwrap(),
+            "--paths-byte-budget",
+            &short,
+        ],
+    );
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("manifest exceeds"));
     assert!(!run(&project_path, &["--name-only"]).status.success());
     assert!(!run(&project_path, &[]).status.success());
     assert_eq!(project.snapshot_ref(&main).unwrap(), Some(b.id));

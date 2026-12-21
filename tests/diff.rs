@@ -342,6 +342,21 @@ fn literal_name_only_scope_does_not_open_a_different_changed_tree() {
         json(root, &scoped)["paths"],
         serde_json::json!(["selected/file"])
     );
+    let choices = root.join("paths.txt");
+    let mut manifest = String::from("selected/file\r\n");
+    for n in 0..80 {
+        manifest.push_str(&format!("selected/not-present-{n}\r\n"));
+    }
+    fs::write(&choices, &manifest).unwrap();
+    let mut from_file = all.to_vec();
+    from_file.extend(["--paths-from", choices.to_str().unwrap()]);
+    assert_eq!(
+        json(root, &from_file)["paths"],
+        serde_json::json!(["selected/file"])
+    );
+    let short = (manifest.len() - 1).to_string();
+    from_file.extend(["--paths-byte-budget", &short]);
+    call(root, &from_file, false);
     call(root, &all, false);
 }
 

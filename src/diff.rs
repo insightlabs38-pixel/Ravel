@@ -200,6 +200,17 @@ impl Repository {
         self.changed_revision_paths_at(from, to, Some(&scope))
     }
 
+    pub fn changed_revision_paths_manifest(
+        &self,
+        from: &Revision,
+        to: &Revision,
+        input: impl io::BufRead,
+        manifest_bytes: u64,
+    ) -> io::Result<Vec<RepoPath>> {
+        let scope = PathScope::from_manifest(input, manifest_bytes)?;
+        self.changed_revision_paths_at(from, to, Some(&scope))
+    }
+
     fn changed_revision_paths_at(
         &self,
         from: &Revision,

@@ -118,10 +118,32 @@ impl Project {
         let scope = (!paths.is_empty())
             .then(|| PathScope::new(paths, "Project diff needs 1–32 literal selected paths"))
             .transpose()?;
+        self.diff_snapshot_paths_at(before, after, scope.as_ref())
+    }
+
+    /// A bounded UTF-8 list is the same literal path semantics as direct
+    /// flags, without an argument-count ceiling or one query per selector.
+    pub fn diff_snapshot_paths_manifest(
+        &self,
+        before: &SnapshotSelector,
+        after: &SnapshotSelector,
+        input: impl io::BufRead,
+        manifest_bytes: u64,
+    ) -> io::Result<SnapshotPathDiff> {
+        let scope = PathScope::from_manifest(input, manifest_bytes)?;
+        self.diff_snapshot_paths_at(before, after, Some(&scope))
+    }
+
+    fn diff_snapshot_paths_at(
+        &self,
+        before: &SnapshotSelector,
+        after: &SnapshotSelector,
+        scope: Option<&PathScope>,
+    ) -> io::Result<SnapshotPathDiff> {
         let sel = self.snapshot_comparison(before, after)?;
         let a = mounts(&sel.before, &sel.old_manifest);
         let b = mounts(&sel.after, &sel.new_manifest);
-        let (old, new, _) = composition_files(&a, &b, &sel.bindings, scope.as_ref())?;
+        let (old, new, _) = composition_files(&a, &b, &sel.bindings, scope)?;
         let mut bytes = 0;
         let mut paths = Vec::new();
         for (path, before, after) in ordered_files(&old, &new) {
@@ -302,20 +324,16 @@ fn mount_selection(scope: Option<&PathScope>, mount: &str) -> io::Result<Option<
     if scope.contains(mount) {
         return Ok(Some(MountSelection::All));
     }
-    if !scope.may_contain(mount) {
-        return Ok(None);
-    }
+    let prefix = format!("{mount}/");
     let mut paths = BTreeSet::new();
-    for path in scope.roots() {
-        if let Some(relative) = path
+    for path in scope.descendants(mount) {
+        let relative = path
             .as_str()
-            .strip_prefix(mount)
-            .and_then(|rest| rest.strip_prefix('/'))
-        {
-            paths.insert(relative.parse().map_err(io::Error::other)?);
-        }
+            .strip_prefix(&prefix)
+            .ok_or_else(|| invalid("composed diff path escaped its exact mount"))?;
+        paths.insert(relative.parse().map_err(io::Error::other)?);
     }
-    Ok(Some(MountSelection::Selected(paths)))
+    Ok((!paths.is_empty()).then_some(MountSelection::Selected(paths)))
 }
 
 fn mounts<'a>(snapshot: &Snapshot, manifest: &'a ManifestVersion) -> Mounts<'a> {

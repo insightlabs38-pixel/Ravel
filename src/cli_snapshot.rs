@@ -174,6 +174,12 @@ pub(super) enum SnapshotCommand {
         /// Select one literal mounted file or directory prefix. May be repeated.
         #[arg(long = "path", requires = "name_only")]
         paths: Vec<ravel::path::RepoPath>,
+        /// Read literal mounted paths from a UTF-8 manifest; "-" reads stdin.
+        #[arg(long, requires = "name_only", conflicts_with = "paths")]
+        paths_from: Option<std::path::PathBuf>,
+        /// Admit this many manifest bytes (default: 1048576).
+        #[arg(long, requires = "paths_from")]
+        paths_byte_budget: Option<u64>,
     },
     /// Compare exact histories, pins and effective content identities.
     Compare {
@@ -568,9 +574,20 @@ pub(super) fn run(
             patch,
             name_only,
             paths,
+            paths_from,
+            paths_byte_budget,
         } => {
             if *name_only {
-                let result = project.diff_snapshot_paths(from, to, paths)?;
+                let result = if let Some(manifest) = paths_from {
+                    project.diff_snapshot_paths_manifest(
+                        from,
+                        to,
+                        crate::open_literal_manifest(manifest)?,
+                        paths_byte_budget.unwrap_or(1 << 20),
+                    )?
+                } else {
+                    project.diff_snapshot_paths(from, to, paths)?
+                };
                 if cli.json {
                     writeln!(out, "{}", json!({"schema":1,"diff":result}))?;
                 } else {

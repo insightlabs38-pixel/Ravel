@@ -1,0 +1,23 @@
+{
+  "base": "aca5b8b09e1deb1b56b4eb3cf3b447c515fb4c01cddd6bd789747abfbaa136a0",
+  "contract": "One name-only query may read a byte-bounded literal path manifest from a file or stdin. The selected leaves and prefixes are normalized once, and a mounted owner gets only its exact prefix range. No Blob bodies or unselected owner stores are required.",
+  "holdout": "Independently loaded Ravel and QOI Git histories, 2,200 deliberately literal changed-or-unchanged selections in a 74,800-byte CRLF manifest. Conventional Git independently listed all 62 edits; the Project and standalone name-only consumers returned the intended 60, and 30 remained provable with the changed QOI owner offline.",
+  "controls": "One byte below full source length refused before review; no unconfirmed payload, rename inference, ref movement or write scope is implied.",
+  "qualification": "25 focused native Linux cases, both strict lint configurations, 1 MiB CLI stack, MinGW x64 all-target cross-check.",
+  "reproduce": "python3 scripts/project-review-manifest-holdout.py RAVEL RAVEL_GIT 4f3229a684bb37d8e3199dda6edb552123de33da720477d13dad545b56852e1c QOI_GIT ffb2d2cb74a1de60819b21b939f7209aa53e91c1",
+  "receipt": {
+    "exact_scoped_with_other_owner_offline": 30,
+    "explicit_selected_paths": 2200,
+    "from": "adfb72fbc0bef3a0857d96b76510faf9bdf0a81cde94deb1ddae695340498864",
+    "independent_git_matched_both_histories": true,
+    "input_crlf_bytes": 74800,
+    "one_byte_short_refused": true,
+    "payload_verified": false,
+    "qoi_git": "ffb2d2cb74a1de60819b21b939f7209aa53e91c1",
+    "ravel_git": "4f3229a684bb37d8e3199dda6edb552123de33da720477d13dad545b56852e1c",
+    "selected_changed_paths": 60,
+    "standalone_manifest_matched_both": true,
+    "to": "fabb720922a6f37630bad12a2eab1da6e12818c94df101bf06a50925639e8446",
+    "whole_changed_paths": 62
+  }
+}

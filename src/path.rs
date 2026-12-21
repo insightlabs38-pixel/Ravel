@@ -147,15 +147,18 @@ impl PathScope {
         &self.0
     }
 
-    pub(crate) fn may_contain(&self, path: &str) -> bool {
+    pub(crate) fn descendants(&self, path: &str) -> impl Iterator<Item = &RepoPath> {
         let prefix = format!("{path}/");
         self.0
             .range::<str, _>((
                 std::ops::Bound::Included(prefix.as_str()),
                 std::ops::Bound::Unbounded,
             ))
-            .next()
-            .is_some_and(|pick| pick.as_str().starts_with(&prefix))
+            .take_while(move |pick| pick.as_str().starts_with(&prefix))
+    }
+
+    pub(crate) fn may_contain(&self, path: &str) -> bool {
+        self.descendants(path).next().is_some()
     }
 }
 

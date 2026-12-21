@@ -213,6 +213,12 @@ enum LocalCommand {
         /// Include only these literal paths or directory prefixes.
         #[arg(long = "path")]
         paths: Vec<ravel::path::RepoPath>,
+        /// Read literal path names from a UTF-8 manifest; "-" reads stdin.
+        #[arg(long, requires = "name_only", conflicts_with = "paths")]
+        paths_from: Option<PathBuf>,
+        /// Admit this many manifest bytes (default: 1048576).
+        #[arg(long, requires = "paths_from")]
+        paths_byte_budget: Option<u64>,
     },
     /// Compare one committed JSON file semantically, without reading the worktree.
     DiffJson {
@@ -1340,6 +1346,8 @@ fn main() -> ExitCode {
             stat,
             name_only,
             paths,
+            paths_from,
+            paths_byte_budget,
         }) => diff(
             &cli,
             *staged,
@@ -1347,6 +1355,9 @@ fn main() -> ExitCode {
             *stat,
             *name_only,
             paths,
+            paths_from
+                .as_deref()
+                .map(|source| (source, paths_byte_budget.unwrap_or(1 << 20))),
         ),
         Command::Local(LocalCommand::DiffJson { path, from, to }) => {
             diff_json(&cli, path, from, to)
@@ -4034,6 +4045,7 @@ fn diff(
     stat: bool,
     name_only: bool,
     paths: &[ravel::path::RepoPath],
+    path_manifest: Option<(&std::path::Path, u64)>,
 ) -> io::Result<()> {
     use ravel::diff::{Comparison, DiffRow};
     let repo = repository_at(cli)?;
@@ -4044,7 +4056,9 @@ fn diff(
                 "name-only diff requires two committed revisions",
             )
         })?;
-        let paths = if paths.is_empty() {
+        let paths = if let Some((source, bytes)) = path_manifest {
+            repo.changed_revision_paths_manifest(from, to, open_literal_manifest(source)?, bytes)?
+        } else if paths.is_empty() {
             repo.changed_revision_paths(from, to)?
         } else {
             repo.changed_revision_paths_under(from, to, paths)?
@@ -4199,6 +4213,14 @@ pub(crate) fn print_diff_rows(
     Ok(())
 }
 
+fn open_literal_manifest(path: &std::path::Path) -> io::Result<Box<dyn io::BufRead>> {
+    if path == std::path::Path::new("-") {
+        Ok(Box::new(io::stdin().lock()))
+    } else {
+        Ok(Box::new(io::BufReader::new(std::fs::File::open(path)?)))
+    }
+}
+
 fn status(
     cli: &Cli,
     tracked_only: bool,
@@ -4209,13 +4231,8 @@ fn status(
 ) -> io::Result<()> {
     let repo = repository_at(cli)?;
     let status = if let Some(source) = paths_from {
-        let source: Box<dyn io::BufRead> = if source == std::path::Path::new("-") {
-            Box::new(io::stdin().lock())
-        } else {
-            Box::new(io::BufReader::new(std::fs::File::open(source)?))
-        };
         repo.status_path_manifest(
-            source,
+            open_literal_manifest(source)?,
             paths_byte_budget.unwrap_or(1 << 20),
             !tracked_only,
             show_ignored,
