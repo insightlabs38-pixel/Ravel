@@ -230,8 +230,17 @@ impl Repository {
         require_inactive: bool,
         object_budget: Option<usize>,
     ) -> io::Result<RefUpdate> {
-        let mut connection = database(&self.info().root.join(".ravel"), false)?;
+        let metadata = self.info().root.join(".ravel");
+        #[cfg(not(windows))]
+        let mut connection = database(&metadata, false)?;
+        #[cfg(not(windows))]
         let observed = read_branch(&connection, branch)?;
+        #[cfg(windows)]
+        let observed = {
+            let _writer = crate::repository::lock_metadata_writer(&metadata)?;
+            let connection = database(&metadata, false)?;
+            read_branch(&connection, branch)?
+        };
         if observed != expected {
             return Ok(RefUpdate::Stale { current: observed });
         }
@@ -256,6 +265,13 @@ impl Repository {
         } else {
             self.verify_commit_closure_with_object_budget(proposed, object_budget)?;
         }
+        // The verification above may be expensive. Only admit the final
+        // short SQL transaction together with other cooperating writers, and
+        // recheck the exact branch under the original compare-and-set guard.
+        #[cfg(windows)]
+        let _writer = crate::repository::lock_metadata_writer(&metadata)?;
+        #[cfg(windows)]
+        let mut connection = database(&metadata, false)?;
         let txn = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error)?;

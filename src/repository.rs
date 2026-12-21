@@ -36,9 +36,9 @@ pub struct PoolRebinding {
     pub verified_retained_objects: usize,
 }
 
-pub(crate) struct WorktreeLock(File);
+pub(crate) struct RepositoryFileLock(File);
 
-impl Drop for WorktreeLock {
+impl Drop for RepositoryFileLock {
     fn drop(&mut self) {
         let _ = FileExt::unlock(&self.0);
     }
@@ -195,7 +195,7 @@ impl Repository {
             .truncate(false)
             .open(metadata.join(LOCK))?;
         FileExt::try_lock_exclusive(&lock)?;
-        let _lock = WorktreeLock(lock);
+        let _lock = RepositoryFileLock(lock);
         if fs::symlink_metadata(metadata.join("READY")).is_ok() {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
@@ -521,7 +521,7 @@ impl Repository {
 
     /// Serialize cooperating worktree readers and writers on the stable
     /// repository lock inode. Drop the handle to release the OS lock.
-    pub(crate) fn lock_worktree(&self, exclusive: bool) -> io::Result<WorktreeLock> {
+    pub(crate) fn lock_worktree(&self, exclusive: bool) -> io::Result<RepositoryFileLock> {
         let path = self.info.root.join(".ravel").join(LOCK);
         if !fs::symlink_metadata(&path)?.is_file() {
             return invalid("repository lock is not an ordinary file");
@@ -532,7 +532,7 @@ impl Repository {
         } else {
             FileExt::try_lock_shared(&file)?;
         }
-        Ok(WorktreeLock(file))
+        Ok(RepositoryFileLock(file))
     }
 
     pub fn pool(&self) -> &LoosePool {
@@ -557,6 +557,62 @@ fn prior_pool_must_be_unavailable(prior: &Path) -> io::Result<()> {
     }
 }
 
+/// Coordinate cooperating Windows metadata writers before entering SQLite's
+/// cold WAL admission path. This is not an authority to update a ref; the
+/// original SQLite preconditions and transaction still decide publication.
+#[cfg(windows)]
+pub(crate) fn lock_metadata_writer(metadata: &Path) -> io::Result<RepositoryFileLock> {
+    use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
+    use cap_std::{
+        ambient_authority,
+        fs::{Dir, OpenOptions, OpenOptionsExt},
+    };
+    use std::time::Instant;
+
+    let directory = Dir::open_ambient_dir(metadata, ambient_authority())?;
+    // Allow cooperating handles to open concurrently, but do not let the
+    // lock inode be deleted or replaced while an admission handle is open.
+    const FILE_SHARE_READ_WRITE: u32 = 1 | 2;
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .write(true)
+        .create(true)
+        .share_mode(FILE_SHARE_READ_WRITE)
+        .follow(FollowSymlinks::No);
+    let file = directory
+        .open_with("metadata-writer.lock", &options)?
+        .into_std();
+    if !file.metadata()?.is_file() {
+        return invalid("metadata writer lock is not an ordinary file");
+    }
+    let busy = fs2::lock_contended_error().raw_os_error();
+    let deadline = Instant::now() + METADATA_BUSY_TIMEOUT;
+    loop {
+        match FileExt::try_lock_exclusive(&file) {
+            Ok(()) => return Ok(RepositoryFileLock(file)),
+            Err(error)
+                if busy.is_some_and(|code| error.raw_os_error() == Some(code))
+                    || error.kind() == io::ErrorKind::WouldBlock =>
+            {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "timed out waiting for the Windows metadata writer",
+                    ));
+                }
+                // Wait for the explicit writer lock. Never retry a SQL
+                // mutation, retry COMMIT, or extend SQLite's busy timeout.
+                std::thread::sleep((deadline - now).min(Duration::from_millis(5)));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+const METADATA_BUSY_TIMEOUT: Duration = Duration::from_secs(2);
+
 pub(crate) fn database(metadata: &Path, create: bool) -> io::Result<Connection> {
     let path = metadata.join(DB);
     for name in [DB, "state.sqlite-wal", "state.sqlite-shm"] {
@@ -573,7 +629,7 @@ pub(crate) fn database(metadata: &Path, create: bool) -> io::Result<Connection> 
         flags |= OpenFlags::SQLITE_OPEN_CREATE;
     }
     let c = Connection::open_with_flags(path, flags).map_err(sql_error)?;
-    c.busy_timeout(Duration::from_secs(2)).map_err(sql_error)?;
+    c.busy_timeout(METADATA_BUSY_TIMEOUT).map_err(sql_error)?;
     c.execute_batch("PRAGMA foreign_keys = ON; PRAGMA synchronous = FULL;")
         .map_err(sql_error)?;
     Ok(c)
@@ -597,7 +653,7 @@ pub(crate) fn database_read_only(metadata: &Path) -> io::Result<Connection> {
         Connection::open_with_flags(metadata.join(DB), OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(sql_error)?;
     connection
-        .busy_timeout(Duration::from_secs(2))
+        .busy_timeout(METADATA_BUSY_TIMEOUT)
         .map_err(sql_error)?;
     Ok(connection)
 }

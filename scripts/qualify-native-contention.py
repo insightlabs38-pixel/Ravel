@@ -89,6 +89,51 @@ def independent_processes(binary, rounds):
     return failures
 
 
+def competing_ref_processes(binary, rounds):
+    """Two cold processes race an absent-ref CAS with independent exact tips."""
+    failures = []
+    for iteration in range(1, rounds + 1):
+        with tempfile.TemporaryDirectory(prefix="ravel-native-ref-process-") as raw:
+            repo = Path(raw)
+            cli(binary, "--at", repo, "init")
+            file = repo / "source.txt"
+            pins = []
+            for n in range(2):
+                file.write_text(f"exact fixture version {n}\n", encoding="utf-8")
+                cli(binary, "--at", repo, "add", file.name)
+                created = cli(binary, "--at", repo, "commit", "-m", f"fixture {n}",
+                              "--author-name", "Fixture", "--author-email", "fixture@example.test")
+                pins.append(created["commit"])
+            barrier = Barrier(2)
+
+            def publish(pin):
+                barrier.wait(timeout=10)
+                out = subprocess.run(
+                    [binary, "--json", "--at", repo, "branch", "cold-race", "--from", f"commit:{pin}"],
+                    capture_output=True, text=True, timeout=15,
+                )
+                if out.returncode == 0:
+                    return ("applied", json.loads(out.stdout)["tip"])
+                error = json.loads(out.stderr)
+                if "branch already exists" in error["message"]:
+                    return ("stale", pin)
+                return ("failure", error["message"])
+
+            try:
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    outcomes = list(pool.map(publish, pins))
+                if sorted(state for state, _ in outcomes) != ["applied", "stale"]:
+                    failures.append((iteration, outcomes))
+                    continue
+                winner, = [tip for state, tip in outcomes if state == "applied"]
+                seen = cli(binary, "--at", repo, "show", "cold-race")["id"]
+                if seen != winner or winner not in pins:
+                    failures.append((iteration, f"incorrect visible tip {seen} for {winner}"))
+            except (OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError) as error:
+                failures.append((iteration, str(error)))
+    return failures
+
+
 def make_executable(root):
     subprocess.run(["cargo", "+1.85.1", "build", "--locked", "--all-features", "--bin", "ravel"],
                    cwd=root, check=True, timeout=180)
@@ -111,8 +156,10 @@ def main():
         parser.error("iterations must be 1–100 and process rounds must be 0–50")
     if args.only_processes is not None:
         failures = independent_processes(args.only_processes.resolve(strict=True), args.process_rounds)
-        print(json.dumps({"process_rounds": args.process_rounds, "process_failures": failures}))
-        return bool(failures)
+        refs = competing_ref_processes(args.only_processes.resolve(strict=True), args.process_rounds)
+        print(json.dumps({"process_rounds": args.process_rounds, "process_failures": failures,
+                          "ref_process_failures": refs}))
+        return bool(failures or refs)
     root = Path(__file__).resolve().parent.parent
     tests = binaries(root)
     passed = {name: 0 for name in CASES}
@@ -133,11 +180,17 @@ def main():
                 failures.append((i, case, "timeout"))
                 print(f"{case} iteration {i}: timed out\n{error.stdout!r}\n{error.stderr!r}", flush=True)
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
-    process_failures = independent_processes(make_executable(root), args.process_rounds) if args.process_rounds else []
+    if args.process_rounds:
+        binary = make_executable(root)
+        process_failures = independent_processes(binary, args.process_rounds)
+        ref_process_failures = competing_ref_processes(binary, args.process_rounds)
+    else:
+        process_failures, ref_process_failures = [], []
     print(json.dumps({"revision": revision, "iterations": args.iterations,
                       "passed": passed, "failures": failures, "process_rounds": args.process_rounds,
-                      "process_failures": process_failures}, sort_keys=True))
-    return bool(failures or process_failures)
+                      "process_failures": process_failures,
+                      "ref_process_failures": ref_process_failures}, sort_keys=True))
+    return bool(failures or process_failures or ref_process_failures)
 
 
 if __name__ == "__main__":

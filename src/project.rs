@@ -257,6 +257,8 @@ impl Project {
         mut desired: Manifest,
     ) -> io::Result<ManifestVersion> {
         desired.normalize()?;
+        #[cfg(windows)]
+        let _writer = crate::repository::lock_metadata_writer(&self.info.root.join(METADATA))?;
         let mut db = self.connection()?;
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -279,6 +281,8 @@ impl Project {
     }
 
     pub fn add_component(&self, repo: &Repository, spec: ComponentSpec) -> io::Result<Component> {
+        #[cfg(windows)]
+        let _writer = crate::repository::lock_metadata_writer(&self.info.root.join(METADATA))?;
         let mut db = self.connection()?;
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -320,6 +324,8 @@ impl Project {
     }
 
     pub fn remove_component(&self, name: &str) -> io::Result<Component> {
+        #[cfg(windows)]
+        let _writer = crate::repository::lock_metadata_writer(&self.info.root.join(METADATA))?;
         let mut db = self.connection()?;
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -344,6 +350,8 @@ impl Project {
     }
 
     pub fn bind_component(&self, name: &str, repo: &Repository) -> io::Result<()> {
+        #[cfg(windows)]
+        let _writer = crate::repository::lock_metadata_writer(&self.info.root.join(METADATA))?;
         let mut db = self.connection()?;
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
