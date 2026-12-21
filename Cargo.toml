@@ -1,5 +1,5 @@
 [workspace]
-members = ["."]
+members = [".", "crates/windows-anchored-move"]
 resolver = "3"
 
 [package]
@@ -60,5 +60,6 @@ seccompiler = { version = "=0.5.0", optional = true }
 
 [target."cfg(windows)".dependencies]
 atomicwrites = "=0.4.4"
+ravel-windows-anchored-move = { path = "crates/windows-anchored-move" }
 winx = "=0.36.5"
 win32job = { version = "=2.1.0", optional = true }
