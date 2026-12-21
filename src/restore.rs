@@ -14,6 +14,9 @@ use cap_std::{
 use std::{io, path::Path};
 use uuid::Uuid;
 
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+mod checked_link;
+
 /// An explicitly selected source for recreating one missing working file.
 #[derive(Clone, Copy)]
 pub enum RestoreFileSource<'a> {
@@ -23,7 +26,7 @@ pub enum RestoreFileSource<'a> {
 }
 
 impl Repository {
-    /// Restore a missing ordinary tracked file. Never overwrite a working entry.
+    /// Restore a missing supported committed entry without overwriting.
     pub fn restore_missing(&self, from: &BranchName, path: &RepoPath) -> io::Result<ObjectId> {
         self.restore_missing_from(RestoreFileSource::Branch(from), path)
     }
@@ -48,18 +51,18 @@ impl Repository {
         let mut db = database(&self.info().root.join(".ravel"), false)?;
         let initial = db.transaction().map_err(sql_error)?;
         crate::journal::ensure_idle(&initial)?;
-        let (mode, id, index_guard) = match source {
+        let (mode, id, index_guard, committed) = match source {
             RestoreFileSource::Branch(from) => {
                 let tip = read_branch(&initial, from)?.ok_or_else(|| {
                     io::Error::new(io::ErrorKind::NotFound, "source branch has no commits")
                 })?;
                 let (mode, id) = locate_file(self, tip, path)?;
-                (mode, id, None)
+                (mode, id, None, Some(tip))
             }
             RestoreFileSource::Revision(revision) => {
                 let tip = self.inspect_revision(revision)?.id;
                 let (mode, id) = locate_file(self, tip, path)?;
-                (mode, id, None)
+                (mode, id, None, Some(tip))
             }
             RestoreFileSource::Index => {
                 let active = crate::workspace::active_branch(&initial)?;
@@ -83,10 +86,20 @@ impl Repository {
                         locate_file(self, commit, path)?
                     }
                 };
-                (mode, id, Some((active, tip, generation)))
+                (mode, id, Some((active, tip, generation)), None)
             }
         };
         initial.commit().map_err(sql_error)?;
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        if mode == Mode::Symlink {
+            let commit = committed.ok_or_else(|| {
+                io::Error::new(io::ErrorKind::Unsupported,
+                    "restore a checked link from an exact committed revision, not from the staged view")
+            })?;
+            return checked_link::restore(self, commit, path, id, before_publish);
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        let _ = committed;
         ensure_supported(mode)?;
         let root = Dir::open_ambient_dir(&self.info().root, ambient_authority())?;
         let mut parts = path.as_str().rsplitn(2, '/');

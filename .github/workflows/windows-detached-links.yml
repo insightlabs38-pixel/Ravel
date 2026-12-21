@@ -12,6 +12,9 @@ on:
       - 'src/materialize.rs'
       - 'src/repository_archive.rs'
       - 'src/cli_bundle.rs'
+      - 'src/restore.rs'
+      - 'src/restore/checked_link.rs'
+      - 'tests/checked_link_restore.rs'
       - 'src/index.rs'
       - 'crates/windows-anchored-move/**'
       - 'tests/windows_git_modes.rs'
@@ -34,3 +37,4 @@ jobs:
       - run: cargo +1.85.1 test --locked --test git_exchange windows_detached_link_export_preserves_checked_file_and_directory_targets
       - run: cargo +1.85.1 test --locked -p ravel-windows-anchored-move
       - run: cargo +1.85.1 test --locked --test windows_git_modes windows_reads_and_records_checked_worktree_links_without_following_them
+      - run: cargo +1.85.1 test --locked --test checked_link_restore

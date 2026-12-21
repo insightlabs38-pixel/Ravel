@@ -110,6 +110,11 @@ pub(crate) fn validate_spelling(path: &str, text: &str) -> io::Result<()> {
 }
 
 pub(crate) fn validate(path: &str, text: &str, destination: &Files) -> io::Result<()> {
+    resolve(path, text, destination).map(drop)
+}
+
+/// Resolve in the exact immutable file inventory, never through a working link.
+pub(crate) fn resolve(path: &str, text: &str, destination: &Files) -> io::Result<(RepoPath, Mode)> {
     if text.starts_with('/') {
         return Err(refuse(path, "the target is absolute"));
     }
@@ -149,7 +154,9 @@ pub(crate) fn validate(path: &str, text: &str, destination: &Files) -> io::Resul
         return Err(refuse(path, "the target is the repository root"));
     }
     match destination.get(target.as_str()) {
-        Some((Mode::File | Mode::Executable, _)) => Ok(()),
+        Some((mode @ (Mode::File | Mode::Executable), _)) => {
+            Ok((target.parse().map_err(io::Error::other)?, *mode))
+        }
         Some(_) => Err(refuse(
             path,
             "the target is another link or a non-file entry",
@@ -181,7 +188,7 @@ pub(crate) fn validate(path: &str, text: &str, destination: &Files) -> io::Resul
                     "a directory target contains another symbolic link",
                 ));
             }
-            Ok(())
+            Ok((target.parse().map_err(io::Error::other)?, Mode::Directory))
         }
     }
 }
