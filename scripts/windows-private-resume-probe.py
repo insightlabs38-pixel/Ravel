@@ -27,6 +27,7 @@ OWNER_AND_DACL = 5
 PROTECTED_DACL = 0x1000
 SYSTEM = "S-1-5-18"
 PHASES = ("partial", "ready", "linked")
+MODES = ("inherited", "explicit")
 PAYLOAD = b"exact disposable resume payload\n"
 
 
@@ -95,15 +96,41 @@ def owner_sid():
     return sid
 
 
-def make_private(path, sid):
+@contextmanager
+def private_attributes(sid, directory):
     security = P()
-    sddl = f"O:{sid}D:P(A;OICI;FA;;;{sid})(A;OICI;FA;;;SY)"
+    flags = "OICI" if directory else ""
+    sddl = f"O:{sid}D:P(A;{flags};FA;;;{sid})(A;{flags};FA;;;SY)"
     checked(make_sd(sddl, 1, c.byref(security), None))
     try:
-        attrs = SecurityAttrs(c.sizeof(SecurityAttrs), security, False)
-        checked(create(str(path), c.byref(attrs)))
+        yield SecurityAttrs(c.sizeof(SecurityAttrs), security, False)
     finally:
         free(security)
+
+
+def make_private(path, sid):
+    with private_attributes(sid, directory=True) as attrs:
+        checked(create(str(path), c.byref(attrs)))
+
+
+@contextmanager
+def new_payload(path, sid, mode):
+    if mode == "inherited":
+        with path.open("xb") as output:
+            yield output
+        return
+    with private_attributes(sid, directory=False) as attrs:
+        handle = open_file(str(path), GENERIC_WRITE | READ_CONTROL,
+                           7, c.byref(attrs), 1, 0x80, None)
+        if handle == INVALID:
+            raise c.WinError(c.get_last_error())
+        try:
+            fd = msvcrt.open_osfhandle(handle, os.O_WRONLY | os.O_BINARY)
+        except BaseException:
+            checked(close(handle))
+            raise
+        with os.fdopen(fd, "wb") as output:
+            yield output
 
 
 @contextmanager
@@ -168,15 +195,16 @@ def lease(path):
             msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
 
 
-def child(root, phase, token):
+def child(root, phase, mode, token):
     root = root.resolve(strict=True)
     assert root.is_relative_to(Path(tempfile.gettempdir()).resolve(strict=True))
-    assert root.name in PHASES and phase == root.name
+    assert phase in PHASES and mode in MODES and root.name == f"{mode}-{phase}"
     assert (root / "fixture-owner").read_text(encoding="ascii") == token
-    verify_permissions(root, owner_sid(), protected=True)
+    sid = owner_sid()
+    verify_permissions(root, sid, protected=True)
     with lease(root / "resume.lock"):
         scratch = root / "pending"
-        with scratch.open("xb") as handle:
+        with new_payload(scratch, sid, mode) as handle:
             handle.write(PAYLOAD[:1] if phase == "partial" else PAYLOAD)
             handle.flush()
             os.fsync(handle.fileno())
@@ -187,15 +215,17 @@ def child(root, phase, token):
         sys.stdin.read()
 
 
-def exercise(base, phase, sid):
-    root = base / phase
+def exercise(base, phase, mode, sid):
+    root = base / f"{mode}-{phase}"
     make_private(root, sid)
     verify_permissions(root, sid, protected=True)
     token = str(uuid.uuid4())
-    (root / "fixture-owner").write_text(token, encoding="ascii")
-    (root / "resume.lock").write_bytes(b"0")
+    with new_payload(root / "fixture-owner", sid, mode) as marker:
+        marker.write(token.encode("ascii"))
+    with new_payload(root / "resume.lock", sid, mode) as lock:
+        lock.write(b"0")
     child_process = subprocess.Popen(
-        [sys.executable, __file__, "--child", root, phase, token],
+        [sys.executable, __file__, "--child", root, phase, mode, token],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
     )
     try:
@@ -212,10 +242,14 @@ def exercise(base, phase, sid):
         _, child_error = child_process.communicate(timeout=10)
     assert child_process.returncode, child_error
 
+    explicit = mode == "explicit"
     with lease(root / "resume.lock"):
         scratch = root / "pending"
         existing = root / "retained"
-        child_owner_is_caller = verify_permissions(scratch, sid, protected=False)
+        if explicit:
+            assert verify_permissions(root / "resume.lock", sid, protected=True)
+            assert verify_permissions(root / "fixture-owner", sid, protected=True)
+        child_owner_is_caller = verify_permissions(scratch, sid, protected=explicit)
         if phase == "linked":
             assert existing.read_bytes() == PAYLOAD
             rejected = root / "never-replace"
@@ -231,13 +265,13 @@ def exercise(base, phase, sid):
             assert not existing.exists()
         scratch.unlink()
         if not existing.exists():
-            with scratch.open("xb") as writer:
+            with new_payload(scratch, sid, mode) as writer:
                 writer.write(PAYLOAD)
                 writer.flush()
                 os.fsync(writer.fileno())
             os.link(scratch, existing)
             scratch.unlink()
-        final_owner_is_caller = verify_permissions(existing, sid, protected=False)
+        final_owner_is_caller = verify_permissions(existing, sid, protected=explicit)
         assert existing.read_bytes() == PAYLOAD
 
     directory_flush_error = None
@@ -248,7 +282,7 @@ def exercise(base, phase, sid):
     except OSError as error:
         directory_flush_error = error.winerror
     return {
-        "cut": phase, "write_lease_exclusive_and_recovered": True,
+        "cut": phase, "file_creation": mode, "write_lease_exclusive_and_recovered": True,
         "protected_owner_acl_and_inherited_child_acl": True,
         "regular_file_owner_matches_caller": child_owner_is_caller and final_owner_is_caller,
         "retained_output_exact": True, "directory_flush_error": directory_flush_error,
@@ -257,7 +291,7 @@ def exercise(base, phase, sid):
 
 def main():
     if sys.argv[1:2] == ["--child"]:
-        child(Path(sys.argv[2]), sys.argv[3], sys.argv[4])
+        child(Path(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5])
         return
     sid = owner_sid()
     with tempfile.TemporaryDirectory(prefix="ravel-private-resume-") as tmp:
@@ -265,7 +299,7 @@ def main():
         fs = c.create_unicode_buffer(64)
         checked(get_volume(base.anchor, None, 0, None, None, None, fs, len(fs)))
         assert fs.value == "NTFS", fs.value
-        rows = [exercise(base, phase, sid) for phase in PHASES]
+        rows = [exercise(base, phase, mode, sid) for mode in MODES for phase in PHASES]
     print(json.dumps({
         "filesystem": fs.value, "rows": rows,
         "production_writer_enabled": False, "power_loss_qualified": False,

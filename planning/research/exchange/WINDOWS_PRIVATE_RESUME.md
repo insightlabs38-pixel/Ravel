@@ -20,3 +20,11 @@ This is not a production writer or a power-loss qualification.
 Existing Windows transport continues to support verified read-only
 resume seeds. Directory operations, parent binding and existing cache
 admission still require separate production contracts.
+
+The first [native Windows job](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50720889194/job/156512631163)
+verified all three process cuts and successful directory flush calls
+on its NTFS fixture. However, regular files created with ordinary
+inheritance were not owned by the calling user even though their
+access lists were restricted. A follow-up contrasts the same cuts
+against an explicit current-user owner and protected DACL on file
+creation. Product support remains gated on native evidence.
