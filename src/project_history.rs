@@ -22,6 +22,7 @@ pub use overlap::{
     ChangeSetOverlap, DuplicateChange, DuplicateMember, SetComponentOverlap, SetOverlap,
 };
 mod native_pins;
+mod path_manifest;
 mod pending_exposure;
 pub use pending_exposure::{
     ChangeSetExposurePage, ChangeSetExposureQuery, ExposedChangeSet, ExposedPin,
@@ -32,7 +33,7 @@ pub use sets::{SnapshotSetResult, SnapshotSetRow};
 use crate::{
     format::Mode,
     object::ObjectId,
-    path::RepoPath,
+    path::{PathScope, RepoPath},
     project::{ManifestVersion, Project},
     repository::{Repository, sql_error},
     snapshot_identity::Snapshot,
@@ -59,6 +60,7 @@ pub enum ProjectHistoryFilter<'a> {
 #[derive(Clone, Copy)]
 enum HistoryPageFilter<'a> {
     Ordinary(ProjectHistoryFilter<'a>),
+    PathManifest(&'a PathScope),
     Contains {
         component: &'a str,
         commit: ObjectId,
@@ -79,7 +81,16 @@ pub struct ProjectHistoryPage {
     pub anchor: String,
     pub examined: usize,
     pub next_anchor: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path_scope: Option<HistoryPathScope>,
     pub rows: Vec<ProjectHistoryRow>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct HistoryPathScope {
+    pub id: String,
+    pub paths: usize,
+    pub payload_verified: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -99,6 +110,19 @@ impl Project {
         scan: usize,
     ) -> io::Result<ProjectHistoryPage> {
         self.history_page(target, HistoryPageFilter::Ordinary(filter), limit, scan)
+    }
+
+    /// Page exact mounted paths listed in a literal independently byte-bounded manifest.
+    pub fn query_snapshot_path_manifest_page(
+        &self,
+        target: &SnapshotSelector,
+        manifest: impl io::BufRead,
+        bytes: u64,
+        limit: usize,
+        scan: usize,
+    ) -> io::Result<ProjectHistoryPage> {
+        let paths = PathScope::from_manifest(manifest, bytes)?;
+        self.history_page(target, HistoryPageFilter::PathManifest(&paths), limit, scan)
     }
 
     /// An exact bounded Snapshot page filtered by inclusive component ancestry.
@@ -136,6 +160,7 @@ impl Project {
         let bindings = if matches!(
             filter,
             HistoryPageFilter::Ordinary(ProjectHistoryFilter::Path(_))
+                | HistoryPageFilter::PathManifest(_)
                 | HistoryPageFilter::Contains { .. }
         ) {
             crate::project::bindings(&read)?
@@ -155,6 +180,8 @@ impl Project {
         let mut rows = Vec::new();
         let mut seen = std::collections::BTreeSet::new();
         let mut next_path = None;
+        let mut path_manifest = path_manifest::ProjectPaths::new(&bindings);
+        let mut next_projection = None;
         let mut examined = 0;
         while let Some(id) = next.filter(|_| examined < scan && rows.len() < limit) {
             if !seen.insert(id) {
@@ -183,6 +210,28 @@ impl Project {
                     } else {
                         None
                     }
+                }
+                HistoryPageFilter::PathManifest(paths) => {
+                    let state = if let Some(previously_checked) = next_projection.take() {
+                        previously_checked
+                    } else {
+                        path_manifest.observe(
+                            &current,
+                            reader.manifest(current.manifest)?,
+                            paths,
+                        )?
+                    };
+                    lookahead = next.map(|id| reader.row(id, 1024)).transpose()?;
+                    let earlier = lookahead
+                        .as_ref()
+                        .map(|row| {
+                            path_manifest.observe(row, reader.manifest(row.manifest)?, paths)
+                        })
+                        .transpose()?
+                        .unwrap_or_default();
+                    let found = path_manifest::changed(&state, &earlier);
+                    next_projection = Some(earlier);
+                    found.then_some("composed immutable paths changed")
                 }
                 HistoryPageFilter::Ordinary(ordinary) => {
                     lookahead = next.map(|id| reader.row(id, 1024)).transpose()?;
@@ -217,6 +266,20 @@ impl Project {
             anchor: anchor.to_string(),
             examined,
             next_anchor: next.map(|id| id.to_string()),
+            path_scope: if let HistoryPageFilter::PathManifest(paths) = filter {
+                let mut canonical = Vec::new();
+                for path in paths.roots() {
+                    canonical.extend_from_slice(path.as_str().as_bytes());
+                    canonical.push(b'\n');
+                }
+                Some(HistoryPathScope {
+                    id: crate::object::blob_id(&canonical).to_string(),
+                    paths: paths.roots().len(),
+                    payload_verified: false,
+                })
+            } else {
+                None
+            },
             rows,
         })
     }

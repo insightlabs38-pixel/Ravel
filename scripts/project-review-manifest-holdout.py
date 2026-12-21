@@ -12,7 +12,9 @@ p.add_argument("engine_git", type=Path)
 p.add_argument("engine_commit")
 p.add_argument("codec_git", type=Path)
 p.add_argument("codec_commit")
-p.add_argument("--offline-handoff", action="store_true")
+mode = p.add_mutually_exclusive_group()
+mode.add_argument("--offline-handoff", action="store_true")
+mode.add_argument("--history-pages", action="store_true")
 a = p.parse_args()
 binary, engine, codec_git = (x.resolve(strict=True) for x in (a.ravel, a.engine_git, a.codec_git))
 
@@ -107,12 +109,47 @@ outputs=['result.txt']
     response = call(project, *common, "--paths-from", manifest, "--paths-byte-budget",
                     str(len(literal)))["diff"]
     assert response["paths"] == sorted(expected) and response["payload_verified"] is False
+    history_receipt = None
+    if a.history_pages:
+        history = ("project", "snapshot", "history-page")
+        opts = ("--paths-from", manifest, "--paths-byte-budget", str(len(literal)),
+                "--scan", "1", "--limit", "1")
+        refused = call(project, *history, now, "--paths-from", manifest,
+                       "--paths-byte-budget", str(len(literal) - 1), denied=True)
+        assert "path manifest exceeds --paths-byte-budget" in refused
+        call(project, "project", "snapshot", "fork", "omitted-edit", "--from", now)
+        (app / paths[-1]).write_text("changed only a deliberately omitted file\n", encoding="utf-8")
+        commit(app, "Advance the unselected file alone")
+        skipped_tip = call(project, "project", "snapshot", "create", "--ref", "omitted-edit",
+                           "--pin", "app=@")["snapshot"]["id"]
+        skipped = call(project, *history, skipped_tip, *opts)["history_page"]
+        assert skipped["rows"] == [] and skipped["next_anchor"] == now
+        found = call(project, *history, skipped["next_anchor"], *opts)["history_page"]
+        assert [row["snapshot"] for row in found["rows"]] == [now] and found["next_anchor"] == old
+        base = call(project, *history, found["next_anchor"], *opts)["history_page"]
+        assert [row["snapshot"] for row in base["rows"]] == [old] and base["next_anchor"] is None
+        scope = skipped["path_scope"]
+        assert found["path_scope"] == scope == base["path_scope"]
+        assert scope["paths"] == 2200 and scope["payload_verified"] is False
+        reverse = ("\n".join(reversed(picked)) + "\n").encode()
+        reordered = call(project, *history, now, "--paths-from", "-", source=reverse)["history_page"]
+        assert reordered["path_scope"] == scope
+        assert [row["snapshot"] for row in reordered["rows"]] == [now, old]
+        history_receipt = {"omitted_changed_tip": skipped_tip, "exact_matches": [now, old],
+                           "canonical_scope": scope, "unrelated_change_skipped": True,
+                           "continuations_remain_at_exact_snapshots": True}
     codec.rename(root / "codec-offline")
     one = ("\n".join(split["app"]) + "\n").encode()
     app_only = call(project, *common, "--paths-from", "-", source=one)["diff"]
     assert app_only["paths"] == sorted(path for path in expected if path.startswith("source/app/"))
     assert app_only["from"] == old and app_only["to"] == now
     assert call(project, "project", "snapshot", "show")["snapshot"]["id"] == now
+    if history_receipt is not None:
+        thin = call(project, "project", "snapshot", "history-page", now,
+                    "--paths-from", "-", source=one)["history_page"]
+        assert [row["snapshot"] for row in thin["rows"]] == [now, old]
+        assert thin["path_scope"]["paths"] == 1100
+        history_receipt["omitted_owner_offline"] = True
     handoff_receipt = None
     if a.offline_handoff:
         from hashlib import sha256
@@ -195,4 +232,5 @@ outputs=['result.txt']
         "independent_git_matched_both_histories": True, "standalone_manifest_matched_both": True,
         "one_byte_short_refused": True, "payload_verified": False,
         "offline_handoff": handoff_receipt,
+        "history_pages": history_receipt,
     }, sort_keys=True))

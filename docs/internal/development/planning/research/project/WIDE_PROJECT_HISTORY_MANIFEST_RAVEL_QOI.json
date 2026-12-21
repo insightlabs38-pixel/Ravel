@@ -1,0 +1,31 @@
+{
+    "exact_scoped_with_other_owner_offline": 30,
+    "explicit_selected_paths": 2200,
+    "from": "bf5bb8bf3cd50e0e457122bbb467842bc8dd2fd74ac1ebbb4a59a8a18489fd2a",
+    "history_pages": {
+        "canonical_scope": {
+            "id": "ab4bde32ab318f1ad9f0c6fdd5dea38e16db92500ca4f83319b330e13b78cf41",
+            "paths": 2200,
+            "payload_verified": false
+        },
+        "continuations_remain_at_exact_snapshots": true,
+        "exact_matches": [
+            "8a8e2ee28fec12a916b1313e636dd2bc2949864740a860e7fc38ef2f33dfe3fe",
+            "bf5bb8bf3cd50e0e457122bbb467842bc8dd2fd74ac1ebbb4a59a8a18489fd2a"
+        ],
+        "omitted_changed_tip": "eaaaf615aebcfa320e17ddf64cc1f2bb7d9485ed69334285eb1fd529cab7d99a",
+        "omitted_owner_offline": true,
+        "unrelated_change_skipped": true
+    },
+    "independent_git_matched_both_histories": true,
+    "input_crlf_bytes": 74800,
+    "offline_handoff": null,
+    "one_byte_short_refused": true,
+    "payload_verified": false,
+    "qoi_git": "ffb2d2cb74a1de60819b21b939f7209aa53e91c1",
+    "ravel_git": "4f3229a684bb37d8e3199dda6edb552123de33da720477d13dad545b56852e1c",
+    "selected_changed_paths": 60,
+    "standalone_manifest_matched_both": true,
+    "to": "8a8e2ee28fec12a916b1313e636dd2bc2949864740a860e7fc38ef2f33dfe3fe",
+    "whole_changed_paths": 62
+}

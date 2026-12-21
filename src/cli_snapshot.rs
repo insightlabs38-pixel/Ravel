@@ -127,6 +127,12 @@ pub(super) enum SnapshotCommand {
         path: Option<ravel::path::RepoPath>,
         #[arg(long)]
         content: bool,
+        /// Select any of the exact mounted paths in a UTF-8 file, one per line.
+        #[arg(long, conflicts_with_all = ["path", "component", "content", "contains_commit"])]
+        paths_from: Option<std::path::PathBuf>,
+        /// Maximum input bytes for the literal path manifest (default 1 MiB).
+        #[arg(long, requires = "paths_from")]
+        paths_byte_budget: Option<u64>,
         /// Filter by an exact native Commit included in the named component's history.
         #[arg(long, requires = "component", conflicts_with_all = ["content", "path"])]
         contains_commit: Option<ObjectId>,
@@ -213,6 +219,8 @@ pub(super) fn run(
             path,
             content,
             contains_commit,
+            paths_from,
+            paths_byte_budget,
             limit,
             scan,
         } => {
@@ -221,6 +229,14 @@ pub(super) fn run(
                     .as_deref()
                     .ok_or_else(|| invalid("commit ancestry filter needs a named component"))?;
                 project.query_snapshot_contains_page(anchor, name, *wanted, *limit, *scan)?
+            } else if let Some(paths) = paths_from {
+                project.query_snapshot_path_manifest_page(
+                    anchor,
+                    crate::open_literal_manifest(paths)?,
+                    paths_byte_budget.unwrap_or(1 << 20),
+                    *limit,
+                    *scan,
+                )?
             } else {
                 project.query_snapshot_history_page(
                     anchor,
@@ -234,6 +250,13 @@ pub(super) fn run(
             } else {
                 for row in &page.rows {
                     writeln!(out, "{}  {}", row.snapshot, row.reason)?;
+                }
+                if let Some(scope) = page.path_scope {
+                    writeln!(
+                        out,
+                        "Compared {} literal paths (scope {}); file bodies were not read.",
+                        scope.paths, scope.id
+                    )?;
                 }
                 if let Some(next) = page.next_anchor {
                     writeln!(out, "Continue at {next} ({} examined).", page.examined)?;
