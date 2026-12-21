@@ -18,6 +18,14 @@ fn main() -> io::Result<()> {
             }
             fs::write("result.txt", hydrated)
         }
+        Some("project-lfs-input") => {
+            let left = fs::read("apps/front/asset")?;
+            let right = fs::read("deps/vendor/asset")?;
+            if left != b"abc" || right != b"abc" {
+                return Err(io::Error::other("unhydrated Project LFS input"));
+            }
+            fs::write("result.txt", [left, right].concat())
+        }
         Some("gitlink-input") => {
             let bytes = fs::read("deps/package/page")?;
             fs::write("index.html", bytes)

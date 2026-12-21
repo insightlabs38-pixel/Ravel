@@ -1269,3 +1269,94 @@ fn windows_native_lfs_development_run_does_not_rewrite_other_pointer_paths() {
         pointer
     );
 }
+
+#[test]
+fn native_windows_project_lfs_run_replaces_only_private_mounted_files() {
+    use ravel::project::{ComponentSpec, Project};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("project");
+    fs::create_dir(&root).unwrap();
+    let project = Project::initialize(&root, "windows-lfs").unwrap();
+    let exe = fixture(temp.path());
+    let oid = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    let pointer = format!("version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize 3\n");
+    for (name, mount) in [("app", "apps/front"), ("data", "deps/vendor")] {
+        let path = temp.path().join(name);
+        fs::create_dir(&path).unwrap();
+        let repo = Repository::initialize(&path).unwrap();
+        fs::write(path.join("asset"), &pointer).unwrap();
+        repo.stage_files(vec!["asset".parse().unwrap()]).unwrap();
+        write_plan(
+            &repo,
+            &path,
+            &format!(
+                "schema=1\nname='lfs'\n[[tasks]]\nname='produce'\nargv=[{exe},'project-lfs-input']\noutputs=['result.txt']\n"
+            ),
+        );
+        project
+            .add_component(
+                &repo,
+                ComponentSpec {
+                    name: name.into(),
+                    mount: mount.into(),
+                    role: "source".into(),
+                    requires: vec![],
+                },
+            )
+            .unwrap();
+    }
+    let main = "main".parse().unwrap();
+    let intent = project
+        .prepare_snapshot(&main, None, &std::collections::BTreeMap::new())
+        .unwrap();
+    let snapshot = project.resume_snapshot(intent.operation).unwrap().id;
+    let donor = temp.path().join("donor");
+    fs::create_dir_all(donor.join("ba/78")).unwrap();
+    fs::write(donor.join("ba/78").join(oid), b"abc").unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_ravel"))
+        .arg("--at")
+        .arg(&root)
+        .args([
+            "--json",
+            "pipeline",
+            "run-lfs",
+            "pipeline.toml",
+            "--snapshot",
+            &snapshot.to_string(),
+            "--component",
+            "app",
+            "--hydrate",
+            "apps/front/asset",
+            "--hydrate",
+            "deps/vendor/asset",
+            "--trusted-host",
+            "--lfs-byte-budget",
+            "6",
+        ])
+        .arg("--lfs-objects")
+        .arg(donor)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let output: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(output["run"]["state"], "succeeded");
+    assert_eq!(output["run"]["impact"]["lfs_inputs"]["bytes"], 6);
+    assert_eq!(output["run"]["full_coverage"], false);
+    let store = ravel::run_store::RunStore::open_read_only(&root.join(".ravel-project")).unwrap();
+    let run = output["run"]["id"].as_str().unwrap().parse().unwrap();
+    let outputs = store.run_artifacts(run).unwrap();
+    let at = temp.path().join("output");
+    store
+        .materialize_artifact(outputs[0].1.id.parse().unwrap(), &at)
+        .unwrap();
+    assert_eq!(fs::read(at.join("result.txt")).unwrap(), b"abcabc");
+    assert_eq!(
+        fs::read_to_string(temp.path().join("app/asset")).unwrap(),
+        pointer
+    );
+    assert_eq!(
+        fs::read_to_string(temp.path().join("data/asset")).unwrap(),
+        pointer
+    );
+    assert_eq!(project.snapshot_ref(&main).unwrap(), Some(snapshot));
+}

@@ -54,7 +54,9 @@ mod lfs_run;
     target_os = "macos",
     all(windows, feature = "windows-host")
 ))]
-pub use lfs_run::{LfsRunOptions, run_native_lfs_inputs};
+pub use lfs_run::{
+    LfsRunOptions, ProjectLfsRunOptions, run_native_lfs_inputs, run_project_lfs_inputs,
+};
 #[cfg(all(
     target_os = "linux",
     target_arch = "x86_64",

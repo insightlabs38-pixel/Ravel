@@ -183,9 +183,19 @@ pub(super) struct RunGitlinksArgs {
 #[derive(Args)]
 pub(super) struct RunLfsArgs {
     path: RepoPath,
-    /// Full native Commit whose selected files contain exact Git LFS pointers.
-    #[arg(long)]
-    from: ravel::object::ObjectId,
+    /// Full native Commit for a standalone repository.
+    #[arg(
+        long,
+        required_unless_present = "snapshot",
+        conflicts_with = "snapshot"
+    )]
+    from: Option<ravel::object::ObjectId>,
+    /// Full published Project Snapshot ID. Mount paths are relative to its composition.
+    #[arg(long, requires = "component")]
+    snapshot: Option<ravel::object::ObjectId>,
+    /// Name of the Project component holding the pipeline definition.
+    #[arg(long, requires = "snapshot")]
+    component: Option<String>,
     /// An explicitly approved local LFS object directory. Never fetches.
     #[arg(long)]
     lfs_objects: PathBuf,
@@ -346,7 +356,7 @@ pub(super) enum PipelineCommand {
         all(windows, feature = "windows-host")
     ))]
     RunGitlinks(RunGitlinksArgs),
-    /// Run a standalone pipeline with explicitly hydrated local Git LFS paths.
+    /// Run a pinned pipeline with explicitly hydrated local Git LFS paths.
     #[cfg(any(
         target_os = "linux",
         target_os = "macos",
@@ -1080,21 +1090,47 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
                     "LFS development Runs require explicit --trusted-host",
                 ));
             }
-            let Source::Native(repo) = Source::context(cli, false)? else {
-                return Err(bad("LFS development Runs require a standalone repository"));
+            let input_bytes = request.lfs_byte_budget.unwrap_or(512 << 20);
+            let receipt = match (request.from, request.snapshot, request.component.as_deref()) {
+                (Some(commit), None, None) => {
+                    let Source::Native(repo) = Source::context(cli, false)? else {
+                        return Err(bad("the LFS Run requires a standalone repository"));
+                    };
+                    ravel::run_native_lfs_inputs(
+                        &repo,
+                        ravel::LfsRunOptions {
+                            pipeline: &request.path,
+                            commit,
+                            paths: &request.hydrate,
+                            object_store: &request.lfs_objects,
+                            input_bytes,
+                            output_bytes: request.output_byte_budget,
+                            scratch: request.scratch.as_deref(),
+                        },
+                    )?
+                }
+                (None, Some(snapshot), Some(component)) => {
+                    let Source::Project(project) = Source::context(cli, true)? else {
+                        return Err(bad(
+                            "the LFS Run requires an exact published Project Snapshot",
+                        ));
+                    };
+                    ravel::run_project_lfs_inputs(
+                        &project,
+                        ravel::ProjectLfsRunOptions {
+                            pipeline: &request.path,
+                            snapshot,
+                            component,
+                            paths: &request.hydrate,
+                            object_store: &request.lfs_objects,
+                            input_bytes,
+                            output_bytes: request.output_byte_budget,
+                            scratch: request.scratch.as_deref(),
+                        },
+                    )?
+                }
+                _ => return Err(bad("choose --from or both --snapshot and --component")),
             };
-            let receipt = ravel::run_native_lfs_inputs(
-                &repo,
-                ravel::LfsRunOptions {
-                    pipeline: &request.path,
-                    commit: request.from,
-                    paths: &request.hydrate,
-                    object_store: &request.lfs_objects,
-                    input_bytes: request.lfs_byte_budget.unwrap_or(512 << 20),
-                    output_bytes: request.output_byte_budget,
-                    scratch: request.scratch.as_deref(),
-                },
-            )?;
             print(cli, &receipt)?;
             if receipt.state != "succeeded" {
                 return Err(bad("LFS development Run did not succeed"));

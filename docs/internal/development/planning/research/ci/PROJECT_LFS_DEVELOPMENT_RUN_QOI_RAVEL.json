@@ -1,0 +1,33 @@
+{
+    "artifact": "0ebdb25d6072a594fe3cfe8a60df89e004b4abeca44bd75878e1be6d5d20dcf6",
+    "below_budget_refused_before_starting_a_run": true,
+    "full_coverage": false,
+    "git_pointer_history_unchanged": true,
+    "hydration_input": {
+        "bytes": 138479344,
+        "history": "bc2ed65e60b5e3fd6391349535645b2cf87e08a0a72a07bb8db515167fb96993",
+        "identity": "ad6de8afa38f21b3ce88dba05316cc8768b73ebd3cc281e0ac84eb662afe3959",
+        "paths": [
+            {
+                "bytes": 138479344,
+                "mode": 1,
+                "path": "libs/qoi/toolchain.lfs",
+                "pointer_blob": "dc3973556ba19b7eeeac856017dd5156359daf2de735aee1ded7ff5070c86f35",
+                "sha256": "188d0a5fea089ec6f982713821ec25de50e02214f9d7285f4499988c6b1c69fb"
+            }
+        ],
+        "project": "dd8fccfa-bdff-4612-ba7a-a611e2c34f26"
+    },
+    "independent_git_lfs": "git-lfs/3.6.1 (GitHub; linux amd64; go 1.24.4)",
+    "original_git_repo_offline": true,
+    "primary_reference": "https://github.com/git-lfs/git-lfs/blob/main/docs/spec.md",
+    "project_snapshot": "bc2ed65e60b5e3fd6391349535645b2cf87e08a0a72a07bb8db515167fb96993",
+    "qoi_native_history": "8028c0d07f947ebb71b735ab70aae88a682bcc8ca8f1d1a6b3897ab3fe57ee6e",
+    "qoi_pin": "ffb2d2cb74a1de60819b21b939f7209aa53e91c1",
+    "ravel_git_tip": "96ab01e84f5853279be4dcb440ed13b3bd583238e4450a825c5cc2c01adc76b1",
+    "run": "46adf314-8fdd-4220-89b4-fdb749cfd72c",
+    "same_pointer_at_unselected_path_not_hydrated": true,
+    "source_git_tip": "43a78fb47c5e48fcae08bb91d6724ccbc5fc98a0",
+    "verified_bytes": 138479344,
+    "verified_sha256": "188d0a5fea089ec6f982713821ec25de50e02214f9d7285f4499988c6b1c69fb"
+}

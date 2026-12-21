@@ -96,6 +96,8 @@ pub struct GitlinkInputs {
 pub(crate) struct LfsInputs {
     pub identity: String,
     pub history: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project: Option<Uuid>,
     pub bytes: u64,
     pub paths: Vec<crate::materialize::LfsRunPath>,
 }

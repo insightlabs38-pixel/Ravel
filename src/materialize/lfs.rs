@@ -47,11 +47,6 @@ impl LfsPlan {
     }
 }
 
-#[cfg(any(
-    target_os = "linux",
-    target_os = "macos",
-    all(windows, feature = "windows-host")
-))]
 #[derive(Debug, Serialize)]
 pub(crate) struct RunPath {
     pub path: String,
@@ -59,6 +54,29 @@ pub(crate) struct RunPath {
     pub sha256: Option<String>,
     pub bytes: u64,
     pub mode: u8,
+}
+
+impl LfsPlan {
+    pub(crate) fn run_paths(&self) -> io::Result<Vec<RunPath>> {
+        let mut paths = Vec::new();
+        for (path, &(mode, id)) in &self.manifest.entries {
+            if mode == Mode::Directory {
+                continue;
+            }
+            let pointer = self
+                .pointers
+                .get(&id)
+                .ok_or_else(|| invalid("unexpected LFS Run path"))?;
+            paths.push(RunPath {
+                path: path.as_str().to_owned(),
+                pointer_blob: id.to_string(),
+                sha256: pointer.hash.map(|hash| hash.to_string()),
+                bytes: pointer.size,
+                mode: mode as u8,
+            });
+        }
+        Ok(paths)
+    }
 }
 
 impl Repository {
@@ -99,23 +117,11 @@ impl Repository {
         // opening the donor or writing any captured source.
         let plan = self.plan_lfs(commit, tree, paths, byte_budget)?;
         let mut selected = BTreeMap::new();
-        let mut bindings = Vec::with_capacity(paths.len());
-        for (path, &(mode, id)) in &plan.manifest.entries {
-            if mode == Mode::Directory {
-                continue;
+        let bindings = plan.run_paths()?;
+        for (path, &(_, id)) in &plan.manifest.entries {
+            if let Some(&pointer) = plan.pointers.get(&id) {
+                selected.insert(path.clone(), (id, pointer));
             }
-            let pointer = *plan
-                .pointers
-                .get(&id)
-                .ok_or_else(|| invalid("unexpected LFS Run path"))?;
-            selected.insert(path.clone(), (id, pointer));
-            bindings.push(RunPath {
-                path: path.as_str().to_owned(),
-                pointer_blob: id.to_string(),
-                sha256: pointer.hash.map(|hash| hash.to_string()),
-                bytes: pointer.size,
-                mode: mode as u8,
-            });
         }
         let source = Manifest::collect(self, tree, None)?;
         let root = open_lfs_store(object_store)?;

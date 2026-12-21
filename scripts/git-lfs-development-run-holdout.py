@@ -16,7 +16,11 @@ def main():
     parser.add_argument("qoi_git", type=Path)
     parser.add_argument("large_asset", type=Path)
     parser.add_argument("scratch", type=Path)
+    parser.add_argument("--project-git", type=Path)
+    parser.add_argument("--project-pin")
     args = parser.parse_args()
+    if (args.project_git is None) != (args.project_pin is None):
+        parser.error("supply both --project-git and --project-pin for the two-owner experiment")
     binary, qoi, real, scratch = (value.resolve(strict=True) for value in (
         args.ravel, args.qoi_git, args.large_asset, args.scratch))
     with real.open("rb") as data:
@@ -69,18 +73,58 @@ outputs=["receipt"]
         origin.rename(root / "git-offline")
         expected = json.loads(run([binary, "--json", "show", "main"], native))
         commit = expected["id"]
-        command = [binary, "--json", "pipeline", "run-lfs", plan.name, "--from", commit,
-                   "--lfs-objects", donor, "--hydrate", fixture.name, "--trusted-host", "--lfs-byte-budget"]
-        run([*command, str(size - 1)], native, ok=False)
-        assert not (native / ".ravel/runtime").exists()
-        row = json.loads(run([*command, str(size)], native))["run"]
+        runtime_flags = []
+        context = native
+        metadata = ".ravel"
+        actual_path = fixture.name
+        project_pin = None
+        if args.project_git is None:
+            scope = ["--from", commit]
+        else:
+            engine = root / "native-engine"
+            proj = root / "project"
+            proj.mkdir()
+            run([binary, "git", "import", args.project_git.resolve(strict=True),
+                 "--from-commit", args.project_pin, "--checkout", "--into", engine], root)
+            project_plan = engine / plan.name
+            project_plan.write_text(r"""schema=1
+name="two-owner-lfs"
+isolated_jobs=2
+[[tasks]]
+name="inspect"
+argv=["/bin/sh","-ec","test -s apps/ravel/README.md; test -s libs/qoi/qoi.h; grep -q '^version ' libs/qoi/alias.lfs; sha256sum libs/qoi/toolchain.lfs > receipt"]
+outputs=["receipt"]
+""")
+            run([binary, "add", plan.name], engine)
+            run([binary, "commit", "-m", "Compose exact local LFS inputs", "--author-name", "Fixture",
+                 "--author-email", "fixture@example.test"], engine)
+            run([binary, "project", "init", "two-owner-lfs"], proj)
+            run([binary, "project", "component", "add", "engine", "--repo", engine,
+                 "--mount", "apps/ravel"], proj)
+            run([binary, "project", "component", "add", "asset", "--repo", native,
+                 "--mount", "libs/qoi"], proj)
+            project_pin = json.loads(run([binary, "--json", "project", "snapshot", "create"], proj))["snapshot"]["id"]
+            context = proj
+            metadata = ".ravel-project"
+            actual_path = "libs/qoi/" + fixture.name
+            scope = ["--snapshot", project_pin, "--component", "engine"]
+            runtime_flags = ["--project"]
+        command = [binary, "--json", "pipeline", "run-lfs", plan.name, *scope,
+                   "--lfs-objects", donor, "--hydrate", actual_path, "--trusted-host", "--lfs-byte-budget"]
+        run([*command, str(size - 1)], context, ok=False)
+        assert not (context / metadata / "runtime").exists()
+        row = json.loads(run([*command, str(size)], context))["run"]
         bound = row["impact"]["lfs_inputs"]
         assert row["state"] == "succeeded" and not row["full_coverage"]
+        assert row["history"] == (project_pin or commit)
         assert bound["bytes"] == size and bound["paths"][0]["sha256"] == digest
-        artifacts = json.loads(run([binary, "--json", "pipeline", "artifacts", row["id"]], native))["artifacts"]
+        assert bound["paths"][0]["path"] == actual_path
+        assert ("project" in bound) == (project_pin is not None)
+        artifacts = json.loads(run([binary, "--json", "pipeline", "artifacts", row["id"], *runtime_flags],
+                                   context))["artifacts"]
         artifact = artifacts[0]["artifact"]["id"]
         dest = root / "checked"
-        run([binary, "pipeline", "export-artifact", artifact, "--into", dest], native)
+        run([binary, "pipeline", "export-artifact", artifact, "--into", dest, *runtime_flags], context)
         assert (dest / "receipt").read_text().split()[0] == digest
         assert (native / fixture.name).read_bytes() == pointer
         assert (native / "alias.lfs").read_bytes() == pointer
@@ -90,7 +134,8 @@ outputs=["receipt"]
             "original_git_repo_offline": True, "git_pointer_history_unchanged": True,
             "same_pointer_at_unselected_path_not_hydrated": True,
             "below_budget_refused_before_starting_a_run": True,
-            "native_history": commit, "run": row["id"], "artifact": artifact,
+            "qoi_native_history": commit, "project_snapshot": project_pin,
+            "ravel_git_tip": args.project_pin, "run": row["id"], "artifact": artifact,
             "hydration_input": bound, "full_coverage": row["full_coverage"],
             "primary_reference": "https://github.com/git-lfs/git-lfs/blob/main/docs/spec.md",
         }, sort_keys=True))

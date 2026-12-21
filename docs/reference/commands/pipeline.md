@@ -11,7 +11,7 @@ Usage: ravel pipeline [OPTIONS] <COMMAND>
 
 Commands:
   run-gitlinks                Run explicitly trusted host tasks using a pinned native source with offline Gitlink donors
-  run-lfs                     Run a standalone pipeline with explicitly hydrated local Git LFS paths
+  run-lfs                     Run a pinned pipeline with explicitly hydrated local Git LFS paths
   validate                    Parse and validate a pinned pipeline without executing it
   impact                      Explain task impact from an exact immutable baseline, without running commands
   merge-plan                  Preview schema-aware three-way integration of a committed Ravel pipeline
@@ -87,9 +87,9 @@ Options:
 ## `ravel pipeline run-lfs`
 
 ```text
-Run a standalone pipeline with explicitly hydrated local Git LFS paths
+Run a pinned pipeline with explicitly hydrated local Git LFS paths
 
-Usage: ravel pipeline run-lfs [OPTIONS] --from <FROM> --lfs-objects <LFS_OBJECTS> --hydrate <HYDRATE> <PATH>
+Usage: ravel pipeline run-lfs [OPTIONS] --lfs-objects <LFS_OBJECTS> --hydrate <HYDRATE> <PATH>
 
 Arguments:
   <PATH>  
@@ -98,9 +98,13 @@ Options:
       --at <AT>
           Directory from which to resolve repository and project context
       --from <FROM>
-          Full native Commit whose selected files contain exact Git LFS pointers
+          Full native Commit for a standalone repository
       --json
           Emit versioned JSON instead of human-readable output
+      --snapshot <SNAPSHOT>
+          Full published Project Snapshot ID. Mount paths are relative to its composition
+      --component <COMPONENT>
+          Name of the Project component holding the pipeline definition
       --lfs-objects <LFS_OBJECTS>
           An explicitly approved local LFS object directory. Never fetches
       --hydrate <HYDRATE>
