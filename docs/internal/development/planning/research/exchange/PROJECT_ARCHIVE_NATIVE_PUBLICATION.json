@@ -1,0 +1,151 @@
+{
+  "binary_sha256": "ca0439118b9edef47f63897797b50b633c7daef3b4adbb02f2da5ed1e99058a0",
+  "driver": "scripts/project-native-offsite-publication-holdout.py",
+  "exact_independent_git_path_digests": {
+    "compression/zlib.h.in": "639198e1ccda2d6de042ab1bc8c0e72bfa19b4c84c01d82a9e149abc55d9254a",
+    "search/README.md": "d447f5df7240510e16d4c2d539bcc1d4c74441a33fd0fd2f6d9704691ee31264"
+  },
+  "inputs": {
+    "compression": "7e623fbf6d6f837afd247b7f2836d95edcacabd8",
+    "search": "3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f"
+  },
+  "logical_scope": "Complete archive verification and selected path recovery. No restore rehearsal, remote refs, or provider-general bandwidth claim.",
+  "one_byte_transfer_refusal_and_clean_scratch": true,
+  "one_descriptor_from_two_writers": true,
+  "ordinary_backup_selected_framing": true,
+  "provider": "RustFS 1.1.0; independently isolated loopback fixture",
+  "publication": [
+    {
+      "archive_bytes": 27896814,
+      "descriptor_bytes": 315,
+      "descriptor_created": false,
+      "distinct_parts": 4,
+      "newly_uploaded_bytes": 0,
+      "part_count": 4,
+      "selector": "native:b521104e27e122675bad1fa0dd1a9d855a28ba88b186ea1bf3e0790c74bbf981",
+      "verification": {
+        "archive": {
+          "object_bytes": 410775327,
+          "objects": 37677,
+          "primary_ref": "main",
+          "project": "8afd0fe1-e1e3-4c37-80bf-a878862b2d87",
+          "refs": {
+            "main": "def5f1e20bedbc7c580c84d9c58f5f70f7c3abca45a9fe8ab16e5b4e91d14cf4"
+          },
+          "repositories": 3,
+          "snapshot": "def5f1e20bedbc7c580c84d9c58f5f70f7c3abca45a9fe8ab16e5b4e91d14cf4",
+          "snapshots": 1
+        },
+        "peak_retained_record_metadata_bytes": 18991537,
+        "restore_rehearsed": false
+      }
+    },
+    {
+      "archive_bytes": 27896814,
+      "descriptor_bytes": 315,
+      "descriptor_created": true,
+      "distinct_parts": 4,
+      "newly_uploaded_bytes": 27897129,
+      "part_count": 4,
+      "selector": "native:b521104e27e122675bad1fa0dd1a9d855a28ba88b186ea1bf3e0790c74bbf981",
+      "verification": {
+        "archive": {
+          "object_bytes": 410775327,
+          "objects": 37677,
+          "primary_ref": "main",
+          "project": "8afd0fe1-e1e3-4c37-80bf-a878862b2d87",
+          "refs": {
+            "main": "def5f1e20bedbc7c580c84d9c58f5f70f7c3abca45a9fe8ab16e5b4e91d14cf4"
+          },
+          "repositories": 3,
+          "snapshot": "def5f1e20bedbc7c580c84d9c58f5f70f7c3abca45a9fe8ab16e5b4e91d14cf4",
+          "snapshots": 1
+        },
+        "peak_retained_record_metadata_bytes": 18991537,
+        "restore_rehearsed": false
+      }
+    }
+  ],
+  "retry_uploaded_bytes": 0,
+  "selected_recovery": {
+    "archive_bytes": 27896814,
+    "descriptor_bytes": 315,
+    "fetched_range_bytes": 27896814,
+    "range_requests": 4,
+    "selection": {
+      "family_frame_work": {
+        "decoded_bytes": 22543003,
+        "encoded_bytes": 2346658
+      },
+      "full_archive_verified": false,
+      "scanned_records": 6,
+      "skipped_unselected_owner_bytes": 0,
+      "verified_payload_bytes": 132826,
+      "workspace": {
+        "components": [
+          {
+            "component": "4d20c7d3-16d9-45d5-b8ef-2b751fe6c60e",
+            "materialized": {
+              "commit": "09abb0f800b2c483b0e71260e4918f525e0701273449683d8bc9c20dafcb5376",
+              "directories": 0,
+              "files": 1
+            },
+            "mount": "compression",
+            "name": "compression",
+            "project": "8afd0fe1-e1e3-4c37-80bf-a878862b2d87",
+            "repository": "a041a611-7567-4a73-9c64-29f13e40f8c1",
+            "snapshot": "def5f1e20bedbc7c580c84d9c58f5f70f7c3abca45a9fe8ab16e5b4e91d14cf4"
+          },
+          {
+            "component": "1919177c-19d3-4992-a5e8-c86268f3606f",
+            "materialized": {
+              "commit": "22e5c2c3dd205c22e9864e0b831193c3b687ffb75ead55239cacc4a21887834d",
+              "directories": 0,
+              "files": 1
+            },
+            "mount": "search",
+            "name": "search",
+            "project": "8afd0fe1-e1e3-4c37-80bf-a878862b2d87",
+            "repository": "2be39147-9817-4743-800b-44a640a5ddb6",
+            "snapshot": "def5f1e20bedbc7c580c84d9c58f5f70f7c3abca45a9fe8ab16e5b4e91d14cf4"
+          }
+        ],
+        "project": "8afd0fe1-e1e3-4c37-80bf-a878862b2d87",
+        "scope": "verified_working_path_export",
+        "selected_paths": [
+          "compression/zlib.h.in",
+          "search/README.md"
+        ],
+        "snapshot": "def5f1e20bedbc7c580c84d9c58f5f70f7c3abca45a9fe8ab16e5b4e91d14cf4",
+        "source_content": "025c76edf5bdb416245f1138eca665dfafad99cb4eeb2126a3a3849219758d0d"
+      }
+    }
+  },
+  "selection_wire_bytes": 27897129,
+  "source_repositories_and_local_archive_unavailable": true,
+  "toolchain_sha256": "87e9ff02f95ea17d877e7c4eeb0f365f50fe3827f5afec132131ff3b8031a57e",
+  "whole_archive_check": {
+    "archive_bytes": 27896814,
+    "canonical_scratch_bytes": 412322155,
+    "descriptor_bytes": 315,
+    "fetched_range_bytes": 30627804,
+    "range_requests": 5,
+    "verification": {
+      "archive": {
+        "object_bytes": 410775327,
+        "objects": 37677,
+        "primary_ref": "main",
+        "project": "8afd0fe1-e1e3-4c37-80bf-a878862b2d87",
+        "refs": {
+          "main": "def5f1e20bedbc7c580c84d9c58f5f70f7c3abca45a9fe8ab16e5b4e91d14cf4"
+        },
+        "repositories": 3,
+        "snapshot": "def5f1e20bedbc7c580c84d9c58f5f70f7c3abca45a9fe8ab16e5b4e91d14cf4",
+        "snapshots": 1
+      },
+      "peak_retained_record_metadata_bytes": 18991537,
+      "restore_rehearsed": false
+    }
+  },
+  "whole_check_wire_bytes": 30628119
+}

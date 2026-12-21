@@ -2403,14 +2403,43 @@ pub fn check_project_archive_streamed(
     budget: ProjectArchiveBudget,
     metadata_budget: Option<u64>,
 ) -> io::Result<ProjectArchiveStreamCheck> {
-    let object_limit = budget.objects()?;
     let original = crate::io::open_regular_nofollow(input)?;
-    let native = family_frames::open_native(original, &std::env::temp_dir(), budget)?;
+    check_project_archive_file(
+        original,
+        &std::env::temp_dir(),
+        budget,
+        metadata_budget,
+        None,
+    )
+}
+
+/// Prove the exact archive on an already bound local File. Offsite
+/// publication calls this only on its privately captured encoded input.
+pub(crate) fn check_project_archive_file(
+    original: File,
+    scratch: &Path,
+    budget: ProjectArchiveBudget,
+    metadata_budget: Option<u64>,
+    expected: Option<(Uuid, ObjectId)>,
+) -> io::Result<ProjectArchiveStreamCheck> {
+    #[cfg(feature = "s3")]
+    if let Some(pin) = expected {
+        return family_frames::check_remote_archive(
+            original,
+            scratch,
+            pin,
+            budget,
+            metadata_budget,
+        )
+        .map(|(proof, _)| proof);
+    }
+    let object_limit = budget.objects()?;
+    let native = family_frames::open_native(original, scratch, budget)?;
     check_project_canonical_stream(
         bundle::compact::Input::open(native, budget.compact_limits(object_limit)?)?,
         budget,
         metadata_budget,
-        None,
+        expected,
     )
 }
 

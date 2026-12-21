@@ -1021,7 +1021,7 @@ struct S3BlobRangeArgs {
 #[cfg(feature = "s3")]
 #[derive(clap::Args)]
 struct S3ProjectArchivePathsArgs {
-    /// A framed archive object under the prefix's archive-backups directory.
+    /// A framed archive name under archive-backups, or a native:ID publication selector.
     archive_name: String,
     #[arg(long)]
     expect_project: uuid::Uuid,
@@ -1050,7 +1050,7 @@ struct S3ProjectArchivePathsArgs {
 #[cfg(feature = "s3")]
 #[derive(clap::Args)]
 struct S3ProjectArchiveCheckArgs {
-    /// A canonical raw, compact, or family-framed archive object under the prefix's archive-backups directory.
+    /// A direct archive name or exact native:ID publication selector.
     archive_name: String,
     /// Independently pinned Project UUID.
     #[arg(long)]
@@ -1071,6 +1071,34 @@ struct S3ProjectArchiveCheckArgs {
     #[arg(long)]
     object_budget: Option<usize>,
     /// Bound retained record metadata and reassembly index overhead.
+    #[arg(long)]
+    metadata_budget: Option<u64>,
+}
+
+#[cfg(feature = "s3")]
+#[derive(clap::Args)]
+struct S3ProjectArchivePushArgs {
+    /// Local verified Project archive: raw, compact, or family-framed.
+    archive: PathBuf,
+    /// Independently pinned Project UUID.
+    #[arg(long)]
+    expect_project: uuid::Uuid,
+    /// Independently pinned primary Snapshot ID.
+    #[arg(long)]
+    expect_snapshot: ObjectId,
+    /// Directory for private verified preparation (default: system temporary directory).
+    #[arg(long)]
+    scratch: Option<PathBuf>,
+    /// Bound the encoded input and immutable descriptor bytes (default: 2 GiB).
+    #[arg(long)]
+    transfer_byte_budget: Option<u64>,
+    /// Bound verified typed body payload bytes (default: 2 GiB).
+    #[arg(long)]
+    byte_budget: Option<u64>,
+    /// Bound the number of canonical native records.
+    #[arg(long)]
+    object_budget: Option<usize>,
+    /// Bound retained record metadata.
     #[arg(long)]
     metadata_budget: Option<u64>,
 }
@@ -1104,6 +1132,8 @@ enum S3Command {
     ProjectArchivePaths(S3ProjectArchivePathsArgs),
     /// Verify all records, exact pins and checksum of an offsite Project archive.
     ProjectArchiveCheck(S3ProjectArchiveCheckArgs),
+    /// Publish exactly one immutable Project archive without writing a remote ref.
+    ProjectArchivePush(S3ProjectArchivePushArgs),
     /// Publish an immutable verified static release archive.
     ReleasePush(S3ReleasePushArgs),
     /// Inspect an exact remote release descriptor without fetching source or output parts.
@@ -1475,6 +1505,25 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
         )?;
         return Ok(json!({"schema":1, "project_archive_check":proof}));
     }
+    if let S3Command::ProjectArchivePush(args) = &args.command {
+        let temporary = std::env::temp_dir();
+        let proof = S3Remote::publish_project_archive(
+            &config,
+            ravel::s3_remote::ProjectArchivePushRequest {
+                path: &args.archive,
+                scratch: args.scratch.as_deref().unwrap_or(&temporary),
+                project: args.expect_project,
+                snapshot: args.expect_snapshot,
+                archive: ravel::project_exchange::ProjectArchiveBudget {
+                    payload_bytes: args.byte_budget,
+                    objects: args.object_budget,
+                },
+                transfer_budget: args.transfer_byte_budget,
+                metadata_budget: args.metadata_budget,
+            },
+        )?;
+        return Ok(json!({"schema":1, "project_archive_publication":proof}));
+    }
     if let S3Command::ProbeConditionalWrites = args.command {
         let observation = S3Remote::probe_conditional_writes(&config)?;
         return Ok(json!({"schema":1, "conditional_write_probe":observation}));
@@ -1545,7 +1594,8 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
         S3Command::Init { .. }
         | S3Command::ProbeConditionalWrites
         | S3Command::ProjectArchivePaths(_)
-        | S3Command::ProjectArchiveCheck(_) => unreachable!(),
+        | S3Command::ProjectArchiveCheck(_)
+        | S3Command::ProjectArchivePush(_) => unreachable!(),
         S3Command::PinBackupPush(args) => {
             json!({"schema":1,"pin_backup_transfer":remote.push_pin_backup(
                 &args.backup, args.expect, args.admission.artifact_budget,

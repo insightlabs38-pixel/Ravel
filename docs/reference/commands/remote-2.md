@@ -2,6 +2,58 @@
 
 [All `remote` reference sections](remote.md)
 
+## `ravel remote s3 project-fetch`
+
+```text
+Bring verified S3 Project history into a tracking name, not a published ref
+
+Usage: ravel remote s3 --endpoint <ENDPOINT> --bucket <BUCKET> --prefix <PREFIX> project-fetch [OPTIONS] --into <TRACKING> --expect-snapshot <EXPECT_SNAPSHOT>
+
+Options:
+      --at <AT>
+          Directory from which to resolve repository and project context
+      --branch <BRANCH>
+          [default: main]
+      --into <TRACKING>
+          
+      --json
+          Emit versioned JSON instead of human-readable output
+      --expect-snapshot <EXPECT_SNAPSHOT>
+          
+      --expect-tracking <EXPECT_TRACKING>
+          
+      --resume-dir <RESUME_DIR>
+          Reuse verified parts in an independent, exact-pinned private directory
+      --resume-read-only
+          Reuse an existing exact --resume-dir without writing to it
+      --resume-byte-budget <RESUME_BYTE_BUDGET>
+          Limit verified part cache storage; defaults to 512 MiB
+      --reuse-local-metadata
+          Prefer using checked local metadata to downloading it from the provider
+      --byte-budget <BYTE_BUDGET>
+          Explicitly admit this many decoded Project object bytes
+  -h, --help
+          Print help
+```
+
+
+## `ravel remote s3 project-describe`
+
+```text
+Describe exact Project component pins without downloading any object bodies
+
+Usage: ravel remote s3 --endpoint <ENDPOINT> --bucket <BUCKET> --prefix <PREFIX> project-describe [OPTIONS] --project <PROJECT>
+
+Options:
+      --at <AT>            Directory from which to resolve repository and project context
+      --project <PROJECT>  
+      --branch <BRANCH>    [default: main]
+      --json               Emit versioned JSON instead of human-readable output
+      --resume-read-only   Reuse an existing exact --resume-dir without writing to it
+  -h, --help               Print help
+```
+
+
 ## `ravel remote s3 project-bank-pin`
 
 ```text
@@ -383,6 +435,7 @@ Commands:
   pin-backup-inspect        Inspect one exact backup manifest and budget requirements without requesting any parts
   project-archive-paths     Recover exact mounted paths from a framed offsite Project archive
   project-archive-check     Verify all records, exact pins and checksum of an offsite Project archive
+  project-archive-push      Publish exactly one immutable Project archive without writing a remote ref
   release-push              Publish an immutable verified static release archive
   release-inspect           Inspect an exact remote release descriptor without fetching source or output parts
   release-fetch             Recover a verified static release archive into a new directory
@@ -661,82 +714,6 @@ Options:
           Encoded pack plus manifest bytes admitted for transfer (default: 2 GiB)
       --resume-read-only
           Reuse an existing exact --resume-dir without writing to it
-  -h, --help
-          Print help
-```
-
-
-## `ravel remote zeros3 project-archive-paths`
-
-```text
-Recover exact mounted paths from a framed offsite Project archive
-
-Usage: ravel remote zeros3 --program <PROGRAM> --endpoint <ENDPOINT> --bucket <BUCKET> --prefix <PREFIX> project-archive-paths [OPTIONS] --expect-project <EXPECT_PROJECT> --expect-snapshot <EXPECT_SNAPSHOT> --path <PATHS> --into <INTO> <ARCHIVE_NAME>
-
-Arguments:
-  <ARCHIVE_NAME>  A framed archive object under the prefix's archive-backups directory
-
-Options:
-      --at <AT>
-          Directory from which to resolve repository and project context
-      --expect-project <EXPECT_PROJECT>
-          
-      --expect-snapshot <EXPECT_SNAPSHOT>
-          
-      --json
-          Emit versioned JSON instead of human-readable output
-      --path <PATHS>
-          Select an exact path in the Project's composed workspace
-      --into <INTO>
-          
-      --transfer-byte-budget <TRANSFER_BYTE_BUDGET>
-          Admit this many transferred bytes instead of 2 GiB
-      --decode-byte-budget <DECODE_BYTE_BUDGET>
-          Limit decoded frame and directory work separately from transfer
-      --resume-read-only
-          Reuse an existing exact --resume-dir without writing to it
-      --byte-budget <BYTE_BUDGET>
-          Limit checked typed body payload bytes, default 2 GiB
-      --object-budget <OBJECT_BUDGET>
-          
-      --metadata-budget <METADATA_BUDGET>
-          
-  -h, --help
-          Print help
-```
-
-
-## `ravel remote zeros3 project-archive-check`
-
-```text
-Verify all records, exact pins and checksum of an offsite Project archive
-
-Usage: ravel remote zeros3 --program <PROGRAM> --endpoint <ENDPOINT> --bucket <BUCKET> --prefix <PREFIX> project-archive-check [OPTIONS] --expect-project <EXPECT_PROJECT> --expect-snapshot <EXPECT_SNAPSHOT> <ARCHIVE_NAME>
-
-Arguments:
-  <ARCHIVE_NAME>  A canonical raw, compact, or family-framed archive object under the prefix's archive-backups directory
-
-Options:
-      --at <AT>
-          Directory from which to resolve repository and project context
-      --expect-project <EXPECT_PROJECT>
-          Independently pinned Project UUID
-      --expect-snapshot <EXPECT_SNAPSHOT>
-          Independently pinned primary Snapshot ID
-      --json
-          Emit versioned JSON instead of human-readable output
-      --scratch <SCRATCH>
-          Directory for a private canonical archive spool (default: system temporary directory)
-      --transfer-byte-budget <TRANSFER_BYTE_BUDGET>
-          Admit this many transferred bytes instead of 2 GiB
-      --byte-budget <BYTE_BUDGET>
-          Bound checked typed body payload bytes (default: 2 GiB)
-      --object-budget <OBJECT_BUDGET>
-          Bound the number of canonical native records
-      --resume-read-only
-          Reuse an existing exact --resume-dir without writing to it
-      --metadata-budget <METADATA_BUDGET>
-          Bound retained record metadata and reassembly index overhead
   -h, --help
           Print help
 ```

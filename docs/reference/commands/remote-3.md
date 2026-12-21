@@ -2,6 +2,118 @@
 
 [All `remote` reference sections](remote.md)
 
+## `ravel remote zeros3 project-archive-paths`
+
+```text
+Recover exact mounted paths from a framed offsite Project archive
+
+Usage: ravel remote zeros3 --program <PROGRAM> --endpoint <ENDPOINT> --bucket <BUCKET> --prefix <PREFIX> project-archive-paths [OPTIONS] --expect-project <EXPECT_PROJECT> --expect-snapshot <EXPECT_SNAPSHOT> --path <PATHS> --into <INTO> <ARCHIVE_NAME>
+
+Arguments:
+  <ARCHIVE_NAME>  A framed archive name under archive-backups, or a native:ID publication selector
+
+Options:
+      --at <AT>
+          Directory from which to resolve repository and project context
+      --expect-project <EXPECT_PROJECT>
+          
+      --expect-snapshot <EXPECT_SNAPSHOT>
+          
+      --json
+          Emit versioned JSON instead of human-readable output
+      --path <PATHS>
+          Select an exact path in the Project's composed workspace
+      --into <INTO>
+          
+      --transfer-byte-budget <TRANSFER_BYTE_BUDGET>
+          Admit this many transferred bytes instead of 2 GiB
+      --decode-byte-budget <DECODE_BYTE_BUDGET>
+          Limit decoded frame and directory work separately from transfer
+      --resume-read-only
+          Reuse an existing exact --resume-dir without writing to it
+      --byte-budget <BYTE_BUDGET>
+          Limit checked typed body payload bytes, default 2 GiB
+      --object-budget <OBJECT_BUDGET>
+          
+      --metadata-budget <METADATA_BUDGET>
+          
+  -h, --help
+          Print help
+```
+
+
+## `ravel remote zeros3 project-archive-check`
+
+```text
+Verify all records, exact pins and checksum of an offsite Project archive
+
+Usage: ravel remote zeros3 --program <PROGRAM> --endpoint <ENDPOINT> --bucket <BUCKET> --prefix <PREFIX> project-archive-check [OPTIONS] --expect-project <EXPECT_PROJECT> --expect-snapshot <EXPECT_SNAPSHOT> <ARCHIVE_NAME>
+
+Arguments:
+  <ARCHIVE_NAME>  A direct archive name or exact native:ID publication selector
+
+Options:
+      --at <AT>
+          Directory from which to resolve repository and project context
+      --expect-project <EXPECT_PROJECT>
+          Independently pinned Project UUID
+      --expect-snapshot <EXPECT_SNAPSHOT>
+          Independently pinned primary Snapshot ID
+      --json
+          Emit versioned JSON instead of human-readable output
+      --scratch <SCRATCH>
+          Directory for a private canonical archive spool (default: system temporary directory)
+      --transfer-byte-budget <TRANSFER_BYTE_BUDGET>
+          Admit this many transferred bytes instead of 2 GiB
+      --byte-budget <BYTE_BUDGET>
+          Bound checked typed body payload bytes (default: 2 GiB)
+      --object-budget <OBJECT_BUDGET>
+          Bound the number of canonical native records
+      --resume-read-only
+          Reuse an existing exact --resume-dir without writing to it
+      --metadata-budget <METADATA_BUDGET>
+          Bound retained record metadata and reassembly index overhead
+  -h, --help
+          Print help
+```
+
+
+## `ravel remote zeros3 project-archive-push`
+
+```text
+Publish exactly one immutable Project archive without writing a remote ref
+
+Usage: ravel remote zeros3 --program <PROGRAM> --endpoint <ENDPOINT> --bucket <BUCKET> --prefix <PREFIX> project-archive-push [OPTIONS] --expect-project <EXPECT_PROJECT> --expect-snapshot <EXPECT_SNAPSHOT> <ARCHIVE>
+
+Arguments:
+  <ARCHIVE>  Local verified Project archive: raw, compact, or family-framed
+
+Options:
+      --at <AT>
+          Directory from which to resolve repository and project context
+      --expect-project <EXPECT_PROJECT>
+          Independently pinned Project UUID
+      --expect-snapshot <EXPECT_SNAPSHOT>
+          Independently pinned primary Snapshot ID
+      --json
+          Emit versioned JSON instead of human-readable output
+      --scratch <SCRATCH>
+          Directory for private verified preparation (default: system temporary directory)
+      --transfer-byte-budget <TRANSFER_BYTE_BUDGET>
+          Bound the encoded input and immutable descriptor bytes (default: 2 GiB)
+      --byte-budget <BYTE_BUDGET>
+          Bound verified typed body payload bytes (default: 2 GiB)
+      --object-budget <OBJECT_BUDGET>
+          Bound the number of canonical native records
+      --resume-read-only
+          Reuse an existing exact --resume-dir without writing to it
+      --metadata-budget <METADATA_BUDGET>
+          Bound retained record metadata
+  -h, --help
+          Print help
+```
+
+
 ## `ravel remote zeros3 release-push`
 
 ```text
@@ -645,160 +757,5 @@ Options:
           Admit this many standalone repository object bytes instead of 2 GiB
   -h, --help
           Print help
-```
-
-
-## `ravel remote zeros3 clone`
-
-```text
-Usage: ravel remote zeros3 --program <PROGRAM> --endpoint <ENDPOINT> --bucket <BUCKET> --prefix <PREFIX> clone [OPTIONS] --into <INTO>
-
-Options:
-      --at <AT>
-          Directory from which to resolve repository and project context
-      --branch <BRANCH>
-          [default: main]
-      --expect-head <EXPECT_HEAD>
-          Refuse if the named ref no longer points to this exact Commit
-      --json
-          Emit versioned JSON instead of human-readable output
-      --into <INTO>
-          
-      --resume-dir <RESUME_DIR>
-          Save checked large-Blob parts in a private exact-ref Unix directory
-      --resume-byte-budget <RESUME_BYTE_BUDGET>
-          Limit verified part cache storage; defaults to 512 MiB
-      --byte-budget <BYTE_BUDGET>
-          Admit this many standalone repository object bytes instead of 2 GiB
-      --resume-read-only
-          Reuse an existing exact --resume-dir without writing to it
-  -h, --help
-          Print help
-```
-
-
-## `ravel remote zeros3 export-paths`
-
-```text
-Download selected exact paths without cloning the remote graph
-
-Usage: ravel remote zeros3 --program <PROGRAM> --endpoint <ENDPOINT> --bucket <BUCKET> --prefix <PREFIX> export-paths [OPTIONS] --select <PATHS> --into <INTO>
-
-Options:
-      --at <AT>                    Directory from which to resolve repository and project context
-      --branch <BRANCH>            [default: main]
-      --expect-head <EXPECT_HEAD>  Refuse if the named ref no longer points to this exact Commit
-      --json                       Emit versioned JSON instead of human-readable output
-      --select <PATHS>             
-      --into <INTO>                
-      --resume-read-only           Reuse an existing exact --resume-dir without writing to it
-  -h, --help                       Print help
-```
-
-
-## `ravel remote zeros3 pull`
-
-```text
-Usage: ravel remote zeros3 --program <PROGRAM> --endpoint <ENDPOINT> --bucket <BUCKET> --prefix <PREFIX> pull [OPTIONS]
-
-Options:
-      --at <AT>                    Directory from which to resolve repository and project context
-      --branch <BRANCH>            [default: main]
-      --expect-head <EXPECT_HEAD>  Refuse before fetching or changing the worktree if this ref advanced
-      --json                       Emit versioned JSON instead of human-readable output
-      --byte-budget <BYTE_BUDGET>  Admit this many standalone repository object bytes instead of 2 GiB
-      --resume-read-only           Reuse an existing exact --resume-dir without writing to it
-  -h, --help                       Print help
-```
-
-
-## `ravel remote init`
-
-```text
-Usage: ravel remote init [OPTIONS] <PATH>
-
-Arguments:
-  <PATH>  
-
-Options:
-      --at <AT>                    Directory from which to resolve repository and project context
-      --seed <SEED>                Initialize from a local native repository without sharing its pool
-      --json                       Emit versioned JSON instead of human-readable output
-      --seed-commit <SEED_COMMIT>  Exact native Commit to retain as the new remote's main branch
-      --byte-budget <BYTE_BUDGET>  Override the decoded transfer-byte budget for this build
-  -h, --help                       Print help
-```
-
-
-## `ravel remote list`
-
-```text
-Usage: ravel remote list [OPTIONS] <PATH>
-
-Arguments:
-  <PATH>  
-
-Options:
-      --at <AT>  Directory from which to resolve repository and project context
-      --json     Emit versioned JSON instead of human-readable output
-  -h, --help     Print help
-```
-
-
-## `ravel remote head`
-
-```text
-Read one filesystem-remote branch ref without listing or fetching
-
-Usage: ravel remote head [OPTIONS] <PATH>
-
-Arguments:
-  <PATH>  
-
-Options:
-      --at <AT>          Directory from which to resolve repository and project context
-      --branch <BRANCH>  [default: main]
-      --json             Emit versioned JSON instead of human-readable output
-  -h, --help             Print help
-```
-
-
-## `ravel remote compare`
-
-```text
-Compare exact local and filesystem-remote Commit histories without fetching
-
-Usage: ravel remote compare [OPTIONS] <PATH>
-
-Arguments:
-  <PATH>  
-
-Options:
-      --at <AT>          Directory from which to resolve repository and project context
-      --from <FROM>      [default: @]
-      --branch <BRANCH>  [default: main]
-      --json             Emit versioned JSON instead of human-readable output
-  -h, --help             Print help
-```
-
-
-## `ravel remote project-push`
-
-```text
-Publish an exact Project Snapshot to a filesystem remote ref
-
-Usage: ravel remote project-push [OPTIONS] <PATH>
-
-Arguments:
-  <PATH>  
-
-Options:
-      --at <AT>                    Directory from which to resolve repository and project context
-      --from <FROM>                [default: main]
-      --branch <BRANCH>            [default: main]
-      --json                       Emit versioned JSON instead of human-readable output
-      --expect <EXPECT>            
-      --byte-budget <BYTE_BUDGET>  Explicit decoded byte budget for the filesystem object-bank transfer
-  -h, --help                       Print help
 ```
 

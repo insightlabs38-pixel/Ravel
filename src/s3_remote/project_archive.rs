@@ -1,6 +1,7 @@
 //! Read a separately stored, indexed archive without fetching unrelated
 //! bodies. Provider entity identity prevents mixing generations; the
 //! independently pinned native Snapshot and typed objects authorize output.
+use super::project_archive_store::{PartArchive, native_id};
 use super::{
     MAX_TOTAL, S3Config, S3Remote, Transport, checked_remote_reader, invalid, provider,
     safe_segment, stale,
@@ -9,6 +10,7 @@ use crate::project_exchange::{
     ArchiveWorkspacePathExport, ArchiveWorkspaceSelection, ProjectArchiveBudget,
     ProjectArchiveStreamCheck, family_frames,
 };
+use family_frames::SectionSource;
 use futures_util::StreamExt;
 use object_store::{GetOptions, GetRange, ObjectMeta, path::Path as Key};
 use serde::Serialize;
@@ -19,6 +21,8 @@ pub struct RemoteProjectArchiveProjection {
     pub archive_bytes: u64,
     pub fetched_range_bytes: u64,
     pub range_requests: u64,
+    #[serde(skip_serializing_if = "zero")]
+    pub descriptor_bytes: usize,
     pub selection: ArchiveWorkspacePathExport,
 }
 
@@ -27,8 +31,14 @@ pub struct OffsiteProjectArchiveCheck {
     pub archive_bytes: u64,
     pub fetched_range_bytes: u64,
     pub range_requests: u64,
+    #[serde(skip_serializing_if = "zero")]
+    pub descriptor_bytes: usize,
     pub canonical_scratch_bytes: u64,
     pub verification: ProjectArchiveStreamCheck,
+}
+
+fn zero(bytes: &usize) -> bool {
+    *bytes == 0
 }
 
 pub struct ProjectArchiveCheckRequest<'a> {
@@ -49,6 +59,9 @@ impl S3Remote {
         request: ProjectArchiveCheckRequest<'_>,
     ) -> io::Result<OffsiteProjectArchiveCheck> {
         let transport = Transport::s3(config)?;
+        if let Some(id) = native_id(request.name)? {
+            return check_parts(&transport, id, request);
+        }
         let key = archive_key(&transport, request.name)?;
         check(&transport, &key, request)
     }
@@ -69,6 +82,17 @@ impl S3Remote {
             ));
         }
         let transport = Transport::s3(config)?;
+        if let Some(id) = native_id(archive_name)? {
+            let mut source = PartArchive::open(&transport, id, transfer_budget)?;
+            let selection = family_frames::recover_workspace(&mut source, into, expected)?;
+            return Ok(RemoteProjectArchiveProjection {
+                archive_bytes: source.length()?,
+                fetched_range_bytes: source.fetched,
+                range_requests: source.part_requests,
+                descriptor_bytes: source.descriptor_bytes,
+                selection,
+            });
+        }
         let key = archive_key(&transport, archive_name)?;
         recover(&transport, &key, into, expected, transfer_budget)
     }
@@ -92,6 +116,31 @@ fn pinned_entity(transport: &Transport, key: &Key) -> io::Result<ObjectMeta> {
         .runtime
         .block_on(transport.store.head(key))
         .map_err(provider)
+}
+
+fn check_parts(
+    transport: &Transport,
+    id: crate::object::ObjectId,
+    request: ProjectArchiveCheckRequest<'_>,
+) -> io::Result<OffsiteProjectArchiveCheck> {
+    let mut source = PartArchive::open(transport, id, request.transfer_budget)?;
+    source.admit_whole()?;
+    let (verification, canonical_scratch_bytes) = family_frames::check_remote_archive(
+        &mut source,
+        request.scratch,
+        (request.project, request.snapshot),
+        request.budget,
+        request.metadata_budget,
+    )?;
+    source.require_all()?;
+    Ok(OffsiteProjectArchiveCheck {
+        archive_bytes: source.length()?,
+        fetched_range_bytes: source.fetched,
+        range_requests: source.part_requests,
+        descriptor_bytes: source.descriptor_bytes,
+        canonical_scratch_bytes,
+        verification,
+    })
 }
 
 fn check(
@@ -125,6 +174,7 @@ fn check(
         archive_bytes: meta.size,
         fetched_range_bytes: bytes.get(),
         range_requests: requests.get(),
+        descriptor_bytes: 0,
         canonical_scratch_bytes,
         verification,
     })
@@ -153,6 +203,7 @@ fn recover(
         archive_bytes: meta.size,
         fetched_range_bytes: bytes.get(),
         range_requests: requests.get(),
+        descriptor_bytes: 0,
         selection,
     })
 }
@@ -263,7 +314,6 @@ impl family_frames::SectionSource for ArchiveObject<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use family_frames::SectionSource;
     use object_store::memory::InMemory;
     use std::io::Read;
 
@@ -334,7 +384,9 @@ mod tests {
         }
         let project = Project::initialize(&project_root, "one-exact-member").unwrap();
         let owner = Repository::initialize(&member).unwrap();
-        std::fs::write(member.join("body"), b"unrelated to other owners").unwrap();
+        let mut body = vec![42; super::super::PART + 513];
+        body[super::super::PART - 1] = 91;
+        std::fs::write(member.join("body"), body).unwrap();
         owner.stage_files(vec!["body".parse().unwrap()]).unwrap();
         let branch = "main".parse().unwrap();
         owner
@@ -423,5 +475,57 @@ mod tests {
             assert!(check(&transport, &key, request(size, snapshot.id)).is_err());
             assert!(std::fs::read_dir(&scratch).unwrap().next().is_none());
         }
+
+        use super::super::project_archive_store::{ProjectArchivePushRequest, publish};
+        let push = |pin, wire| {
+            let request = ProjectArchivePushRequest {
+                path: &raw,
+                scratch: &scratch,
+                project: expected.project,
+                snapshot: pin,
+                archive: Default::default(),
+                transfer_budget: wire,
+                metadata_budget: None,
+            };
+            publish(&transport, request)
+        };
+        assert!(push(ObjectId([11; 32]), None).is_err());
+        let first = push(snapshot.id, None).unwrap();
+        assert!(first.descriptor_created);
+        assert_eq!(first.part_count, 2);
+        assert_eq!(first.distinct_parts, 2);
+        assert_eq!(
+            first.newly_uploaded_bytes,
+            first.archive_bytes + first.descriptor_bytes as u64
+        );
+        let second = push(snapshot.id, None).unwrap();
+        assert!(!second.descriptor_created);
+        assert_eq!(first.selector, second.selector);
+        assert_eq!(second.newly_uploaded_bytes, 0);
+        let id = native_id(&first.selector).unwrap().unwrap();
+
+        let admitted = first.archive_bytes + first.descriptor_bytes as u64;
+        assert!(check_parts(&transport, id, request(admitted - 1, snapshot.id)).is_err());
+        let complete = check_parts(&transport, id, request(admitted, snapshot.id)).unwrap();
+        assert_eq!(complete.archive_bytes, complete.fetched_range_bytes);
+        assert_eq!(complete.range_requests, 2);
+        assert_eq!(complete.canonical_scratch_bytes, 0);
+        assert_eq!(complete.descriptor_bytes, first.descriptor_bytes);
+
+        let mut source = PartArchive::open(&transport, id, Some(admitted)).unwrap();
+        let chunk = super::super::PART as u64;
+        let mut portion = Vec::new();
+        source
+            .section(chunk - 4..chunk + 5)
+            .unwrap()
+            .read_to_end(&mut portion)
+            .unwrap();
+        assert_eq!(source.part_requests, 2);
+        assert_eq!(
+            portion,
+            std::fs::read(raw).unwrap()[super::super::PART - 4..super::super::PART + 5]
+        );
+        assert!(source.require_all().is_ok());
+        assert!(std::fs::read_dir(&scratch).unwrap().next().is_none());
     }
 }

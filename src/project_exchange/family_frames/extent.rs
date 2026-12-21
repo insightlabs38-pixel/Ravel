@@ -17,6 +17,20 @@ pub(crate) trait SectionSource {
     fn section(&mut self, range: Range<u64>) -> io::Result<Self::Body<'_>>;
 }
 
+#[cfg(feature = "s3")]
+impl<S: SectionSource> SectionSource for &mut S {
+    type Body<'a>
+        = S::Body<'a>
+    where
+        Self: 'a;
+    fn length(&self) -> io::Result<u64> {
+        (**self).length()
+    }
+    fn section(&mut self, range: Range<u64>) -> io::Result<Self::Body<'_>> {
+        (**self).section(range)
+    }
+}
+
 impl SectionSource for File {
     type Body<'a> = Take<&'a mut Self>;
 
