@@ -1405,6 +1405,12 @@ the linked checkout or its index. The source remains read-only.
 See [real detached SHA-1 and SHA-256 receipts](../../research/exchange/GIT_LINKED_REFTABLE_IMPORT.jsonl)
 and `scripts/git-linked-reftable-import-holdout.py`.
 
+Use `git check LINKED --linked-common COMMON --reftable` with the same
+selector and any needed metadata-preservation flags to rehearse exact
+adoption in disposable scratch. Both attached and explicitly pinned
+detached reports perform a checked same-algorithm reverse export and leave
+no destination behind. Add `--packed` to avoid loose Blob staging.
+
 Native symbolic links can also be [authored directly on an inactive branch](../vcs/NATIVE_LINK_RECORD.md)
 without a Git sender. The original Git ancestry and the new link's exact
 target are preserved by fresh bare export. This is not in-place native

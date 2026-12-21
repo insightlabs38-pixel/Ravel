@@ -140,6 +140,27 @@ pub fn import_reftable_linked_worktree(
     commit: Option<&str>,
     options: GitImportOptions,
 ) -> io::Result<GitImport> {
+    import_reftable_linked_with_limits(
+        source,
+        common,
+        into,
+        branch,
+        commit,
+        options.limits()?,
+        options.checkout,
+    )
+    .map(|(imported, _)| imported)
+}
+
+pub(super) fn import_reftable_linked_with_limits(
+    source: &Path,
+    common: &Path,
+    into: &Path,
+    branch: Option<&BranchName>,
+    commit: Option<&str>,
+    limits: ImportLimits,
+    checkout: bool,
+) -> io::Result<(GitImport, SourceRefs)> {
     large_stream::supported_platform()?;
     if branch.is_some() && commit.is_some() {
         return Err(invalid(
@@ -150,8 +171,6 @@ pub fn import_reftable_linked_worktree(
     let common_directory = fs::canonicalize(git.git_dir())?;
     let control = LinkedControl::for_reftable(source, &common_directory)?;
     let table = reftable::SelectedRefs::open(common, &git)?;
-    let limits = options.limits()?;
-    let checkout = options.checkout;
     if let Some(commit) = commit {
         let pin = GitId::from_hex(commit.as_bytes()).map_err(git_err)?;
         if pin.is_null() || pin.kind() != git.object_hash() || pin.to_string() != commit {
@@ -163,7 +182,6 @@ pub fn import_reftable_linked_worktree(
         super::direct_pin::import_pinned_with_limits(git, into, pin, limits, checkout, || {
             table.require_linked_detached(&control, source, pin)
         })
-        .map(|r| r.0)
     } else {
         let head = table.linked_branch(&control, source)?;
         if branch.is_some_and(|wanted| wanted != &head) {
@@ -184,7 +202,6 @@ pub fn import_reftable_linked_worktree(
             },
             || table.require_linked_head(&control, source, &head),
         )
-        .map(|r| r.0)
     }
 }
 

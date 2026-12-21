@@ -605,7 +605,7 @@ enum GitCommand {
         #[arg(long)]
         scratch: Option<PathBuf>,
         /// Verify one exact Git Commit independent of current refs.
-        #[arg(long, conflicts_with_all = ["branch", "ref_set", "reftable", "local_partial"])]
+        #[arg(long, conflicts_with_all = ["branch", "ref_set", "local_partial"])]
         from_commit: Option<String>,
         /// Use this explicit independent local donor for a shared clone (repeatable).
         #[arg(long, conflicts_with_all = ["branch", "linked_common", "local_partial", "missing_from", "reftable"])]
@@ -614,7 +614,7 @@ enum GitCommand {
         #[arg(long, requires = "borrowed_donor")]
         primary_copy_budget: Option<u64>,
         /// Authorize the common Git repository of a linked worktree.
-        #[arg(long, conflicts_with_all = ["ref_set", "reftable", "local_partial"])]
+        #[arg(long, conflicts_with_all = ["ref_set", "local_partial"])]
         linked_common: Option<PathBuf>,
         /// Rehearse the exact heads and tags captured in a reviewed ref manifest.
         #[arg(long, conflicts_with_all = ["branch", "reftable", "local_partial"])]
@@ -2584,10 +2584,19 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
                     ));
                 }
                 match (linked_common.as_deref(), from_commit.as_deref(), reftable) {
-                    (Some(common), commit, _) => {
+                    (Some(common), commit, true) => {
+                        git_exchange::GitCheckInput::LinkedReftable { common, commit }
+                    }
+                    (Some(common), commit, false) => {
                         git_exchange::GitCheckInput::Linked { common, commit }
                     }
-                    (None, Some(commit), _) => git_exchange::GitCheckInput::Commit(commit),
+                    (None, Some(_), true) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "Git check --reftable --from-commit requires --linked-common",
+                        ));
+                    }
+                    (None, Some(commit), false) => git_exchange::GitCheckInput::Commit(commit),
                     (None, None, true) => git_exchange::GitCheckInput::Reftable,
                     _ => git_exchange::GitCheckInput::Files,
                 }

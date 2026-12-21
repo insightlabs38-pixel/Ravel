@@ -695,6 +695,10 @@ pub enum GitCheckInput<'a> {
         common: &'a Path,
         commit: Option<&'a str>,
     },
+    LinkedReftable {
+        common: &'a Path,
+        commit: Option<&'a str>,
+    },
     Offline {
         reftable: bool,
         donors: &'a [&'a Path],
@@ -755,6 +759,10 @@ pub fn check_input(
                     commit: Some(_),
                     ..
                 }
+                | GitCheckInput::LinkedReftable {
+                    commit: Some(_),
+                    ..
+                }
         )
     {
         return Err(invalid(
@@ -768,6 +776,10 @@ pub fn check_input(
             ..
         }
         | GitCheckInput::Linked {
+            commit: Some(commit),
+            ..
+        }
+        | GitCheckInput::LinkedReftable {
             commit: Some(commit),
             ..
         } => Some(
@@ -813,6 +825,11 @@ pub fn check_input(
             common,
             commit: None,
         } => linked::import_linked_with_limits(source, common, into, branch, limits, false),
+        GitCheckInput::LinkedReftable { common, commit } => {
+            linked::import_reftable_linked_with_limits(
+                source, common, into, branch, commit, limits, false,
+            )
+        }
         GitCheckInput::Reftable => reftable::import_reftable_with(
             source,
             open_local(source)?,

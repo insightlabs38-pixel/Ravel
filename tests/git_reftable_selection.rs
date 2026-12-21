@@ -412,6 +412,36 @@ fn linked_reftable_bridge_checks_the_logical_worktree_head_not_the_stub() {
             args.extend(selectors);
             ravel(&at, &args)
         };
+        let scratch = at.join("check-scratch");
+        fs::create_dir(&scratch).unwrap();
+        let direct_check = |selectors: &[&str]| {
+            let mut args = vec![
+                "--json",
+                "git",
+                "check",
+                linked.to_str().unwrap(),
+                "--linked-common",
+                source.to_str().unwrap(),
+                "--reftable",
+                "--packed",
+                "--scratch",
+                scratch.to_str().unwrap(),
+            ];
+            args.extend(selectors);
+            let result = ravel(&at, &args);
+            assert_eq!(fs::read_dir(&scratch).unwrap().count(), 0);
+            result
+        };
+        let checked: Value =
+            serde_json::from_slice(&ok(direct_check(&["--branch", "linked-review"]))).unwrap();
+        assert_eq!(checked["check"]["exact_ref_roundtrip"], true);
+        assert_eq!(checked["check"]["selection"]["head"], "linked-review");
+        assert!(!direct_check(&["--branch", "main"]).status.success());
+        assert!(
+            !direct_check(&["--from-commit", head.trim()])
+                .status
+                .success()
+        );
         let wrong_branch = at.join("wrong-linked-branch");
         assert!(
             !direct_import(&wrong_branch, &["--branch", "main"])
@@ -461,6 +491,16 @@ fn linked_reftable_bridge_checks_the_logical_worktree_head_not_the_stub() {
                 .success()
         );
         assert!(!wrong_pin.exists());
+        assert!(!direct_check(&[]).status.success());
+        assert!(
+            !direct_check(&["--from-commit", head.trim()])
+                .status
+                .success()
+        );
+        let checked: Value =
+            serde_json::from_slice(&ok(direct_check(&["--from-commit", next.trim()]))).unwrap();
+        assert_eq!(checked["check"]["exact_ref_roundtrip"], true);
+        assert_eq!(checked["check"]["exact_input_commit"], next.trim());
         let detached = at.join("direct-detached");
         let direct: Value = serde_json::from_slice(&ok(direct_import(
             &detached,
