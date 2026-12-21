@@ -7,6 +7,10 @@ on:
       - 'src/materialize/linked_export.rs'
       - 'src/materialize/bound_gitlinks.rs'
       - 'tests/git_exchange.rs'
+      - 'src/native_link.rs'
+      - 'src/index.rs'
+      - 'crates/windows-anchored-move/**'
+      - 'tests/windows_git_modes.rs'
   workflow_dispatch:
 permissions:
   contents: read
@@ -24,3 +28,5 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install 1.85.1 --profile minimal
       - run: cargo +1.85.1 test --locked --test git_exchange windows_detached_link_export_preserves_checked_file_and_directory_targets
+      - run: cargo +1.85.1 test --locked -p ravel-windows-anchored-move
+      - run: cargo +1.85.1 test --locked --test windows_git_modes windows_reads_and_records_checked_worktree_links_without_following_them

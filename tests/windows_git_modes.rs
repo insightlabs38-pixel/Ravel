@@ -209,3 +209,142 @@ fn windows_recursive_stage_keeps_modes_across_a_wide_independent_tree() {
     assert_eq!(actual[192].mode, Mode::File);
     assert_eq!(repo.read_branch(&main).unwrap(), Some(before));
 }
+
+#[test]
+fn windows_reads_and_records_checked_worktree_links_without_following_them() {
+    use ravel::{format::Mode, repository::Repository};
+    use std::os::windows::fs::{symlink_dir, symlink_file};
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let git_source = home.join("link-git");
+    fs::create_dir(&git_source).unwrap();
+    git(
+        &git_source,
+        &["init", "--object-format=sha1", "--initial-branch=main"],
+    );
+    fs::create_dir(git_source.join("assets")).unwrap();
+    fs::write(git_source.join("alias"), b"old executable leaf").unwrap();
+    fs::write(
+        git_source.join("target.txt"),
+        b"file body, not the link text",
+    )
+    .unwrap();
+    fs::write(git_source.join("assets/item.txt"), b"directory content").unwrap();
+    git(&git_source, &["add", "."]);
+    git(&git_source, &["update-index", "--chmod=+x", "alias"]);
+    git(&git_source, &["commit", "-m", "portable starting files"]);
+    let native = home.join("working");
+    ravel(
+        home,
+        &[
+            "git",
+            "import",
+            git_source.to_str().unwrap(),
+            "--checkout",
+            "--into",
+            native.to_str().unwrap(),
+        ],
+    );
+    let repo = Repository::open(&native).unwrap();
+    let main = "main".parse().unwrap();
+    let old = repo.read_branch(&main).unwrap().unwrap();
+    fs::remove_file(native.join("alias")).unwrap();
+    if let Err(error) = symlink_file("target.txt", native.join("alias")) {
+        assert_eq!(error.raw_os_error(), Some(1314), "{error:?}");
+        assert!(
+            std::env::var_os("RAVEL_REQUIRE_WINDOWS_LINKS").is_none(),
+            "the mandatory native Windows lane could not create a real link"
+        );
+        return;
+    }
+    symlink_dir("assets", native.join("folder-alias")).unwrap();
+    ravel(&native, &["add", "--safe-links", "alias"]);
+    ravel(&native, &["add", "--safe-links", "--recursive", "."]);
+    let staged = repo.staged_entries().unwrap();
+    assert_eq!(staged.len(), 2);
+    assert_eq!(staged[0].path.as_str(), "alias");
+    assert_eq!(staged[0].mode, Mode::Symlink);
+    assert_eq!(staged[1].mode, Mode::Symlink);
+    let mut target = Vec::new();
+    repo.pool().copy_blob(staged[0].id, &mut target).unwrap();
+    assert_eq!(target, b"target.txt");
+    assert_eq!(repo.read_branch(&main).unwrap(), Some(old));
+    let author = [
+        "--author-name",
+        "Fixture",
+        "--author-email",
+        "fixture@example.test",
+    ];
+    let mut command = vec!["commit", "-m", "Record both checked link kinds"];
+    command.extend(author);
+    ravel(&native, &command);
+    assert!(repo.staged_entries().unwrap().is_empty());
+    let status = ravel(&native, &["status", "--tracked-only"]);
+    assert!(status["paths"].as_array().unwrap().is_empty(), "{status}");
+    fs::remove_file(native.join("alias")).unwrap();
+    symlink_file("assets\\item.txt", native.join("alias")).unwrap();
+    let diff = ravel(&native, &["diff"]);
+    assert_eq!(diff["paths"].as_array().unwrap().len(), 1);
+    assert_eq!(diff["paths"][0]["path"], "alias");
+    assert_eq!(diff["paths"][0]["kind"], "modify");
+    ravel(&native, &["add", "--safe-links", "alias"]);
+    let recorded = repo.staged_entries().unwrap();
+    let mut canonical = Vec::new();
+    repo.pool()
+        .copy_blob(recorded[0].id, &mut canonical)
+        .unwrap();
+    assert_eq!(canonical, b"assets/item.txt");
+    let mut command = vec!["commit", "-m", "Record a relative Windows retarget"];
+    command.extend(author);
+    ravel(&native, &command);
+    // Refuse an absolute input, even when it names a harmless local fixture.
+    symlink_file(native.join("target.txt"), native.join("absolute")).unwrap();
+    let decline = Command::new(env!("CARGO_BIN_EXE_ravel"))
+        .arg("--at")
+        .arg(&native)
+        .args(["add", "--safe-links", "absolute"])
+        .output()
+        .unwrap();
+    assert!(!decline.status.success());
+    assert!(repo.staged_entries().unwrap().is_empty());
+    fs::remove_file(native.join("absolute")).unwrap();
+    let exported = home.join("checked-native-output");
+    ravel(
+        &native,
+        &[
+            "materialize",
+            "@",
+            "--into",
+            exported.to_str().unwrap(),
+            "--safe-links",
+        ],
+    );
+    assert_eq!(
+        fs::read(exported.join("alias")).unwrap(),
+        b"directory content"
+    );
+    assert_eq!(
+        fs::read(exported.join("folder-alias/item.txt")).unwrap(),
+        b"directory content"
+    );
+    let bare = home.join("result.git");
+    ravel(
+        &native,
+        &[
+            "git",
+            "export",
+            "--into",
+            bare.to_str().unwrap(),
+            "--packed",
+        ],
+    );
+    assert_eq!(
+        git(&bare, &["cat-file", "blob", "HEAD:alias"]),
+        "assets/item.txt"
+    );
+    assert_eq!(
+        git(&bare, &["cat-file", "blob", "HEAD:folder-alias"]),
+        "assets"
+    );
+    git(&bare, &["fsck", "--full", "--strict"]);
+}

@@ -1,0 +1,8 @@
+{
+  "base": "0ce02f9985d9b13e19d39ac032bf1b159e9a932118dd152db0a6c759573bdb5e",
+  "change": "Native Windows status and diff observe a relative symbolic link through the exact opened leaf. Explicit add --safe-links can capture that literal link into a validated native Commit. Windows separators map to portable slash spelling; junctions, unrelated reparse records and absolute targets are outside this checked authoring mode.",
+  "boundary": "The link target is never opened during staging or comparison. The platform helper is read-only and holds the reparse leaf handle. Ordinary Windows executable mode inheritance does not reinterpret a new link as an executable file. No in-place worktree link creation or transition, Runtime support or privilege setting is added.",
+  "platform_reference": "https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/ns-ntifs-_reparse_data_buffer",
+  "initial_qualification": "47 native Linux tests, strict all-feature and core lints, 1 MiB stack; Windows x64 MinGW source and test compilation. The dedicated native job requires real symbolic link creation; missing privilege is not evidence for support.",
+  "native_test": "cargo test --locked --test windows_git_modes windows_reads_and_records_checked_worktree_links_without_following_them"
+}

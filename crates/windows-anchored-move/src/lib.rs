@@ -1,6 +1,9 @@
 //! The NT handle-relative no-replace primitive. No ambient paths are accepted.
 #![cfg(windows)]
 
+mod link;
+pub use link::read_relative_symbolic_link;
+
 use std::{
     ffi::c_void,
     fs::File,
@@ -115,47 +118,49 @@ fn ordinary_directory(parent: &File) -> io::Result<()> {
     Ok(())
 }
 
+fn open_anchored_leaf(parent: &File, name: &str, access: u32) -> io::Result<File> {
+    ordinary_directory(parent)?;
+    let units = leaf(name)?;
+    let bytes = (units.len() * 2) as u16;
+    let text = UnicodeString {
+        length: bytes,
+        maximum_length: bytes,
+        buffer: units.as_ptr(),
+    };
+    let properties = ObjectAttributes {
+        length: size_of::<ObjectAttributes>() as u32,
+        root_directory: parent.as_raw_handle(),
+        object_name: &text,
+        attributes: 0,
+        security_descriptor: null_mut(),
+        security_quality_of_service: null_mut(),
+    };
+    let mut handle = null_mut();
+    let mut io_status = IoStatus::default();
+    // SAFETY: the parent and UTF-16 storage outlive this synchronous call,
+    // and the ABI structures and output handle have initialized backing.
+    let status = unsafe {
+        NtOpenFile(
+            &mut handle,
+            access | SYNCHRONIZE,
+            &properties,
+            &mut io_status,
+            FILE_SHARE_ALL,
+            FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_FOR_BACKUP_INTENT | FILE_OPEN_REPARSE_POINT,
+        )
+    };
+    check_status(status)?;
+    // SAFETY: a successful open transferred ownership of a fresh handle.
+    Ok(unsafe { File::from_raw_handle(handle) })
+}
+
 /// An opened regular file or directory without reparse semantics. The source
 /// handle is never reopened by path for the eventual move.
 pub struct MoveSource(File);
 
 impl MoveSource {
     pub fn open(parent: &File, name: &str) -> io::Result<Self> {
-        ordinary_directory(parent)?;
-        let units = leaf(name)?;
-        let bytes = (units.len() * 2) as u16;
-        let text = UnicodeString {
-            length: bytes,
-            maximum_length: bytes,
-            buffer: units.as_ptr(),
-        };
-        let properties = ObjectAttributes {
-            length: size_of::<ObjectAttributes>() as u32,
-            root_directory: parent.as_raw_handle(),
-            object_name: &text,
-            attributes: 0,
-            security_descriptor: null_mut(),
-            security_quality_of_service: null_mut(),
-        };
-        let mut handle = null_mut();
-        let mut io_status = IoStatus::default();
-        // SAFETY: the parent and UTF-16 storage outlive this synchronous call,
-        // and the ABI structures and output handle have initialized backing.
-        let status = unsafe {
-            NtOpenFile(
-                &mut handle,
-                DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-                &properties,
-                &mut io_status,
-                FILE_SHARE_ALL,
-                FILE_SYNCHRONOUS_IO_NONALERT
-                    | FILE_OPEN_FOR_BACKUP_INTENT
-                    | FILE_OPEN_REPARSE_POINT,
-            )
-        };
-        check_status(status)?;
-        // SAFETY: a successful open transferred ownership of a fresh handle.
-        let file = unsafe { File::from_raw_handle(handle) };
+        let file = open_anchored_leaf(parent, name, DELETE | FILE_READ_ATTRIBUTES)?;
         let meta = file.metadata()?;
         if !(meta.is_file() || meta.is_dir())
             || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0

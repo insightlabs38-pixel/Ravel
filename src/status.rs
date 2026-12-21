@@ -477,9 +477,14 @@ fn compare_file_buffered<const STATUS_LINKS: bool>(
         Err(e) if e.kind() == io::ErrorKind::NotADirectory => return Ok(Some(Change::TypeChanged)),
         Err(e) => return Err(e),
     };
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     if STATUS_LINKS && expected.0 == Mode::Symlink && meta.is_symlink() {
-        let target = crate::native_link::observe_worktree_target(parent, leaf, &meta)?;
+        let target = match crate::native_link::observe_worktree_target(parent, leaf, &meta) {
+            Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+                return Ok(Some(Change::TypeChanged));
+            }
+            result => result?,
+        };
         return Ok((crate::object::blob_id(&target) != expected.1).then_some(Change::Modified));
     }
     if !meta.is_file() || !matches!(expected.0, Mode::File | Mode::Executable) {

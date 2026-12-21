@@ -604,13 +604,18 @@ fn capture(root: &Dir, path: &RepoPath, _expected: Mode) -> io::Result<Working> 
     }
     match location.symlink_metadata(name) {
         Ok(m) if m.is_file() => (),
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         Ok(m) if m.is_symlink() && _expected == Mode::Symlink => {
-            let bytes = crate::native_link::observe_worktree_target(
+            let bytes = match crate::native_link::observe_worktree_target(
                 &location,
                 std::path::Path::new(name),
                 &m,
-            )?;
+            ) {
+                Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+                    return Ok(Working::Incompatible);
+                }
+                bytes => bytes?,
+            };
             let id = crate::object::blob_id(&bytes);
             return Ok(Working::File(
                 (Mode::Symlink, id),

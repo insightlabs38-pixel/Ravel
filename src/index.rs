@@ -333,7 +333,7 @@ impl Repository {
 
     /// Stage named ordinary files and bounded literal symlinks as one index
     /// update. Publication checks each new link against the exact planned Tree.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub fn stage_files_and_links(&self, paths: Vec<RepoPath>) -> io::Result<Vec<StagedEntry>> {
         let _worktree = self.lock_worktree(false)?;
         let mut db = database(&self.info().root.join(".ravel"), false)?;
@@ -355,11 +355,11 @@ impl Repository {
         self.publish_stage(entries, &[], &active, Some((base, generation)))
     }
 
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     pub fn stage_files_and_links(&self, _paths: Vec<RepoPath>) -> io::Result<Vec<StagedEntry>> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "staging working symbolic links requires Linux or macOS",
+            "staging working symbolic links requires Linux, macOS, or Windows",
         ))
     }
 
@@ -416,10 +416,10 @@ impl Repository {
             include_deletions,
             safe_links,
         } = policy;
-        if safe_links && !cfg!(any(target_os = "linux", target_os = "macos")) {
+        if safe_links && !cfg!(any(target_os = "linux", target_os = "macos", windows)) {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "staging working symbolic links requires Linux or macOS",
+                "staging working symbolic links requires Linux, macOS, or Windows",
             ));
         }
         let _worktree = self.lock_worktree(false)?;
@@ -552,7 +552,7 @@ impl Repository {
             });
         }
         let entries = self.capture_unique(found.paths)?;
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         let entries = if found.links.is_empty() {
             entries
         } else {
@@ -668,6 +668,9 @@ impl Repository {
             .map_err(sql_error)?;
         let mut unresolved = Vec::new();
         for (i, entry) in entries.iter_mut().enumerate() {
+            if entry.mode != Mode::File {
+                continue;
+            }
             use rusqlite::OptionalExtension as _;
             let prior = staged
                 .query_row([entry.path.as_str()], |row| row.get::<_, u8>(0))
@@ -1070,7 +1073,7 @@ pub(crate) fn capture_file_from(
     })
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn capture_file_or_link(
     root: &Dir,
     pool: &crate::pool::LoosePool,

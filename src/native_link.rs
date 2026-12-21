@@ -57,6 +57,53 @@ pub(crate) fn observe_worktree_target(
     Ok(target.into_os_string().into_vec())
 }
 
+#[cfg(windows)]
+pub(crate) fn observe_worktree_target(
+    parent: &cap_std::fs::Dir,
+    leaf: &std::path::Path,
+    before: &cap_std::fs::Metadata,
+) -> io::Result<Vec<u8>> {
+    use cap_std::fs::MetadataExt as _;
+    use std::os::windows::fs::MetadataExt as _;
+    let unstable = || {
+        io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "symbolic link changed during inspection",
+        )
+    };
+    let name = leaf.to_str().ok_or_else(unstable)?;
+    let root = parent.try_clone()?.into_std_file();
+    let open = || {
+        ravel_windows_anchored_move::read_relative_symbolic_link(&root, name).map_err(|e| {
+            if e.kind() == io::ErrorKind::NotFound {
+                unstable()
+            } else {
+                e
+            }
+        })
+    };
+    let (file, target) = open()?;
+    let meta = file.metadata()?;
+    if !before.is_symlink()
+        || before.file_attributes() != meta.file_attributes()
+        || before.creation_time() != meta.creation_time()
+        || before.last_write_time() != meta.last_write_time()
+    {
+        return Err(unstable());
+    }
+    let stable = same_file::Handle::from_file(file)?;
+    let (current, text) = open()?;
+    let current_meta = current.metadata()?;
+    if stable != same_file::Handle::from_file(current)?
+        || target != text
+        || meta.file_attributes() != current_meta.file_attributes()
+        || meta.last_write_time() != current_meta.last_write_time()
+    {
+        return Err(unstable());
+    }
+    Ok(target.into_bytes())
+}
+
 pub struct LinkRecordRequest<'a> {
     pub branch: &'a BranchName,
     pub expect_native: ObjectId,

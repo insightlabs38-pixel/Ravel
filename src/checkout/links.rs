@@ -82,7 +82,7 @@ pub(crate) fn validate_planned_links(
     Ok(())
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) fn validate_spelling(path: &str, text: &str) -> io::Result<()> {
     if text.starts_with('/') {
         return Err(refuse(path, "the target is absolute"));
