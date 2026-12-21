@@ -7639,7 +7639,7 @@ fn ordinary_git_export_packs_wide_history_and_keeps_narrow_exports_loose() {
 }
 
 #[test]
-fn ordinary_git_migration_streams_oversized_loose_blobs_without_an_external_executable() {
+fn ordinary_git_migration_streams_oversized_base_blobs_without_an_external_executable() {
     use std::io::{Seek as _, SeekFrom, Write as _};
     if !external_git() {
         eprintln!("Git unavailable: creating the oversized loose object fixture needs Git.");
@@ -7757,15 +7757,43 @@ fn ordinary_git_migration_streams_oversized_loose_blobs_without_an_external_exec
             .set_len(original.len())
             .unwrap();
         fs::set_permissions(&loose, original.permissions()).unwrap();
-        git(&source, &["gc", "--prune=now"]);
-        assert!(!loose.exists());
-        let refused = root.join("packed-needs-explicit-budget");
-        let report = invoke(
-            root,
-            &["git", "import", at, "--into", refused.to_str().unwrap()],
+        git(
+            &source,
+            &[
+                "-c",
+                "pack.window=0",
+                "-c",
+                "pack.depth=0",
+                "gc",
+                "--prune=now",
+            ],
         );
-        assert!(!report.status.success());
-        assert!(String::from_utf8_lossy(&report.stderr).contains("--large-blob-budget"));
-        assert!(!refused.exists());
+        assert!(!loose.exists());
+        let packed_native = root.join("packed-direct");
+        accepted(
+            root,
+            &[
+                "git",
+                "import",
+                at,
+                "--into",
+                packed_native.to_str().unwrap(),
+            ],
+        );
+        accepted(&packed_native, &["verify", "--deep"]);
+        let second_return = root.join("packed-direct-return.git");
+        accepted(
+            &packed_native,
+            &[
+                "git",
+                "export",
+                "--algorithm",
+                algorithm,
+                "--into",
+                second_return.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(git(&second_return, &["rev-parse", "HEAD"]), tip);
+        git(&second_return, &["fsck", "--full", "--strict"]);
     }
 }

@@ -13,8 +13,8 @@ pub struct GitImportOptions {
     pub compact_blobs: bool,
     pub group_metadata: bool,
     pub adaptive_storage: bool,
-    /// Stream oversized ordinary loose Blobs without invoking another executable.
-    pub stream_loose_blobs: bool,
+    /// Stream oversized loose and non-delta packed Blobs without invoking Git.
+    pub stream_direct_blobs: bool,
     pub large_blob_budget: Option<u64>,
     pub ref_budget: Option<usize>,
     pub object_budget: Option<usize>,
@@ -55,7 +55,7 @@ impl GitImportOptions {
             compact_blobs: self.compact_blobs,
             group_metadata: self.group_metadata,
             adaptive_storage: self.adaptive_storage,
-            stream_loose_blobs: self.stream_loose_blobs,
+            stream_direct_blobs: self.stream_direct_blobs,
             preserve_signed: self.preserve_signed,
             large_blob_budget: self.large_blob_budget,
             refs: ref_budget(self.ref_budget)?,

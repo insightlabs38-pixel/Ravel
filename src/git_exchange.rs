@@ -78,7 +78,7 @@ struct ImportLimits {
     objects: usize,
     total_bytes: Option<u64>,
     large_blob_budget: Option<u64>,
-    stream_loose_blobs: bool,
+    stream_direct_blobs: bool,
     preserve_signed: bool,
     checkout_safe_links: bool,
     preserve_gitlinks: bool,
@@ -96,7 +96,7 @@ const NORMAL_IMPORT: ImportLimits = ImportLimits {
     objects: MAX_OBJECTS,
     total_bytes: None,
     large_blob_budget: None,
-    stream_loose_blobs: false,
+    stream_direct_blobs: false,
     preserve_signed: false,
     checkout_safe_links: false,
     preserve_gitlinks: false,
@@ -114,7 +114,7 @@ const DISPOSABLE_CHECK: ImportLimits = ImportLimits {
     objects: 65_536,
     total_bytes: Some(512 << 20),
     large_blob_budget: None,
-    stream_loose_blobs: false,
+    stream_direct_blobs: false,
     preserve_signed: false,
     checkout_safe_links: false,
     preserve_gitlinks: false,
@@ -591,7 +591,7 @@ fn import_resolved(
                 bytes: 0,
                 large_bytes_left: limits.large_blob_budget.or_else(|| {
                     limits
-                        .stream_loose_blobs
+                        .stream_direct_blobs
                         .then_some(DEFAULT_STREAMED_GIT_BLOBS)
                 }),
                 preserved_signed_commits: 0,
@@ -697,8 +697,8 @@ pub struct GitCheckOptions {
     pub object_budget: Option<usize>,
     pub ref_budget: Option<usize>,
     pub large_blob_budget: Option<u64>,
-    /// Stream oversized ordinary loose Blobs without an external Git process.
-    pub stream_loose_blobs: bool,
+    /// Stream oversized loose and non-delta packed Blobs without an external Git process.
+    pub stream_direct_blobs: bool,
 }
 
 /// A bound local input for a disposable round trip. Explicit donors may
@@ -763,7 +763,7 @@ pub fn check_input(
         )?,
         total_bytes: options.decoded_byte_budget.or(DISPOSABLE_CHECK.total_bytes),
         large_blob_budget: options.large_blob_budget,
-        stream_loose_blobs: options.stream_loose_blobs,
+        stream_direct_blobs: options.stream_direct_blobs,
         preserve_signed: options.preserve_signed,
         preserve_gitlinks: options.preserve_gitlinks,
         preserve_object_tags: options.preserve_object_tags,
@@ -996,7 +996,7 @@ fn check_limited_via(
     let options = GitExportOptions {
         algorithm: refs.algorithm,
         packed: limits.compact_blobs,
-        stream_native_blobs: limits.stream_loose_blobs,
+        stream_native_blobs: limits.stream_direct_blobs,
         preserve_device_names: limits.preserve_device_names,
         ref_budget: Some(limits.refs),
         object_budget: Some(limits.objects),
@@ -1388,12 +1388,14 @@ impl<'a> ImportReader<'a, '_> {
                 if header.kind() != expected {
                     return Err(invalid("Git Blob header disagrees with its tree entry"));
                 }
-                let native_loose = self.limits.stream_loose_blobs
+                let native_loose = self.limits.stream_direct_blobs
                     && matches!(header, gix::odb::find::Header::Loose { .. });
-                if !native_loose && self.limits.large_blob_budget.is_none() {
-                    if self.limits.stream_loose_blobs {
+                let native_packed =
+                    self.limits.stream_direct_blobs && header.num_deltas() == Some(0);
+                if !native_loose && !native_packed && self.limits.large_blob_budget.is_none() {
+                    if self.limits.stream_direct_blobs {
                         return Err(invalid(
-                            "oversized packed Git Blob needs an explicit --large-blob-budget for trusted local Git",
+                            "oversized deltified Git Blob needs an explicit --large-blob-budget for trusted local Git",
                         ));
                     }
                     return Err(invalid(
@@ -1409,6 +1411,16 @@ impl<'a> ImportReader<'a, '_> {
                 self.charge_decoded_input(header.size())?;
                 let native = if native_loose {
                     large_stream::import_loose_blob(git, self.pool, id, header.size())?
+                } else if native_packed {
+                    match large_stream::import_packed_base_blob(git, self.pool, id, header.size()) {
+                        Err(error)
+                            if error.kind() == io::ErrorKind::Unsupported
+                                && self.limits.large_blob_budget.is_some() =>
+                        {
+                            large_stream::import_blob(git, self.pool, id, header.size())?
+                        }
+                        result => result?,
+                    }
                 } else {
                     large_stream::import_blob(git, self.pool, id, header.size())?
                 };

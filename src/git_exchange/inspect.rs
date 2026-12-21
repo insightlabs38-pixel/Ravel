@@ -189,7 +189,8 @@ fn inspect_limited(
         if header.size() > MAX_OBJECT_BYTES {
             if preserve_metadata
                 && expected == GitKind::Blob
-                && matches!(header, gix::odb::find::Header::Loose { .. })
+                && (matches!(header, gix::odb::find::Header::Loose { .. })
+                    || header.num_deltas() == Some(0))
             {
                 let Some(bytes) = streamed_bytes
                     .checked_add(header.size())

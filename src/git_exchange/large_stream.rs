@@ -153,6 +153,200 @@ pub(super) fn import_loose_blob(
     Ok(native)
 }
 
+/// Stream a non-delta packed Blob through a verified compressed byte
+/// region. Never call the object location helper that first expands the
+/// full body. All pack and index file opens stay under the admitted
+/// common object directory.
+pub(super) fn import_packed_base_blob(
+    source: &gix::Repository,
+    pool: &mut crate::pool::RecordPopulation<'_>,
+    id: GitId,
+    length: u64,
+) -> io::Result<ObjectId> {
+    use cap_fs_ext::DirExt as _;
+    use cap_std::{ambient_authority, fs::Dir};
+    use gix::odb::pack;
+    use std::io::{Seek as _, SeekFrom};
+
+    // This bounded fallback only needs indexes, not unrelated pack data.
+    // Operators with wider index sets can still authorize trusted Git.
+    const INDEX_BYTES: u64 = 128 << 20;
+    const INDEX_FILES: usize = 4096;
+    let common = Dir::open_ambient_dir(source.common_dir(), ambient_authority())?;
+    let objects = common.open_dir_nofollow("objects")?;
+    let packs = objects.open_dir_nofollow("pack")?;
+    let algorithm = source.object_hash();
+    let hash_size = algorithm.len_in_bytes();
+    let digits = hash_size * 2;
+    let unavailable = |message| io::Error::new(io::ErrorKind::Unsupported, message);
+    let mut names = Vec::new();
+    for entry in packs.entries()? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some(hex) = name
+            .strip_prefix("pack-")
+            .and_then(|s| s.strip_suffix(".idx"))
+        else {
+            continue;
+        };
+        if hex.len() != digits
+            || !hex
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        {
+            continue;
+        }
+        if names.len() == INDEX_FILES {
+            return Err(unavailable(
+                "native pack index count exceeds default streaming admission; use --large-blob-budget",
+            ));
+        }
+        names.push(name.to_string());
+    }
+    names.sort_unstable();
+    let mut left = INDEX_BYTES;
+    for name in names {
+        let index_file = crate::io::open_regular_at(&packs, Path::new(&name))?;
+        let bytes = index_file.metadata()?.len();
+        left = left.checked_sub(bytes)
+            .ok_or_else(|| unavailable("native pack index bytes exceed default streaming admission; use --large-blob-budget"))?;
+        let mut encoded = Vec::new();
+        encoded
+            .try_reserve_exact(bytes as usize)
+            .map_err(io::Error::other)?;
+        index_file.take(bytes + 1).read_to_end(&mut encoded)?;
+        if encoded.len() as u64 != bytes || encoded.len() < 2 * hash_size {
+            return Err(invalid(
+                "packed Git index changed length or has no full trailer",
+            ));
+        }
+
+        let mut checksum = gix::hash::hasher(algorithm);
+        checksum.update(&encoded[..encoded.len() - hash_size]);
+        if checksum.try_finalize().map_err(git_err)?.as_bytes()
+            != &encoded[encoded.len() - hash_size..]
+        {
+            return Err(invalid("packed Git index checksum does not match"));
+        }
+        let index = pack::index::File::from_data(encoded, PathBuf::from(&name), algorithm)
+            .map_err(git_err)?;
+        let Some(hit) = index.lookup(id) else {
+            continue;
+        };
+        let expected_pack = index.pack_checksum();
+        let expected_name = format!("pack-{expected_pack}.idx");
+        if name != expected_name {
+            return Err(invalid(
+                "packed Git index filename and pack identity differ",
+            ));
+        }
+        let pack_name = format!("pack-{expected_pack}.pack");
+        let mut file = crate::io::open_regular_at(&packs, Path::new(&pack_name))?;
+        let entity_bytes = file.metadata()?.len();
+        let trailer_offset = entity_bytes
+            .checked_sub(hash_size as u64)
+            .filter(|n| *n > 12)
+            .ok_or_else(|| invalid("Git pack has no complete data region"))?;
+        let mut header = [0; 12];
+        file.read_exact(&mut header)?;
+        let (_, records) = pack::data::header::decode(&header).map_err(git_err)?;
+        if records != index.num_objects() {
+            return Err(invalid("Git pack and index object counts differ"));
+        }
+        file.seek(SeekFrom::Start(trailer_offset))?;
+        let mut trailing = vec![0; hash_size];
+        file.read_exact(&mut trailing)?;
+        if trailing.as_slice() != expected_pack.as_bytes() || file.read(&mut [0])? != 0 {
+            return Err(invalid("Git pack trailer does not match its checked index"));
+        }
+        let start = index.pack_offset_at_index(hit);
+        let mut end = trailer_offset;
+        let mut matches = 0;
+        for row in index.iter() {
+            let at = row.pack_offset;
+            if at < 12 || at >= trailer_offset {
+                return Err(invalid("Git pack index references outside its data region"));
+            }
+            if at == start {
+                matches += 1;
+            }
+            if at > start {
+                end = end.min(at);
+            }
+        }
+        if matches != 1 || start >= end {
+            return Err(invalid("Git pack has an invalid or ambiguous body extent"));
+        }
+        let max_wire = length
+            .checked_add(length / 16)
+            .and_then(|v| v.checked_add(16 << 20))
+            .ok_or_else(|| invalid("Git pack body span allowance overflows"))?;
+        if end - start > max_wire {
+            return Err(invalid("Git pack body span exceeds encoded byte allowance"));
+        }
+        file.seek(SeekFrom::Start(start))?;
+        let mut compressed = PackCrc {
+            source: file.take(end - start),
+            crc: 0,
+        };
+        let entry = pack::data::Entry::from_read(&mut compressed, start, hash_size)?;
+        if !matches!(entry.header, pack::data::entry::Header::Blob) {
+            // A second admitted pack may store the same ID as a base.
+            continue;
+        }
+        if entry.decompressed_size != length {
+            return Err(invalid("Git pack entry and selected Blob lengths differ"));
+        }
+        let mut decoder = LooseZlib {
+            input: io::BufReader::with_capacity(64 << 10, compressed),
+            inflater: gix::features::zlib::Decompress::new(),
+            ended: false,
+        };
+        let mut hash = gix::hash::hasher(algorithm);
+        hash.update(&objs::encode::loose_header(GitKind::Blob, length));
+        let mut checked = BodyReader {
+            source: &mut decoder,
+            left: length,
+            check: Some(GitSeal { hash, expected: id }),
+            ended: false,
+        };
+        let native = pool.store_imported_blob(&mut checked, length)?;
+        if !checked.ended {
+            return Err(invalid(
+                "native writer did not consume the verified packed Git Blob",
+            ));
+        }
+        let consumed = decoder.input.into_inner();
+        if consumed.source.limit() != 0
+            || index
+                .crc32_at_index(hit)
+                .is_some_and(|crc| crc != consumed.crc)
+        {
+            return Err(invalid(
+                "Git packed Blob CRC or exact compressed extent does not match",
+            ));
+        }
+        return Ok(native);
+    }
+    Err(unavailable(
+        "a checked directly stored packed Blob is unavailable; use --large-blob-budget explicitly",
+    ))
+}
+
+struct PackCrc<R> {
+    source: R,
+    crc: u32,
+}
+
+impl<R: Read> Read for PackCrc<R> {
+    fn read(&mut self, target: &mut [u8]) -> io::Result<usize> {
+        let bytes = self.source.read(target)?;
+        self.crc = gix::features::hash::crc32_update(self.crc, &target[..bytes]);
+        Ok(bytes)
+    }
+}
+
 struct LooseZlib<R> {
     input: R,
     inflater: gix::features::zlib::Decompress,

@@ -18,6 +18,7 @@ def main():
     parser.add_argument("qoi_git", type=Path)
     parser.add_argument("large_file", type=Path)
     parser.add_argument("scratch", type=Path)
+    parser.add_argument("--packed", action="store_true", help="exercise a base Blob stored in a Git pack")
     args = parser.parse_args()
     candidate, old, qoi, real = (p.resolve(strict=True) for p in (
         args.ravel, args.baseline, args.qoi_git, args.large_file))
@@ -56,10 +57,13 @@ def main():
         assert loose.is_file()
         actual_length = payload.stat().st_size
         encoded_length = loose.stat().st_size
+        if args.packed:
+            git("-c", "pack.window=0", "-c", "pack.depth=0", "gc", "--prune=now")
+            assert not loose.exists()
         result = run([old, "--json", "git", "import", source, "--branch", "loose-fixture",
                       "--into", root / "old-refused"], root, disabled_git, ok=False)
         assert not (root / "old-refused").exists()
-        assert b"size bound" in result.stderr
+        assert (b"--large-blob-budget" if args.packed else b"size bound") in result.stderr
 
         # No shell or external Git on PATH for the complete native cycle.
         native = root / "native"
@@ -90,7 +94,8 @@ def main():
             "pinned_base": pin,
             "exact_git_tip": tip,
             "exact_git_blob": blob,
-            "loose_encoded_bytes": encoded_length,
+            "loose_equivalent_encoded_bytes": encoded_length,
+            "source_blob_representation": "nondelta_pack" if args.packed else "loose",
             "checked_blob_bytes": actual_length,
             "toolchain_file_sha256": digest(real),
             "measured_native_import": physical,
@@ -101,7 +106,8 @@ def main():
             "source_unavailable_during_native_verify_and_reverse": True,
             "native_objects": verified["objects"],
             "exact_git_strict_fsck": "pass",
-            "format_reference": "https://git-scm.com/docs/gitformat-loose",
+            "format_reference": ("https://git-scm.com/docs/gitformat-pack" if args.packed
+                                 else "https://git-scm.com/docs/gitformat-loose"),
         }, sort_keys=True))
 
 

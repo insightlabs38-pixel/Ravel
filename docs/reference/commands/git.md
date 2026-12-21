@@ -112,7 +112,7 @@ Options:
       --reftable
           Read an approved local Git reftable with the trusted Git executable
       --large-blob-budget <LARGE_BLOB_BUDGET>
-          Override the oversized Blob allowance and authorize local Git for packed objects
+          Override the oversized Blob allowance and authorize local Git where native streaming is unavailable
       --preserve-gitlinks
           Preserve exact submodule pins (default on Linux, macOS and Windows). Checkout still requires bindings
       --preserve-object-tags
@@ -397,7 +397,7 @@ Options:
       --ref-budget <REF_BUDGET>
           Maximum scanned ref rows (default: 10,000)
       --large-blob-budget <LARGE_BLOB_BUDGET>
-          Override the oversized Blob allowance and authorize local Git for packed objects
+          Override the oversized Blob allowance and authorize local Git where native streaming is unavailable
   -h, --help
           Print help
 ```
