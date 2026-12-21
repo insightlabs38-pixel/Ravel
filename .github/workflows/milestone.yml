@@ -48,6 +48,7 @@ jobs:
         run: |
           set -o pipefail
           export RAVEL_PACKAGE_REVISION="$SOURCE_REVISION"
+          export RAVEL_QUALIFY_PUBLIC_MANUAL=1
           {
             bash scripts/qualify-local.sh --full
             cargo test --locked --all-features --test git_reftable_selection -- --ignored

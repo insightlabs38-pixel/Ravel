@@ -47,3 +47,10 @@ if [[ "${1:-}" == --full && "${RAVEL_RELEASE_COMPARISON_PROOF:-0}" != 1 ]]; then
 else
     bash scripts/project-static-session-dogfood.sh "$binary"
 fi
+
+# The exact-revision milestone audits the shipped manual against the same
+# native full executable that ran the integrated qualification.
+if [[ "${RAVEL_QUALIFY_PUBLIC_MANUAL:-0}" == 1 ]]; then
+    [[ "${1:-}" == --full ]] || { echo 'Public manual qualification requires --full.' >&2; exit 2; }
+    bash scripts/qualify-public-manual.sh "$binary"
+fi
