@@ -9,6 +9,7 @@ on:
       - 'tests/windows_anchored_move.rs'
       - 'src/checkout.rs'
       - 'src/checkout/topology.rs'
+      - 'src/checkout/case_leaf.rs'
       - 'src/workspace.rs'
       - 'src/journal.rs'
       - 'src/operations.rs'

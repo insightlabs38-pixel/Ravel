@@ -25,6 +25,8 @@ use std::io;
 use std::os::unix::fs::PermissionsExt;
 use uuid::Uuid;
 
+#[cfg(windows)]
+pub(crate) mod case_leaf;
 pub(crate) mod links;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) mod topology;
@@ -41,6 +43,7 @@ impl Repository {
         let device = root.dir_metadata()?.dev();
         let mut spelling = WindowsSpelling::new();
         let groups = topology::Groups::from_rows(&plan.changes)?;
+        let case_leaves = case_leaf::Groups::from_rows(&plan.changes)?;
         for (position, (path, step)) in plan.changes.iter().enumerate() {
             let (old, new) = match *step {
                 Transition::Add { new } => (None, Some(new)),
@@ -56,6 +59,13 @@ impl Repository {
                     io::ErrorKind::Unsupported,
                     "Windows writable checkout only supports ordinary regular files",
                 ));
+            }
+            if case_leaves.skip(position) {
+                continue;
+            }
+            if let Some(group) = case_leaves.at(position) {
+                group.check_parent(&root, device, &mut spelling)?;
+                continue;
             }
             // Check the anchor even after a cut when its old shape has moved.
             // The exact inventory of an existing directory shape is checked
@@ -156,11 +166,33 @@ impl Repository {
         let dev = scratch.dir_metadata()?.dev();
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         let expansions = topology::Groups::from_rows(&plan.changes)?;
+        #[cfg(windows)]
+        let case_leaves = case_leaf::Groups::from_rows(&plan.changes)?;
+        #[cfg(windows)]
+        let mut spelling = WindowsSpelling::new();
 
         // Resolve every path before moving even one old entry. Initially
         // unsupported cross-volume, aliased, or incompatible parents leave
         // files intact.
         for (i, (path, step)) in plan.changes.iter().enumerate() {
+            #[cfg(windows)]
+            {
+                if case_leaves.skip(i) {
+                    continue;
+                }
+                if let Some(group) = case_leaves.at(i) {
+                    if !pending.applying {
+                        group.prepare(self, &scratch, &mut cut)?;
+                    }
+                    let decision = group.observe(self, &root, &scratch, dev, &mut spelling)?;
+                    if decision == Forward::Conflict
+                        || (!pending.applying && decision != Forward::BackUpOld)
+                    {
+                        return Err(path_conflict(path));
+                    }
+                    continue;
+                }
+            }
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             {
                 if expansions.is_member(i) {
@@ -200,6 +232,18 @@ impl Repository {
         begin_apply(self, &pending)?;
         cut("applying", 0);
         for (i, (path, step)) in plan.changes.iter().enumerate() {
+            #[cfg(windows)]
+            {
+                if case_leaves.skip(i) {
+                    continue;
+                }
+                if let Some(group) = case_leaves.at(i) {
+                    if !group.apply(self, &root, &scratch, dev, &mut spelling, &mut cut)? {
+                        return Err(path_conflict(path));
+                    }
+                    continue;
+                }
+            }
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             {
                 if expansions.is_member(i) {
@@ -243,6 +287,20 @@ impl Repository {
             }
         }
         for (i, (path, step)) in plan.changes.iter().enumerate() {
+            #[cfg(windows)]
+            {
+                if case_leaves.skip(i) {
+                    continue;
+                }
+                if let Some(group) = case_leaves.at(i) {
+                    if group.observe(self, &root, &scratch, dev, &mut spelling)?
+                        != Forward::Verified
+                    {
+                        return Err(path_conflict(path));
+                    }
+                    continue;
+                }
+            }
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             if expansions.is_member(i) {
                 continue;
@@ -669,7 +727,7 @@ fn parent_of<'a>(
 }
 
 #[cfg(windows)]
-struct WindowsSpelling {
+pub(crate) struct WindowsSpelling {
     directories:
         std::collections::HashMap<(u64, u64), std::collections::HashSet<std::ffi::OsString>>,
     remaining: usize,
@@ -677,7 +735,7 @@ struct WindowsSpelling {
 
 #[cfg(windows)]
 impl WindowsSpelling {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             directories: std::collections::HashMap::new(),
             remaining: 1_000_000,
@@ -2530,6 +2588,154 @@ mod windows_tests {
         })
         .unwrap();
         panic!("Windows checkout cut boundary not reached");
+    }
+
+    fn case_fixture(root: &Path) -> (Repository, BranchName, ObjectId, ObjectId) {
+        let repo = Repository::initialize(root).unwrap();
+        let main = "main".parse().unwrap();
+        let target = "retitled".parse().unwrap();
+        fs::create_dir(root.join("docs")).unwrap();
+        fs::write(root.join("docs/Guide.md"), b"original article").unwrap();
+        fs::write(root.join("docs/untracked"), b"private neighbor").unwrap();
+        repo.stage_files(vec!["docs/Guide.md".parse().unwrap()])
+            .unwrap();
+        let old = repo
+            .commit_staged(&main, who(), b"old spelling".to_vec())
+            .unwrap();
+        let pool = repo.pool();
+        let new_bytes: &[u8] = b"revised article";
+        let body = pool.put_blob(new_bytes, new_bytes.len() as u64).unwrap();
+        let docs = pool
+            .put_metadata(&MetadataObject::Tree(vec![TreeEntry {
+                name: b"guide.md".to_vec(),
+                mode: Mode::File,
+                child: body,
+            }]))
+            .unwrap();
+        let tree = pool
+            .put_metadata(&MetadataObject::Tree(vec![TreeEntry {
+                name: b"docs".to_vec(),
+                mode: Mode::Directory,
+                child: docs,
+            }]))
+            .unwrap();
+        let new = pool
+            .put_metadata(&MetadataObject::Commit(Commit {
+                git_witness: None,
+                root: tree,
+                parents: vec![old],
+                author: who(),
+                committer: who(),
+                message: b"new spelling".to_vec(),
+            }))
+            .unwrap();
+        repo.compare_and_set_branch(&target, None, new).unwrap();
+        (repo, target, old, new)
+    }
+
+    fn case_cut(root: &Path, operation: Uuid, phase: &str) {
+        let cut = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "checkout::windows_tests::native_windows_checkout_cut_child",
+            ])
+            .env("RAVEL_WINDOWS_SWITCH_CUT_ROOT", root)
+            .env("RAVEL_WINDOWS_SWITCH_CUT_OP", operation.to_string())
+            .env("RAVEL_WINDOWS_SWITCH_CUT_PHASE", phase)
+            .output()
+            .unwrap();
+        assert_eq!(cut.status.code(), Some(89), "{phase}: {cut:?}");
+    }
+
+    fn check_physical_spelling(root: &Path, expected: &str) {
+        let mut observed: Vec<_> = fs::read_dir(root.join("docs"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        observed.sort_unstable();
+        assert_eq!(observed, [expected, "untracked"]);
+    }
+
+    #[test]
+    fn windows_case_leaf_switch_binds_the_two_physical_names_and_recovers() {
+        for phase in [
+            "stage-durable",
+            "applying",
+            "case-leaf-backup",
+            "case-leaf-install",
+            "before-commit",
+            "after-commit",
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            let (repo, other, old, new) = case_fixture(root);
+            let main: BranchName = "main".parse().unwrap();
+            for (before, target, spelling, contents) in [
+                (&main, &other, "guide.md", b"revised article".as_slice()),
+                (&other, &main, "Guide.md", b"original article".as_slice()),
+            ] {
+                let operation = repo.record_switch_intent(target).unwrap();
+                case_cut(root, operation, phase);
+                let fresh = Repository::open(root).unwrap();
+                if phase != "after-commit" {
+                    assert_eq!(&fresh.current_branch().unwrap(), before);
+                    assert_eq!(
+                        fresh.verify(true).unwrap().pending_worktree,
+                        Some(operation)
+                    );
+                }
+                fresh.apply_pending_switch(operation).unwrap();
+                assert_eq!(&fresh.current_branch().unwrap(), target);
+                assert_eq!(fresh.read_branch(&main).unwrap(), Some(old));
+                assert_eq!(fresh.read_branch(&other).unwrap(), Some(new));
+                assert!(fresh.workspace_status(false).unwrap().is_empty());
+                assert!(fresh.pending_switch().unwrap().is_none());
+                assert!(!root.join(format!(".ravel/switch-{operation}")).exists());
+                check_physical_spelling(root, spelling);
+                assert_eq!(
+                    fs::read(root.join("docs").join(spelling)).unwrap(),
+                    contents
+                );
+                assert_eq!(
+                    fs::read(root.join("docs/untracked")).unwrap(),
+                    b"private neighbor"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn windows_case_leaf_resume_does_not_replace_an_unknown_alias() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let (repo, target, _, _) = case_fixture(root);
+        let work = root.join("docs/Guide.md");
+        fs::write(&work, b"dirty original").unwrap();
+        assert!(repo.record_switch_intent(&target).is_err());
+        assert_eq!(fs::read(&work).unwrap(), b"dirty original");
+        assert!(repo.pending_switch().unwrap().is_none());
+        fs::write(&work, b"original article").unwrap();
+        let mut permissions = fs::metadata(&work).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&work, permissions.clone()).unwrap();
+        assert!(repo.record_switch_intent(&target).is_err());
+        permissions.set_readonly(false);
+        fs::set_permissions(&work, permissions).unwrap();
+        let operation = repo.record_switch_intent(&target).unwrap();
+        case_cut(root, operation, "case-leaf-backup");
+        let foreign = root.join("docs/Guide.MD");
+        fs::write(&foreign, b"keep this unplanned entry").unwrap();
+        let fresh = Repository::open(root).unwrap();
+        assert!(fresh.apply_pending_switch(operation).is_err());
+        assert_eq!(fs::read(&foreign).unwrap(), b"keep this unplanned entry");
+        assert_eq!(fresh.current_branch().unwrap().as_str(), "main");
+        assert_eq!(
+            fresh.verify(true).unwrap().pending_worktree,
+            Some(operation)
+        );
+        fs::remove_file(&foreign).unwrap();
+        fresh.apply_pending_switch(operation).unwrap();
+        check_physical_spelling(root, "guide.md");
     }
 
     #[test]

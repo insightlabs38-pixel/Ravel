@@ -74,7 +74,7 @@ pub(crate) fn checkout_between(
         old,
         new,
         cfg!(any(target_os = "linux", target_os = "macos", windows)),
-        cfg!(target_os = "linux"),
+        cfg!(any(target_os = "linux", windows)),
         cfg!(any(target_os = "linux", target_os = "macos")),
     )
 }
@@ -88,8 +88,8 @@ fn between_inner(
 ) -> io::Result<Vec<(RepoPath, Transition)>> {
     // A case-only leaf move can be two independent journal endpoints, but
     // never permit two aliases in either immutable tree. The checkout still
-    // verifies every actual endpoint before applying; a case-folding mount
-    // sees the destination present and refuses the whole operation.
+    // verifies every actual endpoint before applying. Linux observes the
+    // two names independently; Windows binds the exact case pair together.
     let parent = |name: &str| name.rsplit_once('/').map_or("", |(parent, _)| parent).len();
     let mut aliases = std::collections::BTreeSet::new();
     let mut folded: BTreeMap<String, &str> = BTreeMap::new();
@@ -122,6 +122,7 @@ fn between_inner(
                         && old.contains_key(first) == after.is_some()
                         && new.contains_key(first) == before.is_some()
                         && first[..parent(first)] == spelling[..parent(spelling)]
+                        && (!cfg!(windows) || first.eq_ignore_ascii_case(spelling))
                         && [first, spelling].iter().all(|leaf| {
                             let prefix = format!("{leaf}/");
                             [old, new].iter().all(|files| {

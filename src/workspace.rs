@@ -7,6 +7,8 @@ use crate::{
     repository::{Repository, database, sql_error},
 };
 use crate::{path::RepoPath, transition::Transition};
+#[cfg(windows)]
+use cap_fs_ext::MetadataExt;
 use cap_std::{ambient_authority, fs::Dir};
 use rusqlite::{Connection, TransactionBehavior};
 use std::io;
@@ -203,9 +205,25 @@ impl Repository {
         let root = Dir::open_ambient_dir(&self.info().root, ambient_authority())?;
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         let expansions = crate::checkout::topology::Groups::from_rows(changes)?;
+        #[cfg(windows)]
+        let case_leaves = crate::checkout::case_leaf::Groups::from_rows(changes)?;
+        #[cfg(windows)]
+        let device = root.dir_metadata()?.dev();
+        #[cfg(windows)]
+        let mut spelling = crate::checkout::WindowsSpelling::new();
         for (position, (path, step)) in changes.iter().enumerate() {
             #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
             let _ = position;
+            #[cfg(windows)]
+            {
+                if case_leaves.skip(position) {
+                    continue;
+                }
+                if let Some(group) = case_leaves.at(position) {
+                    group.preflight(self, &root, device, &mut spelling)?;
+                    continue;
+                }
+            }
             match step {
                 Transition::Add { new } => {
                     self.pool().verify_blob(new.1)?;
