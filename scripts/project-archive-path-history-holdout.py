@@ -11,11 +11,13 @@ import tempfile
 binary, ravel_source, qoi_source = (Path(p).resolve(strict=True) for p in sys.argv[1:4])
 ravel_commit, qoi_commit = sys.argv[4:6]
 options = set(sys.argv[6:])
-assert options <= {"--compact", "--mounted", "--seekable-research"}, "optional arguments: --compact, --mounted, --seekable-research"
+assert options <= {"--compact", "--mounted", "--seekable-research", "--family-frame-research"}, "optional arguments: --compact, --mounted, --seekable-research, --family-frame-research"
 archive_flags = ["--compact"] if "--compact" in options else []
 mounted = "--mounted" in options
 
 seekable_research = "--seekable-research" in options
+family_frame_research = "--family-frame-research" in options
+assert not family_frame_research or (mounted and not archive_flags and not seekable_research)
 assert not seekable_research or (mounted and not archive_flags), "seekable research needs a raw mounted archive"
 
 paths = ("Cargo.toml", "src/project_exchange.rs", "scripts/portable_demo.py")
@@ -77,6 +79,10 @@ with tempfile.TemporaryDirectory(prefix="ravel-archive-real-paths-") as temp:
     assert ("decoded_compact_bytes" in proof) == bool(archive_flags)
     assert sorted(str(p.relative_to(result)) for p in result.rglob("*") if p.is_file()) == sorted(expected_pins)
     assert all((result / path).read_bytes() == source for path, source in expected.items())
+    if family_frame_research:
+        from ravel_path_family_frames import measure
+        print(json.dumps(measure(archive, expected), sort_keys=True))
+        raise SystemExit(0)
     if seekable_research:
         # Optional research dependency; ordinary archive qualification stays
         # dependency-free apart from the existing native Ravel/Git tools.

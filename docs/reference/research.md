@@ -27,6 +27,16 @@ A fixed seekable archive geometry lowered narrow decoded work but
 significantly expanded full real histories; the normal format was kept.
 [Seekable geometry control](../internal/development/planning/research/exchange/PROJECT_ARCHIVE_SEEKABLE_GEOMETRY.md).
 
+A follow-up [path-family prototype](../internal/development/planning/research/exchange/PROJECT_ARCHIVE_PATH_FAMILIES.md)
+grouped related histories before framing and loaded exact record index
+pages for the selected paths. On the independent ripgrep and zlib-ng
+fixture it stored 15.30 MB versus 37.45 MB for the native compact backup.
+Four files needed 2.76 MB of encoded input; an independent reader also
+reconstructed the complete native archive byte-for-byte and passed the
+native full checker. This is a layout experiment, not a format supported
+by the CLI. The saved results count bytes, not duration, peak RAM or
+unverified regions outside the selected paths.
+
 The [evidence archive](../internal/development/planning/research/) includes
 reproducers and controls where they exist. Re-run the harness on the exact
 source, provider, and workload you intend to compare. Loopback transfer
