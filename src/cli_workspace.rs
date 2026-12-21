@@ -19,8 +19,19 @@ pub(super) enum WorkspaceCommand {
     },
     /// Make a named workspace view the active one.
     Open { name: String },
-    /// Show a workspace view's pins and each bound component's local changes.
-    Status { name: Option<String> },
+    /// Show workspace pins and local changes, optionally under literal mounted paths.
+    Status {
+        name: Option<String>,
+        /// Inspect this literal Project mount or path prefix. Can be repeated.
+        #[arg(long = "path")]
+        paths: Vec<ravel::path::RepoPath>,
+        /// Read literal mounted paths, one UTF-8 path per line, or - for stdin.
+        #[arg(long, conflicts_with = "paths")]
+        paths_from: Option<PathBuf>,
+        /// Bound path manifest input bytes (default: 1 MiB).
+        #[arg(long, requires = "paths_from")]
+        paths_byte_budget: Option<u64>,
+    },
     /// Compare the published Snapshots pinned by two workspace names.
     Compare {
         from: String,
@@ -434,20 +445,51 @@ pub(super) fn run(
                 Ok(())
             }
         }
-        WorkspaceCommand::Status { name } => {
+        WorkspaceCommand::Status {
+            name,
+            paths,
+            paths_from,
+            paths_byte_budget,
+        } => {
             let v = p.workspace(name.as_deref())?;
-            let status = p.workspace_view_status(&v)?;
+            let scoped = if let Some(input) = paths_from {
+                Some(p.workspace_view_status_manifest(
+                    &v,
+                    crate::open_literal_manifest(input)?,
+                    paths_byte_budget.unwrap_or(1 << 20),
+                )?)
+            } else if paths.is_empty() {
+                None
+            } else {
+                Some(p.workspace_view_status_under(&v, paths)?)
+            };
+            let (status, selected) = if let Some(scoped) = scoped {
+                (scoped.components, Some(scoped.selected_prefixes))
+            } else {
+                (p.workspace_view_status(&v)?, None)
+            };
             if cli.json {
-                writeln!(
-                    out,
-                    "{}",
-                    json!({"schema":1,"workspace":row(&v),"components":status})
-                )
+                let mut report = json!({"schema":1,"workspace":row(&v),"components":status});
+                if let Some(selected) = selected {
+                    report["selected_prefixes"] = json!(selected);
+                }
+                writeln!(out, "{report}")
             } else {
                 one(cli, out, &v)?;
+                if let Some(selected) = selected {
+                    writeln!(out, "Inspecting {selected} literal mounted prefixes only.")?;
+                }
                 for r in status {
                     if r.pinned_only {
                         writeln!(out, "{}: pinned {}; not checked out", r.name, r.pinned)?;
+                        continue;
+                    }
+                    if let Some(problem) = &r.issue {
+                        writeln!(
+                            out,
+                            "{}: unavailable; pinned {} ({problem})",
+                            r.name, r.pinned
+                        )?;
                         continue;
                     }
                     writeln!(

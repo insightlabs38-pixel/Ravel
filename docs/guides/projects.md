@@ -258,6 +258,25 @@ neither tip in the other's ancestry. It does not infer the direction
 for an unprovisioned component or an unreadable history. Dirty path
 status remains separate from the direction of committed history.
 
+To inspect only the work staged or edited under particular mounts, pass
+literal mounted paths rather than querying every component:
+
+```sh
+ravel --at review project workspace status edit-app \
+  --path apps/app/src --path apps/app/tests
+ravel --at review project workspace status edit-app --paths-from review-paths.txt
+```
+
+A prefix can select a whole mount or a subtree. The byte-bounded manifest
+accepts one UTF-8 path per line and can also read standard input with
+`--paths-from -`. The result reports local staged and working state only
+within those scopes. It uses the independent checkout when one is
+registered, keeps omitted writable components pinned-only, and does not
+open unrelated owners. A selected owner that cannot be inspected is
+reported as unavailable, not clean. The [Ravel and QOI holdout](../internal/development/planning/research/project/WIDE_WORKSPACE_SCOPED_STATUS_RAVEL_QOI.json)
+matched standalone status across 2,200 scoped prefixes while the other
+modified component was offline.
+
 ### Carry committed workspace edits onto a newer Project Snapshot
 
 To see the exact pins before creating an intent, add `--plan` to the

@@ -107,7 +107,15 @@ impl Repository {
         &self,
         untracked: bool,
     ) -> io::Result<(Option<ObjectId>, Vec<PathStatus>)> {
-        self.status_at(None, untracked, false, None)
+        self.observe_workspace_scope(untracked, None)
+    }
+
+    pub(crate) fn observe_workspace_scope(
+        &self,
+        untracked: bool,
+        scope: Option<&PathScope>,
+    ) -> io::Result<(Option<ObjectId>, Vec<PathStatus>)> {
+        self.status_at(None, untracked, false, scope)
     }
 
     fn status_at(

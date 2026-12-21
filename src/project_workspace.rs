@@ -3,6 +3,7 @@
 use crate::{
     materialize::VerifiedExport,
     object::ObjectId,
+    path::{PathScope, RepoPath},
     project::{Project, bindings},
     project_manifest::Component,
     repository::{Repository, sql_error},
@@ -59,6 +60,12 @@ pub struct WorkspaceComponent {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub pinned_only: bool,
 }
+#[derive(Debug, Serialize)]
+pub struct ScopedWorkspaceStatus {
+    pub selected_prefixes: usize,
+    pub components: Vec<WorkspaceComponent>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct ProjectMaterialization {
     pub snapshot: String,
@@ -312,6 +319,46 @@ impl Project {
         &self,
         view: &WorkspaceView,
     ) -> io::Result<Vec<WorkspaceComponent>> {
+        self.workspace_view_status_at(view, None)
+    }
+
+    /// Observe only the working and staged state under these literal mounted paths.
+    pub fn workspace_view_status_under(
+        &self,
+        view: &WorkspaceView,
+        paths: &[RepoPath],
+    ) -> io::Result<ScopedWorkspaceStatus> {
+        let scope = PathScope::new(paths, "workspace status needs 1–32 literal selected paths")?;
+        self.scoped_workspace_status(view, &scope)
+    }
+
+    /// Bound and normalize a bulk list before opening any selected owner.
+    pub fn workspace_view_status_manifest(
+        &self,
+        view: &WorkspaceView,
+        input: impl io::BufRead,
+        path_byte_budget: u64,
+    ) -> io::Result<ScopedWorkspaceStatus> {
+        let scope = PathScope::from_manifest(input, path_byte_budget)?;
+        self.scoped_workspace_status(view, &scope)
+    }
+
+    fn scoped_workspace_status(
+        &self,
+        view: &WorkspaceView,
+        scope: &PathScope,
+    ) -> io::Result<ScopedWorkspaceStatus> {
+        Ok(ScopedWorkspaceStatus {
+            selected_prefixes: scope.roots().len(),
+            components: self.workspace_view_status_at(view, Some(scope))?,
+        })
+    }
+
+    fn workspace_view_status_at(
+        &self,
+        view: &WorkspaceView,
+        scope: Option<&PathScope>,
+    ) -> io::Result<Vec<WorkspaceComponent>> {
         let snapshot = self.resolve_snapshot(&SnapshotSelector::Id(view.snapshot))?;
         let root =
             crate::project_writable_workspace::registered_root(&self.connection()?, view.id)?;
@@ -322,17 +369,18 @@ impl Project {
                 )
             })
             .transpose()?;
-        self.workspace_status_with(&snapshot, physical.as_ref())
+        self.workspace_status_with(&snapshot, physical.as_ref(), scope)
     }
 
     pub fn workspace_status(&self, snapshot: &Snapshot) -> io::Result<Vec<WorkspaceComponent>> {
-        self.workspace_status_with(snapshot, None)
+        self.workspace_status_with(snapshot, None, None)
     }
 
     fn workspace_status_with(
         &self,
         snapshot: &Snapshot,
         physical: Option<&crate::project_writable_workspace::WritableBindings>,
+        scope: Option<&PathScope>,
     ) -> io::Result<Vec<WorkspaceComponent>> {
         let manifest = self.snapshot_manifest(snapshot.manifest)?.manifest;
         let local = bindings(&self.connection()?)?;
@@ -343,6 +391,25 @@ impl Project {
                 .iter()
                 .find(|c| c.id == pin.component)
                 .ok_or_else(|| invalid("missing Snapshot component"))?;
+            let relative = if let Some(scope) = scope.filter(|s| !s.contains(&c.mount)) {
+                let prefix = format!("{}/", c.mount);
+                let selected = scope
+                    .descendants(&c.mount)
+                    .map(|path| {
+                        path.as_str()
+                            .strip_prefix(&prefix)
+                            .ok_or_else(|| invalid("mounted status path lost its exact owner"))?
+                            .parse::<RepoPath>()
+                            .map_err(io::Error::other)
+                    })
+                    .collect::<io::Result<Vec<_>>>()?;
+                if selected.is_empty() {
+                    continue;
+                }
+                Some(PathScope::normalize(selected))
+            } else {
+                None
+            };
             let mut row = WorkspaceComponent {
                 name: c.name.clone(),
                 mount: c.mount.clone(),
@@ -367,7 +434,7 @@ impl Project {
                 } else {
                     bound_repository(&local, pin.component, pin.repository)?
                 };
-                let (head, paths) = repo.observe_workspace(true)?;
+                let (head, paths) = repo.observe_workspace_scope(true, relative.as_ref())?;
                 row.head = head.map(|id| id.to_string());
                 row.paths = paths;
                 match repo.head_relation(pin.commit, head) {

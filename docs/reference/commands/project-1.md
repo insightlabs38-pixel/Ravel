@@ -191,7 +191,7 @@ Usage: ravel project workspace [OPTIONS] <COMMAND>
 Commands:
   create            Create a named workspace view pinned to one published Snapshot
   open              Make a named workspace view the active one
-  status            Show a workspace view's pins and each bound component's local changes
+  status            Show workspace pins and local changes, optionally under literal mounted paths
   compare           Compare the published Snapshots pinned by two workspace names
   list              List local Project workspace views in case-insensitive name order
   repin             Move a workspace view to another published Snapshot under an exact guard
@@ -250,7 +250,7 @@ Options:
 ## `ravel project workspace status`
 
 ```text
-Show a workspace view's pins and each bound component's local changes
+Show workspace pins and local changes, optionally under literal mounted paths
 
 Usage: ravel project workspace status [OPTIONS] [NAME]
 
@@ -258,9 +258,18 @@ Arguments:
   [NAME]  
 
 Options:
-      --at <AT>  Directory from which to resolve repository and project context
-      --json     Emit versioned JSON instead of human-readable output
-  -h, --help     Print help
+      --at <AT>
+          Directory from which to resolve repository and project context
+      --path <PATHS>
+          Inspect this literal Project mount or path prefix. Can be repeated
+      --json
+          Emit versioned JSON instead of human-readable output
+      --paths-from <PATHS_FROM>
+          Read literal mounted paths, one UTF-8 path per line, or - for stdin
+      --paths-byte-budget <PATHS_BYTE_BUDGET>
+          Bound path manifest input bytes (default: 1 MiB)
+  -h, --help
+          Print help
 ```
 
 
