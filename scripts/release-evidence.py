@@ -76,11 +76,18 @@ def honor_final_freeze(not_before, version):
     before_cutoff()
 
 
+def require_after_final_freeze():
+    floor = datetime.datetime(2026, 12, 21, 17, 30, tzinfo=datetime.timezone.utc)
+    require(datetime.datetime.now(datetime.timezone.utc) >= floor,
+            "v0.2.0 publication must wait for the exact final freeze")
+
+
 def select():
     before_cutoff()
     require(os.environ["GITHUB_REF"] == "refs/heads/main", "request must run from public main")
     package_run = ""
     not_before = None
+    rehearsal = False
     if os.environ["GITHUB_EVENT_NAME"] == "push":
         req = json.loads(Path(".github/ravel-release-request.json").read_text())
         require({"version", "revision"} <= set(req) <= {"version", "revision", "package_run", "not_before"},
@@ -92,6 +99,11 @@ def select():
     else:
         version, revision = checked_identity(os.environ["REQUEST_VERSION"], os.environ["REQUEST_REVISION"])
         package_run = os.environ.get("REQUEST_PACKAGE_RUN", "")
+        flag = os.environ.get("REQUEST_REHEARSAL") or "false"
+        require(flag in ("true", "false"), "invalid release rehearsal selector")
+        rehearsal = flag == "true"
+        require(not rehearsal or (version == "v0.2.0" and not package_run),
+                "a rehearsal must build all v0.2.0 profiles from fresh exact source")
     command("git", "merge-base", "--is-ancestor", revision, os.environ["GITHUB_SHA"])
     require(command("git", "rev-parse", f"{revision}^{{commit}}") == revision, "selected source is not the exact Commit")
     check_source_version(version, revision)
@@ -107,8 +119,11 @@ def select():
                 run["head_repository"]["full_name"].casefold() == repo.casefold(),
                 "artifact donor is not the exact completed trusted release workflow")
     honor_final_freeze(not_before, version)
+    if version == "v0.2.0" and not rehearsal:
+        require_after_final_freeze()
     with Path(os.environ["GITHUB_OUTPUT"]).open("a") as outputs:
-        outputs.write(f"version={version}\nrevision={revision}\npackage_run={package_run}\n")
+        outputs.write(f"version={version}\nrevision={revision}\npackage_run={package_run}\n"
+                      f"rehearsal={str(rehearsal).lower()}\n")
 
 
 def sha256(path):
@@ -317,14 +332,7 @@ def validate_assets(repo, release, expected, allow_missing=False):
     return sorted(set(expected) - set(uploaded))
 
 
-def publish(directory):
-    before_cutoff()
-    require(os.environ["GITHUB_REF"] == "refs/heads/main", "publication requires main")
-    version, revision = checked_identity(os.environ["RELEASE_VERSION"], os.environ["SOURCE_REVISION"])
-    repo = os.environ["GITHUB_REPOSITORY"]
-    require(repo == "insightlabs38-pixel/Ravel", "publication targets the wrong repository")
-    command("git", "merge-base", "--is-ancestor", revision, os.environ["GITHUB_SHA"])
-    check_source_version(version, revision)
+def checked_package_set(directory, version, revision):
     assets = {}
     proof = {}
     for name in PROFILES:
@@ -338,6 +346,36 @@ def publish(directory):
     require(REQUIRED in proof, "the qualified fallback package is missing")
     if version == "v0.2.0":
         require(set(proof) == set(PROFILES), "v0.2.0 requires all six qualified package profiles")
+    return proof, assets
+
+
+def rehearse(directory):
+    before_cutoff()
+    require(os.environ.get("RELEASE_REHEARSAL") == "true"
+            and os.environ["GITHUB_REF"] == "refs/heads/main"
+            and os.environ["GITHUB_REPOSITORY"] == "insightlabs38-pixel/Ravel",
+            "rehearsal must use the read-only route on main")
+    version, revision = checked_identity(os.environ["RELEASE_VERSION"], os.environ["SOURCE_REVISION"])
+    require(version == "v0.2.0", "rehearsal expects the final version identity")
+    check_source_version(version, revision)
+    proof, _ = checked_package_set(directory, version, revision)
+    print(json.dumps({"rehearsal": True, "revision": revision, "version": version,
+                      "profiles": proof, "published": False}, sort_keys=True))
+
+
+def publish(directory):
+    before_cutoff()
+    require(os.environ["GITHUB_REF"] == "refs/heads/main", "publication requires main")
+    version, revision = checked_identity(os.environ["RELEASE_VERSION"], os.environ["SOURCE_REVISION"])
+    require(os.environ.get("RELEASE_REHEARSAL") == "false",
+            "a release rehearsal cannot publish or create a tag")
+    if version == "v0.2.0":
+        require_after_final_freeze()
+    repo = os.environ["GITHUB_REPOSITORY"]
+    require(repo == "insightlabs38-pixel/Ravel", "publication targets the wrong repository")
+    command("git", "merge-base", "--is-ancestor", revision, os.environ["GITHUB_SHA"])
+    check_source_version(version, revision)
+    proof, assets = checked_package_set(directory, version, revision)
     manifest = directory / "release-manifest.json"
     manifest.write_text(json.dumps({"schema": 1, "revision": revision, "version": version,
                                      "github_actions_run": os.environ.get("PACKAGE_RUN") or os.environ["GITHUB_RUN_ID"],
@@ -585,6 +623,8 @@ if __name__ == "__main__":
         inspect(Path(sys.argv[2]))
     elif operation == "publish":
         publish(Path(sys.argv[2]))
+    elif operation == "rehearse":
+        rehearse(Path(sys.argv[2]))
     elif operation == "final-receipt":
         record_final_qualification()
     else:

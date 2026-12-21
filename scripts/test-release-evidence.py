@@ -84,6 +84,44 @@ class ReleaseProtocol(unittest.TestCase):
             self.assertFalse((Path(path)/"outputs").exists())
 
 
+    def test_rehearsal_is_selected_without_the_final_freeze_guard(self):
+        with tempfile.TemporaryDirectory() as path, patch.object(release, "before_cutoff"), \
+             patch.object(release, "check_source_version"), \
+             patch.object(release, "require_after_final_freeze") as freeze, \
+             patch.object(release, "command", side_effect=["", REVISION]), \
+             patch.dict(os.environ, {
+                 "GITHUB_REF":"refs/heads/main", "GITHUB_EVENT_NAME":"workflow_dispatch",
+                 "GITHUB_SHA":REVISION, "REQUEST_VERSION":"v0.2.0",
+                 "REQUEST_REVISION":REVISION, "REQUEST_REHEARSAL":"true",
+                 "REQUEST_PACKAGE_RUN":"", "GITHUB_OUTPUT":str(Path(path) / "outputs")}):
+            release.select()
+            self.assertIn("rehearsal=true", (Path(path) / "outputs").read_text())
+            freeze.assert_not_called()
+
+    def test_rehearsal_can_never_use_the_publication_entry_point(self):
+        with patch.object(release, "before_cutoff"), patch.object(release, "command") as api, \
+             patch.dict(os.environ, {"GITHUB_REF":"refs/heads/main", "SOURCE_REVISION":REVISION,
+                                     "RELEASE_VERSION":"v0.2.0", "RELEASE_REHEARSAL":"true"}):
+            with self.assertRaisesRegex(ValueError, "cannot publish or create a tag"):
+                release.publish(Path("unused"))
+            api.assert_not_called()
+
+    def test_rehearsal_admits_six_profiles_without_tag_or_release_calls(self):
+        profiles = {name: {"name": name} for name in release.PROFILES}
+        with patch.object(release, "before_cutoff"), patch.object(release, "command") as api, \
+             patch.object(release, "check_source_version") as version, \
+             patch.object(release, "checked_package_set", return_value=(profiles, {})) as package, \
+             patch.object(release, "print", create=True) as report, \
+             patch.dict(os.environ, {"GITHUB_REF":"refs/heads/main", "GITHUB_REPOSITORY":REPO,
+                                     "SOURCE_REVISION":REVISION, "RELEASE_VERSION":"v0.2.0",
+                                     "RELEASE_REHEARSAL":"true"}):
+            release.rehearse(Path("dist"))
+            version.assert_called_once_with("v0.2.0", REVISION)
+            package.assert_called_once_with(Path("dist"), "v0.2.0", REVISION)
+            self.assertFalse(json.loads(report.call_args.args[0])["published"])
+            api.assert_not_called()
+
+
 class PackageIdentity(unittest.TestCase):
     def assemble(self, target_dir, *, version="0.2.0", cli="ravel 0.2.0", reported="0.2.0",
                  incomplete=False, damaged=False):

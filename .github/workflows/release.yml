@@ -10,6 +10,11 @@ on:
         description: "Full SHA-256 commit already present on main"
         required: true
         type: string
+      rehearsal:
+        description: "Exercise all six packages without creating a tag or GitHub Release"
+        required: false
+        default: "false"
+        type: string
       package_run:
         description: "Optional same-repository release run supplying exact verified artifacts"
         required: false
@@ -36,6 +41,7 @@ jobs:
       revision: ${{ steps.request.outputs.revision }}
       version: ${{ steps.request.outputs.version }}
       package_run: ${{ steps.request.outputs.package_run }}
+      rehearsal: ${{ steps.request.outputs.rehearsal }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -47,6 +53,7 @@ jobs:
           REQUEST_REVISION: ${{ inputs.revision }}
           REQUEST_VERSION: ${{ inputs.version }}
           REQUEST_PACKAGE_RUN: ${{ inputs.package_run }}
+          REQUEST_REHEARSAL: ${{ inputs.rehearsal }}
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/release-evidence.py select
   package:
@@ -121,10 +128,32 @@ jobs:
           path: ${{ runner.temp }}/release-output/*
           if-no-files-found: error
           retention-days: 7
+  verify-rehearsal:
+    needs: [select, package]
+    if: needs.select.outputs.rehearsal == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    env:
+      SOURCE_REVISION: ${{ needs.select.outputs.revision }}
+      RELEASE_VERSION: ${{ needs.select.outputs.version }}
+      RELEASE_REHEARSAL: ${{ needs.select.outputs.rehearsal }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: dist
+      - run: python3 scripts/release-evidence.py rehearse dist
   publish:
     needs: [select, package]
     if: >-
       ${{ !cancelled() && needs.select.result == 'success' &&
+          needs.select.outputs.rehearsal == 'false' &&
           (needs.package.result == 'success' ||
            (needs.package.result == 'skipped' && needs.select.outputs.package_run != '')) }}
     runs-on: ubuntu-24.04
@@ -135,6 +164,7 @@ jobs:
       PACKAGE_RUN: ${{ needs.select.outputs.package_run }}
       SOURCE_REVISION: ${{ needs.select.outputs.revision }}
       RELEASE_VERSION: ${{ needs.select.outputs.version }}
+      RELEASE_REHEARSAL: ${{ needs.select.outputs.rehearsal }}
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4

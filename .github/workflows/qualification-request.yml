@@ -23,12 +23,18 @@ jobs:
           python3 - <<'PY'
           import datetime, json, os, re, pathlib, subprocess, time
           data = json.loads(pathlib.Path(".github/ravel-milestone-request.json").read_text())
-          assert {"revision", "label"} <= set(data) <= {"revision", "label", "not_before"}
+          assert {"revision", "label"} <= set(data) <= {"revision", "label", "not_before", "rehearse_release"}
           if data["revision"] == "event":
               data["revision"] = os.environ["GITHUB_SHA"]
           assert re.fullmatch("[0-9a-f]{64}", data["revision"])
           assert re.fullmatch("[a-z0-9-]{1,40}", data["label"])
           scheduled = data.pop("not_before", None)
+          rehearsal = data.pop("rehearse_release", None)
+          if rehearsal is not None:
+              assert rehearsal == "v0.2.0" and scheduled is None and data["label"] == "mock-v020"
+              now = datetime.datetime.now(datetime.timezone.utc)
+              assert datetime.datetime.fromisoformat("2026-12-21T15:00:00Z") <= now
+              assert now < datetime.datetime.fromisoformat("2026-12-21T16:01:00Z")
           if scheduled is not None:
               assert scheduled == "2026-12-21T17:30:00Z" and data["label"] == "final-v020"
               start = datetime.datetime.fromisoformat(scheduled)
@@ -42,4 +48,8 @@ jobs:
           subprocess.run(["git", "merge-base", "--is-ancestor", data["revision"], os.environ["GITHUB_SHA"]], check=True)
           subprocess.run(["gh", "workflow", "run", "milestone.yml", "--ref", ref, "--json"],
                          input=json.dumps(data), text=True, check=True)
+          if rehearsal is not None:
+              subprocess.run(["gh", "workflow", "run", "release.yml", "--ref", ref, "--json"],
+                             input=json.dumps({"revision": data["revision"], "version": rehearsal,
+                                               "rehearsal": "true"}), text=True, check=True)
           PY
