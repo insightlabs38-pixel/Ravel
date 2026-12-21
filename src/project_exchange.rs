@@ -1173,7 +1173,6 @@ impl SelectedComponent {
         (self.commit, self.tree)
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub(crate) fn path_receipt(
         self,
         materialized: crate::materialize::Materialized,

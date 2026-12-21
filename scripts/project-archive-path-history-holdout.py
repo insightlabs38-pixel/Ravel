@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check two unrelated real Git histories in a raw offline Project archive."""
+"""Check two unrelated real Git histories in an offline Project archive."""
 import hashlib
 import json
 from pathlib import Path
@@ -10,6 +10,9 @@ import tempfile
 
 binary, ravel_source, qoi_source = (Path(p).resolve(strict=True) for p in sys.argv[1:4])
 ravel_commit, qoi_commit = sys.argv[4:6]
+archive_flags = sys.argv[6:]
+assert archive_flags in ([], ["--compact"]), "optional argument: --compact"
+
 paths = ("Cargo.toml", "src/project_exchange.rs", "scripts/portable_demo.py")
 
 
@@ -34,7 +37,7 @@ with tempfile.TemporaryDirectory(prefix="ravel-archive-real-paths-") as temp:
         ravel(project, "project", "component", "add", name, "--repo", root / name, "--mount", name)
     snap = ravel(project, "project", "snapshot", "create")["snapshot"]["id"]
     archive = root / "saved"
-    archived = ravel(project, "project", "bundle-refs", "--into", archive)["exchange"]
+    archived = ravel(project, "project", "bundle-refs", "--into", archive, *archive_flags)["exchange"]
     for created in ("engine", "image", "project"):
         shutil.rmtree(root / created)
     result = root / "out"
@@ -51,6 +54,7 @@ with tempfile.TemporaryDirectory(prefix="ravel-archive-real-paths-") as temp:
         for path in paths
     }
     assert proof["selection"]["snapshot"] == snap and not proof["full_archive_verified"]
+    assert ("decoded_compact_bytes" in proof) == bool(archive_flags)
     assert sorted(str(p.relative_to(result)) for p in result.rglob("*") if p.is_file()) == sorted(paths)
     assert all((result / path).read_bytes() == source for path, source in expected.items())
     print(json.dumps({
@@ -61,6 +65,8 @@ with tempfile.TemporaryDirectory(prefix="ravel-archive-real-paths-") as temp:
         "snapshot": snap,
         "scanned_record_headers": proof["scanned_records"],
         "verified_selected_bytes": proof["verified_payload_bytes"],
+        "decoded_compact_bytes": proof.get("decoded_compact_bytes"),
+
         "files": {path: hashlib.sha256(content).hexdigest() for path, content in expected.items()},
         "all_files_exact_and_original_project_copies_removed": True,
     }, sort_keys=True))

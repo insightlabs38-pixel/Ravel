@@ -431,16 +431,47 @@ pub(crate) fn materialize_private_paths(
     tree_reader: impl FnMut(ObjectId) -> io::Result<MetadataObject>,
     blob_writer: impl FnMut(ObjectId, &mut fs::File) -> io::Result<()>,
 ) -> io::Result<Materialized> {
+    private_path_plan(commit, tree, paths, tree_reader)?.materialize(private, blob_writer)
+}
+
+pub(crate) struct PrivatePathPlan {
+    commit: ObjectId,
+    manifest: Manifest,
+}
+
+pub(crate) fn private_path_plan(
+    commit: ObjectId,
+    tree: ObjectId,
+    paths: &[RepoPath],
+    tree_reader: impl FnMut(ObjectId) -> io::Result<MetadataObject>,
+) -> io::Result<PrivatePathPlan> {
     let picks = selected_paths(paths)?;
     let manifest = Manifest::collect_from(tree, Some(&picks), tree_reader)?;
-    write_materialized(
-        commit,
-        manifest,
-        private,
-        true,
-        MaterializeRoot::Private,
-        blob_writer,
-    )
+    Ok(PrivatePathPlan { commit, manifest })
+}
+
+impl PrivatePathPlan {
+    pub(crate) fn blobs(&self) -> impl Iterator<Item = ObjectId> + '_ {
+        self.manifest
+            .entries
+            .values()
+            .filter_map(|(mode, id)| (*mode != Mode::Directory).then_some(*id))
+    }
+
+    pub(crate) fn materialize(
+        self,
+        private: &Path,
+        blob_writer: impl FnMut(ObjectId, &mut fs::File) -> io::Result<()>,
+    ) -> io::Result<Materialized> {
+        write_materialized(
+            self.commit,
+            self.manifest,
+            private,
+            true,
+            MaterializeRoot::Private,
+            blob_writer,
+        )
+    }
 }
 
 pub(crate) fn materialize_private_tree(

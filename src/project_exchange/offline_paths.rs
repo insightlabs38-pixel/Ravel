@@ -1,6 +1,8 @@
-//! Recover exactly selected files from a seekable raw Project bundle.
+//! Recover exactly selected files from a raw or compact Project bundle.
 //! Framing is an index hint, never object or Snapshot authority.
 use super::*;
+
+mod compact;
 
 use crate::{
     format::MetadataObject,
@@ -23,6 +25,10 @@ pub struct ArchivePathSelection<'a> {
     pub byte_budget: Option<u64>,
     /// Bound scanned record headers, including those of earlier repositories.
     pub object_budget: Option<usize>,
+    /// Compact only: independent upper bound on decoded bytes per pass.
+    pub decode_byte_budget: Option<u64>,
+    /// Compact only: limit retained canonical metadata for planning.
+    pub metadata_budget: Option<u64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -31,6 +37,8 @@ pub struct ProjectArchivePathExport {
     pub scanned_records: usize,
     pub skipped_earlier_repository_bytes: u64,
     pub verified_payload_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decoded_compact_bytes: Option<u64>,
     pub full_archive_verified: bool,
 }
 
@@ -142,37 +150,50 @@ impl IndexedArchive {
         let (mut body, len) = self.body(id, kind)?;
         let mut bytes = vec![0; usize::try_from(len).map_err(io::Error::other)?];
         body.read_exact(&mut bytes)?;
-        let mut digest = object_hasher(kind as u8, len);
-        digest.update(&bytes);
-        if digest.finalize().as_bytes() != &id.0 {
-            return Err(invalid(
-                "selected archive metadata differs from its identity",
-            ));
-        }
-        let value = MetadataObject::decode(kind, &bytes).map_err(io::Error::other)?;
-        if value.canonical().map_err(io::Error::other)? != bytes {
-            return Err(invalid("selected archive metadata is not canonical"));
-        }
-        Ok(value)
+        decode_exact_metadata(id, kind, &bytes)
     }
 
     fn copy_blob(&mut self, id: ObjectId, out: &mut File) -> io::Result<()> {
         let (mut body, len) = self.body(id, Kind::Blob)?;
-        let mut digest = blob_hasher(len);
-        let mut remaining = len;
-        let mut buffer = vec![0u8; 64 << 10];
-        while remaining != 0 {
-            let size = remaining.min(buffer.len() as u64) as usize;
-            body.read_exact(&mut buffer[..size])?;
-            out.write_all(&buffer[..size])?;
-            digest.update(&buffer[..size]);
-            remaining -= size as u64;
-        }
-        if digest.finalize().as_bytes() != &id.0 {
-            return Err(invalid("selected archive Blob differs from its identity"));
-        }
-        Ok(())
+        copy_exact_blob(&mut body, out, id, len)
     }
+}
+
+fn decode_exact_metadata(id: ObjectId, kind: Kind, bytes: &[u8]) -> io::Result<MetadataObject> {
+    let mut digest = object_hasher(kind as u8, bytes.len() as u64);
+    digest.update(bytes);
+    if digest.finalize().as_bytes() != &id.0 {
+        return Err(invalid(
+            "selected archive metadata differs from its identity",
+        ));
+    }
+    let value = MetadataObject::decode(kind, bytes).map_err(io::Error::other)?;
+    if value.canonical().map_err(io::Error::other)? != bytes {
+        return Err(invalid("selected archive metadata is not canonical"));
+    }
+    Ok(value)
+}
+
+fn copy_exact_blob(
+    body: &mut impl Read,
+    out: &mut impl Write,
+    id: ObjectId,
+    len: u64,
+) -> io::Result<()> {
+    let mut digest = blob_hasher(len);
+    let mut remaining = len;
+    let mut buffer = vec![0u8; 64 << 10];
+    while remaining != 0 {
+        let size = remaining.min(buffer.len() as u64) as usize;
+        body.read_exact(&mut buffer[..size])?;
+        out.write_all(&buffer[..size])?;
+        digest.update(&buffer[..size]);
+        remaining -= size as u64;
+    }
+    if digest.finalize().as_bytes() != &id.0 {
+        return Err(invalid("selected archive Blob differs from its identity"));
+    }
+    Ok(())
 }
 
 fn advance(at: u64, count: u64, end: u64) -> io::Result<u64> {
@@ -198,36 +219,31 @@ pub fn export_archive_paths(
     if request.paths.is_empty() {
         return Err(invalid("select at least one exact archive path"));
     }
-    let mut file = crate::io::open_regular_nofollow(input)?;
-    let mut magic = [0; MAGIC.len()];
-    file.read_exact(&mut magic)?;
-    if magic != MAGIC && magic != REF_MAGIC {
-        return Err(invalid(
-            "selected path recovery needs a raw Project bundle; use a full restore for compact input",
-        ));
-    }
-    file.rewind()?;
-    let (selection, _) = parse_archive_prefix(&mut file, None)?;
-    if selection.project != request.project {
-        return Err(invalid(
-            "Project archive differs from the expected Project identity",
-        ));
-    }
-    let head = selection
-        .snapshots
-        .iter()
-        .find(|snapshot| snapshot.id == request.snapshot)
-        .ok_or_else(|| invalid("expected exact Snapshot is not present in the Project archive"))?;
-    let component = select_archive_component(&selection, head, request.component)?;
-    let admission = ProjectArchiveBudget {
-        payload_bytes: request.byte_budget,
+    let file = crate::io::open_regular_nofollow(input)?;
+    let count_budget = ProjectArchiveBudget {
+        payload_bytes: None,
         objects: request.object_budget,
+    }
+    .objects()?;
+    let limits =
+        bundle::compact::Limits::with_wire_budget(request.decode_byte_budget.unwrap_or(MAX_WIRE))?;
+    let mut file = match bundle::compact::Input::open(file.try_clone()?, limits)? {
+        bundle::compact::Input::Raw(file) => file,
+        bundle::compact::Input::Compact(_) => {
+            return compact::recover(file, into, request, count_budget, limits);
+        }
     };
+    if request.decode_byte_budget.is_some() || request.metadata_budget.is_some() {
+        return Err(invalid(
+            "archive decode and metadata budgets are for compact input",
+        ));
+    }
+    let (component, repositories) = path_scope(&mut file, &request)?;
     let data = RefCell::new(IndexedArchive::selected(
         file,
-        selection.roots()?.into_keys(),
+        repositories,
         component.repository,
-        admission.objects()?,
+        count_budget,
         request.byte_budget.unwrap_or(bundle::MAX_BYTES),
     )?);
     let exported = export_banked_component_paths(
@@ -243,8 +259,29 @@ pub fn export_archive_paths(
         scanned_records: indexed.scanned_records,
         skipped_earlier_repository_bytes: indexed.skipped_earlier_repository_bytes,
         verified_payload_bytes: indexed.verified_payload_bytes,
+        decoded_compact_bytes: None,
         full_archive_verified: false,
     })
+}
+
+fn path_scope(
+    input: &mut impl Read,
+    request: &ArchivePathSelection<'_>,
+) -> io::Result<(SelectedComponent, Vec<Uuid>)> {
+    let (selection, _) = parse_archive_prefix(input, None)?;
+    if selection.project != request.project {
+        return Err(invalid(
+            "Project archive differs from the expected Project identity",
+        ));
+    }
+    let head = selection
+        .snapshots
+        .iter()
+        .find(|snapshot| snapshot.id == request.snapshot)
+        .ok_or_else(|| invalid("expected exact Snapshot is not present in the Project archive"))?;
+    let component = select_archive_component(&selection, head, request.component)?;
+    let repositories = selection.roots()?.into_keys().collect();
+    Ok((component, repositories))
 }
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
@@ -287,6 +324,8 @@ mod tests {
                 paths: &["sample".parse().unwrap()],
                 byte_budget: None,
                 object_budget: None,
+                decode_byte_budget: None,
+                metadata_budget: None,
             },
         )
         .unwrap();
@@ -311,6 +350,8 @@ mod tests {
             } else {
                 b"independent sibling content"
             };
+            fs::write(root.join("copy"), sample).unwrap();
+            repo.stage_files(vec!["copy".parse().unwrap()]).unwrap();
             let head = commit(&repo, &root, sample);
             project
                 .add_component(
@@ -364,6 +405,8 @@ mod tests {
             paths: &PATH[..],
             byte_budget,
             object_budget,
+            decode_byte_budget: None,
+            metadata_budget: None,
         };
         let out = at.join("out");
         let proof =
@@ -377,7 +420,59 @@ mod tests {
         let raw_out = at.join("raw-out");
         export_archive_paths(&raw, &raw_out, request("app", first.id, exact, scans)).unwrap();
         assert_eq!(fs::read(raw_out.join("sample")).unwrap(), body);
+        let compact_output = at.join("compact-output");
+        let compact_proof = export_archive_paths(
+            &compact,
+            &compact_output,
+            request("app", first.id, exact, scans),
+        )
+        .unwrap();
+        assert_eq!(fs::read(compact_output.join("sample")).unwrap(), body);
+        assert!(compact_proof.verified_payload_bytes <= proof.verified_payload_bytes);
+        assert!(
+            compact_proof.decoded_compact_bytes.unwrap() > compact_proof.verified_payload_bytes
+        );
         let refusal = at.join("refusal");
+        let short_decode = ArchivePathSelection {
+            decode_byte_budget: Some(128),
+            ..request("app", first.id, exact, scans)
+        };
+        assert!(export_archive_paths(&compact, &refusal, short_decode).is_err());
+        let short_metadata = ArchivePathSelection {
+            metadata_budget: Some(1),
+            ..request("app", first.id, exact, scans)
+        };
+        assert!(export_archive_paths(&compact, &refusal, short_metadata).is_err());
+        let two_copies = ["sample".parse().unwrap(), "copy".parse().unwrap()];
+        assert!(
+            export_archive_paths(
+                &compact,
+                &refusal,
+                ArchivePathSelection {
+                    paths: &two_copies,
+                    ..request("app", first.id, exact, scans)
+                }
+            )
+            .is_err()
+        );
+        assert!(!refusal.exists());
+        let two = export_archive_paths(
+            &compact,
+            &refusal,
+            ArchivePathSelection {
+                paths: &two_copies,
+                ..request("app", first.id, None, scans)
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            two.verified_payload_bytes,
+            compact_proof.verified_payload_bytes
+        );
+        assert_eq!(fs::read(refusal.join("copy")).unwrap(), body);
+        assert_eq!(fs::read(refusal.join("sample")).unwrap(), body);
+        fs::remove_dir_all(&refusal).unwrap();
+
         for (input, snapshot, bytes, records) in [
             (&named, ObjectId([1; 32]), exact, scans),
             (
@@ -387,7 +482,6 @@ mod tests {
                 scans,
             ),
             (&named, first.id, exact, Some(proof.scanned_records - 1)),
-            (&compact, first.id, exact, scans),
             (&raw, next.id, exact, scans),
         ] {
             assert!(

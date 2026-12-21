@@ -304,19 +304,33 @@ ravel project recover-bundle-paths BACKUP \
 ```
 
 Use independently recorded Project and Snapshot IDs. This accepts both
-raw single-Snapshot and raw named-ref archives. Named-ref archives can
+single-Snapshot and named-ref archives. Named-ref archives can
 serve an exact historical Snapshot as well as a tip. Repeat `--path` for
 more files. The result is a fresh plain directory, not a repository,
 Project installation, or dependency checkout.
 
-The receiver scans bounded record headers, seeks past bodies it does not
-need, and verifies the requested native Commit, its pinned Tree, visited
-subtrees, and every returned file before publishing. `--object-budget`
-bounds scanned headers; `--byte-budget` bounds verified bodies. The
-receipt reports `full_archive_verified: false`: an unrelated body or
-footer is intentionally not checked, and a compact archive requires the
-full restore path. Use `project check-bundle` separately to validate the
-entire backup.
+The receiver verifies the requested native Commit, its pinned Tree,
+visited subtrees and every returned file before publishing. With a raw
+archive it scans bounded record headers and seeks past unrelated bodies.
+A compact archive is a single compressed frame: the first bounded
+forward pass keeps planning metadata, and the second keeps only the
+verified distinct requested Blobs in a private temporary file. It does
+not stage a decoded archive, source repository, or sibling content.
+A compact projection can decode much more data than it verifies.
+[Zstandard's seekable format](https://github.com/facebook/zstd/blob/dev/contrib/seekable_format/zstd_seekable_compression_format.md)
+uses independent frames and a seek table. Ravel does not emit that format:
+the two-pass reader preserves existing compact backups instead of adding
+a new read-format boundary. Prefer raw archives when fast small selective
+reads matter more than archive size.
+
+`--object-budget` bounds scanned headers per pass; `--byte-budget`
+bounds selected bodies and charges repeated file copies. Compact
+inputs also accept `--decode-byte-budget` per pass and
+`--metadata-budget` for retained planning metadata. Compact receipts
+report total `decoded_compact_bytes` across the passes. The footer and
+unrelated bodies are not verified in either mode, so the receipt has
+`full_archive_verified: false`. Use `project check-bundle` to validate
+the entire backup.
 
 In the [QOI and Ravel holdout](../../research/exchange/PROJECT_ARCHIVE_PATH_RECOVERY.json),
 the original Project and both repositories were removed before recovery.
@@ -332,3 +346,9 @@ with 12,616 objects. Three ordinary paths, including a nested production
 file, all matched the pinned Git bytes after the source Project copies
 were removed. The receiver checked 169,961 body bytes. Run
 `scripts/project-archive-path-history-holdout.py` with the two exact pins.
+
+The [same real Git histories in compact form](../../research/exchange/PROJECT_COMPACT_ARCHIVE_PATH_REAL_HISTORY.json)
+occupied 15.81 MB. Both passes decoded 253.82 MB in total, but the
+receiver verified the same 169,961 selected body bytes and returned
+the same three Git digests. Re-run the full-history holdout with
+`--compact`; this is a scratch/verification tradeoff, not random access.

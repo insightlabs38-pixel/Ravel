@@ -301,9 +301,15 @@ pub(super) struct ProjectRecoverBundlePathsArgs {
     /// Bound bytes read for the selected Commit, Trees and Blobs.
     #[arg(long)]
     byte_budget: Option<u64>,
-    /// Bound record headers scanned before reaching the selected repository.
+    /// Bound record headers scanned per pass before reaching the selected repository.
     #[arg(long)]
     object_budget: Option<usize>,
+    /// Limit decoded input per compact pass (separate from selected output bytes).
+    #[arg(long)]
+    decode_byte_budget: Option<u64>,
+    /// Limit retained compact planning metadata; not total resident memory.
+    #[arg(long)]
+    metadata_budget: Option<u64>,
 }
 
 #[derive(Subcommand)]
@@ -371,7 +377,7 @@ pub(super) enum ProjectCommand {
         #[arg(long)]
         metadata_budget: Option<u64>,
     },
-    /// Recover exact files from one component without restoring an entire raw Project bundle.
+    /// Recover exact files from one component without restoring an entire Project bundle.
     RecoverBundlePaths(ProjectRecoverBundlePathsArgs),
     /// Read an offline release manifest and estimate required budgets without opening its payloads.
     InspectReleaseArchive {
@@ -887,6 +893,8 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
                 paths: &args.path,
                 byte_budget: args.byte_budget,
                 object_budget: args.object_budget,
+                decode_byte_budget: args.decode_byte_budget,
+                metadata_budget: args.metadata_budget,
             },
         )?;
         return if cli.json {
