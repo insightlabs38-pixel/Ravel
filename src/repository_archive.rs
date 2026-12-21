@@ -589,13 +589,15 @@ pub fn restore_refs_with_admission(
     into: &Path,
     budget: RepositoryArchiveBudget,
 ) -> io::Result<RepositoryArchive> {
-    restore_refs_layout(input, into, false, false, budget).map(|result| result.archive)
+    restore_refs_layout(input, into, false, CheckoutMode::None, budget).map(|result| result.archive)
 }
 
 #[derive(Debug, Serialize)]
 pub struct CheckedOutRepositoryArchive {
     pub archive: RepositoryArchive,
     pub checkout: crate::materialize::Materialized,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checked_links: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pack: Option<crate::pool::PackAttachment>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -627,18 +629,36 @@ pub fn restore_refs_checkout_with_admission(
     packed: bool,
     budget: RepositoryArchiveBudget,
 ) -> io::Result<CheckedOutRepositoryArchive> {
+    restore_refs_checkout_with_link_policy(input, into, packed, budget, false)
+}
+
+/// Permit checked native links only inside the private, fresh checkout.
+pub fn restore_refs_checkout_with_link_policy(
+    input: &Path,
+    into: &Path,
+    packed: bool,
+    budget: RepositoryArchiveBudget,
+    checked_links: bool,
+) -> io::Result<CheckedOutRepositoryArchive> {
     if !cfg!(any(target_os = "linux", target_os = "macos", windows)) {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "archive checkout requires atomic new-directory publication",
         ));
     }
-    let result = restore_refs_layout(input, into, packed, true, budget)?;
+    let mode = if checked_links {
+        CheckoutMode::CheckedLinks
+    } else {
+        CheckoutMode::Regular
+    };
+    let result = restore_refs_layout(input, into, packed, mode, budget)?;
+    let (checkout, checked_links) = result
+        .checkout
+        .ok_or_else(|| invalid("archive checkout lost its receipt"))?;
     Ok(CheckedOutRepositoryArchive {
         archive: result.archive,
-        checkout: result
-            .checkout
-            .ok_or_else(|| invalid("archive checkout lost its receipt"))?,
+        checkout,
+        checked_links,
         pack: result.pack,
         additional_packs: result.additional_packs,
         minimum_repository_schema: packed.then_some(bundle::PACKED_RESTORE_SCHEMA),
@@ -668,7 +688,7 @@ pub fn restore_refs_packed_with_admission(
             "packed restore requires atomic new-directory publication",
         ));
     }
-    let result = restore_refs_layout(input, into, true, false, budget)?;
+    let result = restore_refs_layout(input, into, true, CheckoutMode::None, budget)?;
     Ok(PackedRepositoryArchive {
         archive: result.archive,
         pack: result
@@ -679,25 +699,32 @@ pub fn restore_refs_packed_with_admission(
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CheckoutMode {
+    None,
+    Regular,
+    CheckedLinks,
+}
+
 struct RestoreLayout {
     archive: RepositoryArchive,
     pack: Option<crate::pool::PackAttachment>,
     additional_packs: Vec<crate::pool::PackAttachment>,
-    checkout: Option<crate::materialize::Materialized>,
+    checkout: Option<(crate::materialize::Materialized, Option<usize>)>,
 }
 
 fn restore_refs_layout(
     input: &Path,
     into: &Path,
     packed: bool,
-    with_checkout: bool,
+    checkout_mode: CheckoutMode,
     budget: impl Into<RepositoryArchiveBudget>,
 ) -> io::Result<RestoreLayout> {
     restore_refs_layout_with_pack_rows(
         input,
         into,
         packed,
-        with_checkout,
+        checkout_mode,
         budget.into(),
         crate::blob_pack::MAX_ROWS,
     )
@@ -707,7 +734,7 @@ fn restore_refs_layout_with_pack_rows(
     input: &Path,
     into: &Path,
     packed: bool,
-    with_checkout: bool,
+    checkout_mode: CheckoutMode,
     budget: RepositoryArchiveBudget,
     rows_per_pack: usize,
 ) -> io::Result<RestoreLayout> {
@@ -788,14 +815,17 @@ fn restore_refs_layout_with_pack_rows(
                     bundle::fence_reader(repo)?;
                 }
                 install_refs(repo, &header)?;
-                if with_checkout {
+                if checkout_mode != CheckoutMode::None {
                     let active: BranchName =
                         header.active_branch.parse().map_err(io::Error::other)?;
                     let tip = repo
                         .read_branch(&active)?
                         .ok_or_else(|| invalid("archive checkout has no active branch tip"))?;
                     bundle::restore_cut("refs-before-checkout");
-                    checkout = Some(repo.materialize_pending_archive(tip)?);
+                    checkout = Some(repo.materialize_pending_archive(
+                        tip,
+                        checkout_mode == CheckoutMode::CheckedLinks,
+                    )?);
                     bundle::restore_cut("refs-after-checkout");
                 }
                 if packed {
@@ -1196,8 +1226,13 @@ mod packed_tests {
 
             for packed in [false, true] {
                 let target = path(if packed { "packed" } else { "loose" });
-                let fail =
-                    restore_refs_layout(&path("same"), &target, packed, false, Some(exact - 1));
+                let fail = restore_refs_layout(
+                    &path("same"),
+                    &target,
+                    packed,
+                    CheckoutMode::None,
+                    Some(exact - 1),
+                );
                 assert!(
                     fail.err()
                         .unwrap()
@@ -1205,9 +1240,14 @@ mod packed_tests {
                         .contains("decoded byte budget")
                 );
                 assert!(!target.exists());
-                let accepted =
-                    restore_refs_layout(&path("same"), &target, packed, false, Some(exact))
-                        .unwrap();
+                let accepted = restore_refs_layout(
+                    &path("same"),
+                    &target,
+                    packed,
+                    CheckoutMode::None,
+                    Some(exact),
+                )
+                .unwrap();
                 assert_eq!(accepted.archive.refs, before.refs);
                 assert_eq!(accepted.archive.payload_bytes, exact);
             }
@@ -1234,14 +1274,23 @@ mod packed_tests {
             return;
         };
         let output = std::env::var_os("RAVEL_TEST_PACKED_REFS_OUTPUT").unwrap();
-        if std::env::var_os("RAVEL_TEST_CHECKOUT_REFS").is_some() {
+        if std::env::var_os("RAVEL_TEST_CHECKOUT_REFS_LINKS").is_some() {
+            restore_refs_checkout_with_link_policy(
+                Path::new(&input),
+                Path::new(&output),
+                true,
+                Default::default(),
+                true,
+            )
+            .unwrap();
+        } else if std::env::var_os("RAVEL_TEST_CHECKOUT_REFS").is_some() {
             restore_refs_checkout(Path::new(&input), Path::new(&output), true).unwrap();
         } else if std::env::var_os("RAVEL_TEST_PACKED_REFS_SPLIT").is_some() {
             restore_refs_layout_with_pack_rows(
                 Path::new(&input),
                 Path::new(&output),
                 true,
-                false,
+                CheckoutMode::None,
                 Default::default(),
                 1,
             )
@@ -1347,6 +1396,141 @@ mod packed_tests {
         assert_eq!(fresh.read_branch(&main).unwrap(), Some(base));
         assert_eq!(fresh.read_branch(&side).unwrap(), Some(tip));
         assert_eq!(fresh.tags().unwrap()[0].id, tag.id);
+        fresh.verify(true).unwrap();
+    }
+
+    #[test]
+    fn checked_archive_does_not_turn_a_dangling_link_into_a_worktree() {
+        use crate::format::{Commit, MetadataObject, Mode, TreeEntry};
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("owner");
+        fs::create_dir(&source).unwrap();
+        let repo = Repository::initialize(&source).unwrap();
+        let pool = repo.pool();
+        let target: &[u8] = b"missing-target";
+        let body = pool.put_blob(target, target.len() as u64).unwrap();
+        let tree = pool
+            .put_metadata(&MetadataObject::Tree(vec![TreeEntry {
+                name: b"retained-link".to_vec(),
+                mode: Mode::Symlink,
+                child: body,
+            }]))
+            .unwrap();
+        let who = Identity {
+            name: b"Fixture".to_vec(),
+            email: b"fixture@example.test".to_vec(),
+            seconds: 1,
+            offset_minutes: 0,
+        };
+        let commit = pool
+            .put_metadata(&MetadataObject::Commit(Commit {
+                git_witness: None,
+                root: tree,
+                parents: Vec::new(),
+                author: who.clone(),
+                committer: who,
+                message: b"retain a not-checkoutable Git-style link".to_vec(),
+            }))
+            .unwrap();
+        repo.compare_and_set_branch(&"main".parse().unwrap(), None, commit)
+            .unwrap();
+        let archive = tmp.path().join("retained.ravel");
+        repo.archive_refs(&archive).unwrap();
+        let recovered = tmp.path().join("metadata-only");
+        restore_refs(&archive, &recovered).unwrap();
+        let read = Repository::open(&recovered).unwrap();
+        assert_eq!(
+            read.read_branch(&"main".parse().unwrap()).unwrap(),
+            Some(commit)
+        );
+        read.verify(true).unwrap();
+        let no_checkout = tmp.path().join("checked-destination");
+        assert!(
+            restore_refs_checkout_with_link_policy(
+                &archive,
+                &no_checkout,
+                false,
+                Default::default(),
+                true
+            )
+            .is_err()
+        );
+        assert!(!no_checkout.exists());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn packed_checked_archive_links_survive_both_prepublication_cuts() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let owner = home.join("owner");
+        fs::create_dir(&owner).unwrap();
+        let repo = Repository::initialize(&owner).unwrap();
+        let main = "main".parse().unwrap();
+        fs::create_dir(owner.join("assets")).unwrap();
+        fs::write(owner.join("assets/item.txt"), b"checked contents").unwrap();
+        symlink("assets", owner.join("asset-dir")).unwrap();
+        symlink("assets/item.txt", owner.join("asset-file")).unwrap();
+        repo.stage_files_and_links(
+            ["asset-dir", "asset-file", "assets/item.txt"]
+                .map(|p| p.parse().unwrap())
+                .to_vec(),
+        )
+        .unwrap();
+        let author = crate::format::Identity {
+            name: b"Archive Fixture".to_vec(),
+            email: b"fixture@example.test".to_vec(),
+            seconds: 1,
+            offset_minutes: 0,
+        };
+        let commit = repo
+            .commit_staged(&main, author, b"exact portable links".to_vec())
+            .unwrap();
+        let id = repo.info().id;
+        let archive = home.join("portable.ravel");
+        repo.archive_refs(&archive).unwrap();
+        drop(repo);
+        fs::rename(&owner, home.join("owner-offline")).unwrap();
+        let into = home.join("recovered");
+        assert!(restore_refs_checkout(&archive, &into, true).is_err());
+        assert!(!into.exists());
+        for event in ["refs-after-checkout", "before-directory"] {
+            let run = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "repository_archive::packed_tests::packed_named_cut_child",
+                ])
+                .env("RAVEL_TEST_PACKED_REFS_INPUT", &archive)
+                .env("RAVEL_TEST_PACKED_REFS_OUTPUT", &into)
+                .env("RAVEL_TEST_CHECKOUT_REFS_LINKS", "1")
+                .env("RAVEL_TEST_BUNDLE_CUT", event)
+                .output()
+                .unwrap();
+            assert_eq!(run.status.code(), Some(81), "{event}: {run:?}");
+            assert!(!into.exists());
+        }
+        let receipt =
+            restore_refs_checkout_with_link_policy(&archive, &into, true, Default::default(), true)
+                .unwrap();
+        assert_eq!(receipt.checked_links, Some(2));
+        assert!(receipt.pack.is_some());
+        let fresh = Repository::open(&into).unwrap();
+        assert_eq!(fresh.info().id, id);
+        assert_eq!(fresh.read_branch(&main).unwrap(), Some(commit));
+        assert_eq!(
+            fs::read_link(into.join("asset-file")).unwrap(),
+            Path::new("assets/item.txt")
+        );
+        assert_eq!(
+            fs::read_link(into.join("asset-dir")).unwrap(),
+            Path::new("assets")
+        );
+        assert_eq!(
+            fs::read(into.join("asset-dir/item.txt")).unwrap(),
+            b"checked contents"
+        );
+        assert!(fresh.workspace_status(false).unwrap().is_empty());
         fresh.verify(true).unwrap();
     }
 }

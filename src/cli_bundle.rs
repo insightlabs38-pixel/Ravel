@@ -102,6 +102,9 @@ pub(super) enum BundleCommand {
         /// Materialize the archived active branch into the new editable repository.
         #[arg(long)]
         checkout: bool,
+        /// Preserve checked relative symbolic links in this fresh checkout.
+        #[arg(long, requires = "checkout")]
+        checkout_safe_links: bool,
         /// Independently admit this many decoded object bytes (default 2 GiB).
         #[arg(long)]
         byte_budget: Option<u64>,
@@ -238,16 +241,18 @@ pub(super) fn run(cli: &crate::Cli, command: &BundleCommand) -> io::Result<()> {
         into,
         packed,
         checkout: true,
+        checkout_safe_links,
         byte_budget,
         ref_budget,
         object_budget,
     } = command
     {
-        let receipt = ravel::repository_archive::restore_refs_checkout_with_admission(
+        let receipt = ravel::repository_archive::restore_refs_checkout_with_link_policy(
             input,
             into,
             *packed,
             archive_budget(*byte_budget, *ref_budget, *object_budget),
+            *checkout_safe_links,
         )?;
         let mut out = io::stdout().lock();
         return if cli.json {
@@ -257,7 +262,7 @@ pub(super) fn run(cli: &crate::Cli, command: &BundleCommand) -> io::Result<()> {
         } else {
             writeln!(
                 out,
-                "Repository {}: restored {} {}named refs and {} files from {}.",
+                "Repository {}: restored {} {}named refs and {} files{} from {}.",
                 receipt.archive.repository,
                 receipt.archive.refs.len(),
                 if receipt.archive.selected_refs_only {
@@ -266,6 +271,9 @@ pub(super) fn run(cli: &crate::Cli, command: &BundleCommand) -> io::Result<()> {
                     ""
                 },
                 receipt.checkout.files,
+                receipt
+                    .checked_links
+                    .map_or_else(String::new, |n| format!(" and {n} checked links")),
                 receipt.archive.active_branch
             )
         };
@@ -275,6 +283,7 @@ pub(super) fn run(cli: &crate::Cli, command: &BundleCommand) -> io::Result<()> {
         into,
         packed: true,
         checkout: false,
+        checkout_safe_links: _,
         byte_budget,
         ref_budget,
         object_budget,

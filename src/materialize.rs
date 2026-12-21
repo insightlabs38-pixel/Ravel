@@ -509,8 +509,28 @@ impl Repository {
         checked_links: bool,
     ) -> io::Result<Materialized> {
         self.require_pending_git_import()?;
+        self.materialize_private_checkout(commit, checked_links)
+            .map(|(tree, _)| tree)
+    }
+
+    pub(crate) fn materialize_pending_archive(
+        &self,
+        commit: ObjectId,
+        checked_links: bool,
+    ) -> io::Result<(Materialized, Option<usize>)> {
+        self.require_pending_bundle_restore()?;
+        self.materialize_private_checkout(commit, checked_links)
+    }
+
+    fn materialize_private_checkout(
+        &self,
+        commit: ObjectId,
+        checked_links: bool,
+    ) -> io::Result<(Materialized, Option<usize>)> {
         if !checked_links {
-            return self.materialize_unpublished_worktree(commit);
+            return self
+                .materialize_unpublished_worktree(commit)
+                .map(|tree| (tree, None));
         }
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         {
@@ -535,18 +555,13 @@ impl Repository {
                 |id, file| self.pool().copy_blob(id, file),
             )?;
             linked_export::publish_links(root, &verified)?;
-            Ok(receipt)
+            Ok((receipt, Some(verified.len())))
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "safe native link checkout is unavailable",
         ))
-    }
-
-    pub(crate) fn materialize_pending_archive(&self, commit: ObjectId) -> io::Result<Materialized> {
-        self.require_pending_bundle_restore()?;
-        self.materialize_unpublished_worktree(commit)
     }
 
     fn materialize_unpublished_worktree(&self, commit: ObjectId) -> io::Result<Materialized> {

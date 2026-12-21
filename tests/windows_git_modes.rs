@@ -430,4 +430,59 @@ fn windows_reads_and_records_checked_worktree_links_without_following_them() {
         git(&bare, &["rev-parse", "HEAD"])
     );
     git(&exported_again, &["fsck", "--full", "--strict"]);
+
+    let archive = home.join("portable-links.ravel");
+    let id = receiver.info().id;
+    let head = receiver.inspect_revision(&current).unwrap().id;
+    ravel(
+        &rebound,
+        &[
+            "bundle",
+            "write-refs",
+            "--compact",
+            "--into",
+            archive.to_str().unwrap(),
+        ],
+    );
+    drop(receiver);
+    for (from, to) in [
+        (&rebound, home.join("checked-source-offline")),
+        (&bare, home.join("original-git-offline")),
+    ] {
+        fs::rename(from, &to).unwrap();
+    }
+    let restored = home.join("fresh-archive-checkout");
+    let restore = [
+        "bundle",
+        "restore-refs",
+        archive.to_str().unwrap(),
+        "--packed",
+        "--checkout",
+        "--into",
+        restored.to_str().unwrap(),
+    ];
+    let normal = Command::new(env!("CARGO_BIN_EXE_ravel"))
+        .arg("--at")
+        .arg(home)
+        .args(restore)
+        .output()
+        .unwrap();
+    assert!(!normal.status.success() && !restored.exists(), "{normal:?}");
+    let mut restore = restore.to_vec();
+    restore.push("--checkout-safe-links");
+    let restored_receipt = ravel(home, &restore);
+    assert_eq!(restored_receipt["checked_links"], 2);
+    let native = Repository::open(&restored).unwrap();
+    assert_eq!(native.info().id, id);
+    assert_eq!(native.inspect_revision(&current).unwrap().id, head);
+    assert!(native.workspace_status(false).unwrap().is_empty());
+    assert!(native.verify(true).is_ok());
+    assert_eq!(
+        fs::read(restored.join("alias")).unwrap(),
+        b"directory content"
+    );
+    assert_eq!(
+        fs::read(restored.join("folder-alias/item.txt")).unwrap(),
+        b"directory content"
+    );
 }

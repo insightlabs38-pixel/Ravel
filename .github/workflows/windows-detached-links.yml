@@ -10,6 +10,8 @@ on:
       - 'src/native_link.rs'
       - 'src/git_exchange/direct_pin.rs'
       - 'src/materialize.rs'
+      - 'src/repository_archive.rs'
+      - 'src/cli_bundle.rs'
       - 'src/index.rs'
       - 'crates/windows-anchored-move/**'
       - 'tests/windows_git_modes.rs'
