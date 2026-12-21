@@ -122,7 +122,7 @@ fn windows_native_nested_task_directory_and_relative_executable_use_the_same_che
     write_plan(
         &repo,
         root.path(),
-        "schema=1\nname='nested'\n[[tasks]]\nname='write'\ndirectory='work/tree'\nargv=['./tools/bin/tool.exe','write']\noutputs=['work/tree/result.txt']\n",
+        "schema=1\nname='nested'\n[[tasks]]\nname='write'\ndirectory='work/tree'\nargv=['./tools/bin/tool.exe','write']\noutputs=['result.txt']\n",
     );
     let receipt = run(root.path(), true);
     let id = receipt["id"].as_str().unwrap().parse().unwrap();
@@ -134,7 +134,7 @@ fn windows_native_nested_task_directory_and_relative_executable_use_the_same_che
         .materialize_artifact(artifacts[0].1.id.parse().unwrap(), &receiver)
         .unwrap();
     assert_eq!(
-        fs::read(receiver.join("work/tree/result.txt")).unwrap(),
+        fs::read(receiver.join("result.txt")).unwrap(),
         b"candidate\r\n"
     );
     assert!(!root.path().join("work/tree/result.txt").exists());
