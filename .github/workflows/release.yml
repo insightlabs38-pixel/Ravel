@@ -10,6 +10,10 @@ on:
         description: "Full SHA-256 commit already present on main"
         required: true
         type: string
+      package_run:
+        description: "Optional same-repository release run supplying exact verified artifacts"
+        required: false
+        type: string
   push:
     branches: [main]
     paths: ['.github/ravel-release-request.json']
@@ -24,10 +28,14 @@ env:
   CARGO_PROFILE_RELEASE_DEBUG: '0'
 jobs:
   select:
+    permissions:
+      contents: read
+      actions: read
     runs-on: ubuntu-24.04
     outputs:
       revision: ${{ steps.request.outputs.revision }}
       version: ${{ steps.request.outputs.version }}
+      package_run: ${{ steps.request.outputs.package_run }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -38,9 +46,12 @@ jobs:
         env:
           REQUEST_REVISION: ${{ inputs.revision }}
           REQUEST_VERSION: ${{ inputs.version }}
+          REQUEST_PACKAGE_RUN: ${{ inputs.package_run }}
+          GH_TOKEN: ${{ github.token }}
         run: python3 scripts/release-evidence.py select
   package:
     needs: select
+    if: needs.select.outputs.package_run == ''
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 22
     continue-on-error: ${{ matrix.optional }}
@@ -112,10 +123,16 @@ jobs:
           retention-days: 7
   publish:
     needs: [select, package]
+    if: >-
+      ${{ !cancelled() && needs.select.result == 'success' &&
+          (needs.package.result == 'success' ||
+           (needs.package.result == 'skipped' && needs.select.outputs.package_run != '')) }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      actions: read
     env:
+      PACKAGE_RUN: ${{ needs.select.outputs.package_run }}
       SOURCE_REVISION: ${{ needs.select.outputs.revision }}
       RELEASE_VERSION: ${{ needs.select.outputs.version }}
       GH_TOKEN: ${{ github.token }}
@@ -125,7 +142,17 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/download-artifact@v4
+        if: env.PACKAGE_RUN == ''
         with:
+          pattern: release-*
+          merge-multiple: true
+          path: dist
+      - uses: actions/download-artifact@v4
+        if: env.PACKAGE_RUN != ''
+        with:
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          run-id: ${{ env.PACKAGE_RUN }}
           pattern: release-*
           merge-multiple: true
           path: dist

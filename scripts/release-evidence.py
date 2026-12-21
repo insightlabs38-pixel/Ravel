@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 import tarfile
+from urllib.parse import urlencode
 import zipfile
 
 PROFILES = {
@@ -47,17 +48,32 @@ def before_cutoff():
 def select():
     before_cutoff()
     require(os.environ["GITHUB_REF"] == "refs/heads/main", "request must run from public main")
+    package_run = ""
     if os.environ["GITHUB_EVENT_NAME"] == "push":
         req = json.loads(Path(".github/ravel-release-request.json").read_text())
-        require(set(req) == {"version", "revision"}, "release request fields do not match schema")
+        require({"version", "revision"} <= set(req) <= {"version", "revision", "package_run"},
+                "release request fields do not match schema")
+        package_run = req.get("package_run", "")
         selected = os.environ["GITHUB_SHA"] if req["revision"] == "event" else req["revision"]
         version, revision = checked_identity(req["version"], selected)
     else:
         version, revision = checked_identity(os.environ["REQUEST_VERSION"], os.environ["REQUEST_REVISION"])
+        package_run = os.environ.get("REQUEST_PACKAGE_RUN", "")
     command("git", "merge-base", "--is-ancestor", revision, os.environ["GITHUB_SHA"])
     require(command("git", "rev-parse", f"{revision}^{{commit}}") == revision, "selected source is not the exact Commit")
+    if package_run:
+        require(isinstance(package_run, str) and re.fullmatch(r"[1-9][0-9]{0,19}", package_run),
+                "artifact donor run ID must be a literal decimal ID")
+        repo = os.environ["GITHUB_REPOSITORY"]
+        require(repo == "insightlabs38-pixel/Ravel", "artifact donor must be in this repository")
+        run = json.loads(command("gh", "api", f"repos/{repo}/actions/runs/{package_run}"))
+        require(run["head_sha"] == revision and run["status"] == "completed" and
+                run["path"].split("@", 1)[0] == ".github/workflows/release.yml" and
+                run["event"] in ("push", "workflow_dispatch") and
+                run["head_repository"]["full_name"].casefold() == repo.casefold(),
+                "artifact donor is not the exact completed trusted release workflow")
     with Path(os.environ["GITHUB_OUTPUT"]).open("a") as outputs:
-        outputs.write(f"version={version}\nrevision={revision}\n")
+        outputs.write(f"version={version}\nrevision={revision}\npackage_run={package_run}\n")
 
 
 def sha256(path):
@@ -106,18 +122,96 @@ def inspect(directory):
                                                    encoding="utf-8")
 
 
-def find_release(repo, version):
-    # The authenticated list includes drafts; the public tag lookup is not
-    # reliable until publication. Keep a draft separate while uploading.
+def find_release(repo, version, revision):
+    # List can omit a newly created draft. Use it only for discovery of an
+    # earlier attempt; carry the exact ID in the creation API response forward.
     pages = json.loads(command("gh", "api", "--paginate", "--slurp",
                                f"repos/{repo}/releases?per_page=100"))
-    matches = [item for page in pages for item in page if item["tag_name"] == version]
+    marker = f"Exact source: `{revision}`."
+    matches = [item for page in pages for item in page
+               if item["tag_name"] == version or (
+                   item["draft"] and item["tag_name"].startswith("untagged-") and
+                   item["name"] == f"Ravel {version}" and marker in (item["body"] or ""))]
     require(len(matches) <= 1, "GitHub returned competing releases for one version")
     return matches[0] if matches else None
 
 
+def release_id(release):
+    ident = release["id"]
+    require(type(ident) is int and ident > 0, "invalid GitHub release identity")
+    return ident
+
+
+def release_by_id(repo, ident):
+    release = json.loads(command("gh", "api", f"repos/{repo}/releases/{ident}"))
+    require(release_id(release) == ident, "GitHub returned a different release identity")
+    return release
+
+
+def upload_one(repo, ident, release, path):
+    expected_url = f"https://uploads.github.com/repos/{repo}/releases/{ident}/assets"
+    require(release["upload_url"].split("{", 1)[0].casefold() == expected_url.casefold(),
+            "GitHub asset upload destination disagrees with the exact release")
+    endpoint = expected_url + "?" + urlencode({"name": path.name})
+    # Read the credential header from stdin so it is not in command errors
+    # or exposed in the process argument list.
+    upload = subprocess.run(
+        ["curl", "--fail-with-body", "--silent", "--show-error", "--max-time", "150",
+         "--request", "POST", "--header", "Content-Type: application/octet-stream",
+         "--header", "X-GitHub-Api-Version: 2022-11-28", "--header", "@-",
+         "--data-binary", "@" + str(path), endpoint],
+        input="Authorization: Bearer " + os.environ["GH_TOKEN"] + "\n",
+        capture_output=True, text=True, timeout=160,
+    )
+    require(upload.returncode == 0, f"GitHub rejected upload of {path.name}: {upload.stderr.strip()}")
+    result = json.loads(upload.stdout)
+    require(result["name"] == path.name and result["state"] == "uploaded",
+            "GitHub did not finish the requested exact asset upload")
+
+
+def reconcile_release(repo, version, revision, notes, directory, assets):
+    current = find_release(repo, version, revision)
+    if current is None:
+        # REST creation returns the exact release ID including for a draft.
+        # Do not depend on rediscovering it in the list or by a public tag.
+        current = json.loads(command(
+            "gh", "api", "--method", "POST", f"repos/{repo}/releases",
+            "-f", f"tag_name={version}", "-f", f"target_commitish={revision}",
+            "-f", f"name=Ravel {version}", "-F", f"body=@{notes}",
+            "-F", "draft=true", "-F", "prerelease=false",
+        ))
+        require(current["draft"], "GitHub did not create a private release draft")
+    ident = release_id(current)
+    if not current["draft"]:
+        require(current["tag_name"] == version, "GitHub returned a different public tag")
+        validate_assets(repo, current, assets)
+        return current["html_url"]
+
+    require((current["tag_name"] == version or current["tag_name"].startswith("untagged-"))
+            and current["name"] == f"Ravel {version}"
+            and f"Exact source: `{revision}`." in (current["body"] or ""),
+            "refusing to upload to a draft that does not name this exact version and source")
+    for name in validate_assets(repo, current, assets, allow_missing=True):
+        before_cutoff()
+        upload_one(repo, ident, current, directory / name)
+
+    draft = release_by_id(repo, ident)
+    require(draft["draft"], "refusing to alter an existing public release")
+    validate_assets(repo, draft, assets)
+    before_cutoff()
+    published = json.loads(command(
+        "gh", "api", "--method", "PATCH", f"repos/{repo}/releases/{ident}",
+        "-F", "draft=false", "-f", f"tag_name={version}", "-f", "make_latest=true"))
+    require(release_id(published) == ident and not published["draft"] and
+            published["tag_name"] == version, "the verified release is still not public")
+    validate_assets(repo, published, assets)
+    return published["html_url"]
+
+
 def validate_assets(repo, release, expected, allow_missing=False):
-    uploaded = {x["name"]: x for x in release["assets"] if x["state"] == "uploaded"}
+    objects = release["assets"]
+    uploaded = {x["name"]: x for x in objects if x["state"] == "uploaded"}
+    require(len(uploaded) == len(objects), "release contains an unfinished or duplicate asset")
     require(set(uploaded) <= set(expected) and (allow_missing or set(uploaded) == set(expected)),
             "the release asset inventory differs")
     for name, user_asset in uploaded.items():
@@ -158,7 +252,7 @@ def publish(directory):
     require(REQUIRED in proof, "the qualified fallback package is missing")
     manifest = directory / "release-manifest.json"
     manifest.write_text(json.dumps({"schema": 1, "revision": revision, "version": version,
-                                     "github_actions_run": os.environ["GITHUB_RUN_ID"],
+                                     "github_actions_run": os.environ.get("PACKAGE_RUN") or os.environ["GITHUB_RUN_ID"],
                                      "profiles": proof}, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     assets[manifest.name] = {"bytes": manifest.stat().st_size, "sha256": sha256(manifest)}
     checksum = directory / "SHA256SUMS"
@@ -192,29 +286,7 @@ def publish(directory):
         "Docker, S3 credentials and host permissions are separate requirements. "
         "See the project README for the runnable examples and supported scope.\n", encoding="utf-8")
     before_cutoff()
-    current = find_release(repo, version)
-    if current is None:
-        command("gh", "release", "create", version, "--repo", repo, "--verify-tag", "--draft",
-                "--title", f"Ravel {version}", "--notes-file", str(notes))
-        current = find_release(repo, version)
-        require(current is not None and current["draft"], "GitHub did not retain the release draft")
-    if not current["draft"]:
-        validate_assets(repo, current, assets)
-        print(current["html_url"])
-        return
-    missing = validate_assets(repo, current, assets, allow_missing=True)
-    if missing:
-        command("gh", "release", "upload", version, "--repo", repo,
-                *(str(directory / name) for name in missing))
-    draft = find_release(repo, version)
-    require(draft is not None and draft["draft"], "refusing to alter an existing public release")
-    validate_assets(repo, draft, assets)
-    before_cutoff()
-    command("gh", "release", "edit", version, "--repo", repo, "--draft=false", "--latest")
-    published = find_release(repo, version)
-    require(published is not None and not published["draft"], "the verified release is still not public")
-    validate_assets(repo, published, assets)
-    print(published["html_url"])
+    print(reconcile_release(repo, version, revision, notes, directory, assets))
 
 
 
