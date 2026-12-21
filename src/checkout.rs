@@ -180,7 +180,10 @@ impl Repository {
                 item.prepare(self, &scratch, || cut("stage-durable", i))?;
             }
             let decision = item.observe(parent.as_ref(), leaf, &scratch, step)?;
-            if decision == Forward::Conflict || !pending.applying && decision != item.initial() {
+            // Before applying, Verified can only mean an already converged entry.
+            if decision == Forward::Conflict
+                || !pending.applying && decision != item.initial() && decision != Forward::Verified
+            {
                 return Err(path_conflict(path));
             }
         }
@@ -523,8 +526,9 @@ impl Item {
             Some(parent) if staged_owned && same_file(parent, leaf, scratch, &self.staged)? => {
                 Endpoint::New
             }
-            Some(parent) => match self.old {
-                Some(old) if matches_file(parent, leaf, old)? => Endpoint::Old,
+            Some(parent) => match (self.old, self.new) {
+                (Some(old), _) if matches_file(parent, leaf, old)? => Endpoint::Old,
+                (_, Some(new)) if matches_file(parent, leaf, new)? => Endpoint::Converged,
                 _ => Endpoint::Unknown,
             },
         };

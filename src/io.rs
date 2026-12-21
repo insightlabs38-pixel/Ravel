@@ -51,13 +51,7 @@ pub(crate) fn sync_directory(_: &Path) -> io::Result<()> {
 /// Open a regular final path component without following a symlink or blocking
 /// on a Unix FIFO. The parent directory is selected by the caller.
 pub(crate) fn open_regular_nofollow(path: &Path) -> io::Result<std::fs::File> {
-    use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
-    #[cfg(unix)]
-    use cap_std::fs::OpenOptionsExt;
-    use cap_std::{
-        ambient_authority,
-        fs::{Dir, OpenOptions},
-    };
+    use cap_std::{ambient_authority, fs::Dir};
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -66,6 +60,17 @@ pub(crate) fn open_regular_nofollow(path: &Path) -> io::Result<std::fs::File> {
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing input filename"))?;
     let directory = Dir::open_ambient_dir(parent, ambient_authority())?;
+    open_regular_at(&directory, Path::new(name))
+}
+
+pub(crate) fn open_regular_at(
+    directory: &cap_std::fs::Dir,
+    name: &Path,
+) -> io::Result<std::fs::File> {
+    use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
+    use cap_std::fs::OpenOptions;
+    #[cfg(unix)]
+    use cap_std::fs::OpenOptionsExt;
     let mut options = OpenOptions::new();
     options.read(true).follow(FollowSymlinks::No);
     #[cfg(unix)]
@@ -78,6 +83,11 @@ pub(crate) fn open_regular_nofollow(path: &Path) -> io::Result<std::fs::File> {
         ));
     }
     Ok(file)
+}
+
+/// Read the whole contents of an explicitly selected regular file.
+pub fn read_regular_file_bounded(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    read_bounded(open_regular_nofollow(path)?, limit)
 }
 
 /// Publish a fully prepared directory on the same filesystem, without

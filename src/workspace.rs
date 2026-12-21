@@ -201,16 +201,58 @@ impl Repository {
                             continue;
                         }
                     }
-                    verify_absent(&root, path)?;
+                    if let Err(error) = verify_absent(&root, path) {
+                        if error.kind() != io::ErrorKind::WouldBlock
+                            || !converged(&root, path, *new)?
+                        {
+                            return Err(error);
+                        }
+                    }
                 }
                 Transition::Remove { old } => verify_working(&root, path, *old)?,
                 Transition::Replace { old, new } => {
-                    verify_working(&root, path, *old)?;
+                    if let Err(error) = verify_working(&root, path, *old) {
+                        if error.kind() != io::ErrorKind::WouldBlock
+                            || !converged(&root, path, *new)?
+                        {
+                            return Err(error);
+                        }
+                    }
                     self.pool().verify_blob(new.1)?;
                 }
             }
         }
         Ok(())
+    }
+
+    /// Read one edited resolution from the real anchored worktree. An
+    /// ancestor alias or a replacement during the read is not a resolution.
+    pub fn read_working_merge_resolution(&self, path: &RepoPath) -> io::Result<Vec<u8>> {
+        let root = Dir::open_ambient_dir(&self.info().root, ambient_authority())?;
+        let (parent, leaf) = path
+            .as_str()
+            .rsplit_once('/')
+            .unwrap_or(("", path.as_str()));
+        let directory = if parent.is_empty() {
+            root
+        } else {
+            crate::restore::open_parent(root, parent)?
+        };
+        let leaf = std::path::Path::new(leaf);
+        let mut file = crate::io::open_regular_at(&directory, leaf)?;
+        let initial = file.metadata()?;
+        let identity = same_file::Handle::from_file(file.try_clone()?)?;
+        let data = crate::io::read_bounded(&mut file, 8 << 20)?;
+        let after = file.metadata()?;
+        let now = crate::io::open_regular_at(&directory, leaf)?;
+        if same_file::Handle::from_file(now)? != identity
+            || initial.len() != data.len() as u64
+            || initial.len() != after.len()
+            || initial.modified()? != after.modified()?
+        {
+            return Err(conflict("working resolution changed during inspection"));
+        }
+        Ok(data)
     }
 
     /// Until divergent checkout is journaled, only identical-tree switching
@@ -326,6 +368,19 @@ fn verify_working(
         ))
     } else {
         Ok(())
+    }
+}
+
+/// The working entry already has the destination mode and bytes.
+fn converged(
+    root: &Dir,
+    path: &RepoPath,
+    new: (crate::format::Mode, ObjectId),
+) -> io::Result<bool> {
+    match crate::status::compare_file(root, path, new) {
+        Ok(change) => Ok(change.is_none()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
     }
 }
 

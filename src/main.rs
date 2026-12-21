@@ -950,7 +950,8 @@ struct MergeArgs {
     #[arg(long, conflicts_with = "message")]
     resolve_pipeline: Option<ravel::path::RepoPath>,
     /// Record an edited regular-file resolution without altering the worktree.
-    #[arg(long = "resolve-file", requires = "using", conflicts_with = "message")]
+    /// Without --using, the resolution is read from the working file itself.
+    #[arg(long = "resolve-file", conflicts_with = "message")]
     resolve_file: Option<ravel::path::RepoPath>,
     /// Render a pending text conflict without writing worktree files.
     #[arg(long)]
@@ -958,7 +959,7 @@ struct MergeArgs {
     /// Deliberately allow conflict marker text in a supplied resolution.
     #[arg(long, requires = "resolve_file")]
     allow_markers: bool,
-    /// Read the resolution bytes from this separate ordinary file.
+    /// Read the resolution bytes from this separate ordinary file instead of the working file.
     #[arg(long, requires = "resolve_file")]
     using: Option<PathBuf>,
     /// Give the recorded resolution executable mode instead of regular mode.
@@ -3462,14 +3463,11 @@ fn merge_worktree(cli: &Cli, args: &MergeArgs, repo: &Repository) -> io::Result<
         }
         let draft = draft
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no merge conflict draft"))?;
-        let source = args.using.as_ref().expect("clap requires --using");
-        if !std::fs::symlink_metadata(source)?.is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "resolution source must be an ordinary file",
-            ));
-        }
-        let data = ravel::io::read_bounded(std::fs::File::open(source)?, 8 << 20)?;
+        let data = if let Some(source) = &args.using {
+            ravel::io::read_regular_file_bounded(source, 8 << 20)?
+        } else {
+            repo.read_working_merge_resolution(path)?
+        };
         if !args.allow_markers && ravel::merge::has_conflict_markers(&data) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,

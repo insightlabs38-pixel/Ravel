@@ -54,7 +54,7 @@ fn transition_refuses_directory_aliases_file_directory_changes_and_links() {
 #[test]
 fn recovery_refuses_every_unrecognized_combination_of_endpoints() {
     use ravel::transition::{
-        Endpoint::{Missing, New, Old, Unknown},
+        Endpoint::{Converged, Missing, New, Old, Unknown},
         Forward::{BackUpOld, Conflict, InstallNew, Verified},
         roll_forward,
     };
@@ -64,32 +64,36 @@ fn recovery_refuses_every_unrecognized_combination_of_endpoints() {
         (
             Transition::Add { new },
             [
-                [InstallNew, Conflict, Conflict, Conflict],
-                [Conflict; 4],
-                [Verified, Conflict, Conflict, Conflict],
-                [Conflict; 4],
+                [InstallNew, Conflict, Conflict, Conflict, Conflict],
+                [Conflict; 5],
+                [Verified, Conflict, Conflict, Conflict, Conflict],
+                [Verified, Conflict, Conflict, Conflict, Conflict],
+                [Conflict; 5],
             ],
         ),
         (
             Transition::Remove { old },
             [
-                [Conflict, Verified, Conflict, Conflict],
-                [BackUpOld, Conflict, Conflict, Conflict],
-                [Conflict; 4],
-                [Conflict; 4],
+                [Conflict, Verified, Conflict, Conflict, Conflict],
+                [BackUpOld, Conflict, Conflict, Conflict, Conflict],
+                [Conflict; 5],
+                [Conflict; 5],
+                [Conflict; 5],
             ],
         ),
         (
             Transition::Replace { old, new },
             [
-                [Conflict, InstallNew, Conflict, Conflict],
-                [BackUpOld, Conflict, Conflict, Conflict],
-                [Conflict, Verified, Conflict, Conflict],
-                [Conflict; 4],
+                [Conflict, InstallNew, Conflict, Conflict, Conflict],
+                [BackUpOld, Conflict, Conflict, Conflict, Conflict],
+                [Conflict, Verified, Conflict, Conflict, Conflict],
+                // Already converged and nothing backed up: verify, touch nothing.
+                [Verified, Conflict, Conflict, Conflict, Conflict],
+                [Conflict; 5],
             ],
         ),
     ];
-    let endpoints = [Missing, Old, New, Unknown];
+    let endpoints = [Missing, Old, New, Converged, Unknown];
     for (step, expected) in rows {
         for (i, working) in endpoints.into_iter().enumerate() {
             for (j, backup) in endpoints.into_iter().enumerate() {

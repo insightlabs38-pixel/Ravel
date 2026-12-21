@@ -194,6 +194,10 @@ pub enum Endpoint {
     Missing,
     Old,
     New,
+    /// The entry is not the operation's staged file, but already holds exactly
+    /// the destination mode and bytes, for example a conflict resolved in place.
+    /// It is verified only when nothing was backed up for the path.
+    Converged,
     Unknown,
 }
 
@@ -211,7 +215,10 @@ pub fn roll_forward(step: &Transition, working: Endpoint, backup: Endpoint) -> F
     use Endpoint::{Missing, New, Old};
     match (step, working, backup) {
         (Transition::Add { .. }, Missing, Missing) => Forward::InstallNew,
-        (Transition::Add { .. }, New, Missing) => Forward::Verified,
+        (Transition::Add { .. }, New | Endpoint::Converged, Missing) => Forward::Verified,
+        // Nothing to back up or install: the working entry already reached the
+        // destination. No unknown or old entry is ever replaced by this rule.
+        (Transition::Replace { .. }, Endpoint::Converged, Missing) => Forward::Verified,
         (Transition::Remove { .. } | Transition::Replace { .. }, Old, Missing) => {
             Forward::BackUpOld
         }

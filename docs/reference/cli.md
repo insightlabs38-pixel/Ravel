@@ -22,3 +22,11 @@ expected ID, protected-Run condition, or no-replace destination is part of
 the command's operation. If it refuses, inspect the current exact state
 and find the narrow operation appropriate for that state. Do not drop
 the safety option merely to produce an exit code of zero.
+
+For a pending ordinary merge, `merge --render PATH` produces a text
+conflict view without editing the working file. After editing a resolution,
+`merge --resolve-file PATH` records the anchored working file as the
+resolution; `--using FILE` instead names a separate regular file.
+`merge --continue` can reuse an already exact working resolution rather
+than forcing a restore first. If you changed the file again after
+recording it, the continuation refuses to overwrite those newer bytes.

@@ -156,3 +156,95 @@ fn ordinary_merge_conflict_does_not_touch_files_until_exact_continue() {
     assert!(f.repo.pending_switch().unwrap().is_none());
     f.repo.verify(true).unwrap();
 }
+
+#[test]
+fn conflict_resolved_in_place_continues_without_restoring_ours_first() {
+    let f = Fixture::new();
+    f.yes(&["switch", "side"]);
+    let right = f.commit(&f.side, "shared", b"theirs\n");
+    f.commit(&f.side, "other", b"clean side addition\n");
+    let right = f.repo.read_branch(&f.side).unwrap().unwrap_or(right);
+    f.yes(&["switch", "main"]);
+    let left = f.commit(&f.main, "shared", b"ours\n");
+    assert!(!f.call(&["merge", "side"]).status.success());
+    // The ordinary editing loop: render into the conflicted file, edit it there.
+    let rendered = f.yes(&["merge", "--render", "shared"]);
+    assert!(rendered.to_string().contains("theirs"));
+    fs::write(f.path("shared"), b"resolved where it stands\n").unwrap();
+    f.yes(&["merge", "--resolve-file", "shared"]);
+    // A later edit no longer equals the recorded resolution and is protected.
+    fs::write(f.path("shared"), b"edited after recording\n").unwrap();
+    assert!(!f.call(&["merge", "--continue", "-m", "x"]).status.success());
+    assert_eq!(
+        fs::read(f.path("shared")).unwrap(),
+        b"edited after recording\n"
+    );
+    assert!(!f.path("other").exists());
+    fs::write(f.path("shared"), b"resolved where it stands\n").unwrap();
+    f.run_merge(&["--continue"]);
+    let result = f.repo.read_branch(&f.main).unwrap().unwrap();
+    assert_eq!(f.parents(result), vec![left, right]);
+    assert_eq!(
+        fs::read(f.path("shared")).unwrap(),
+        b"resolved where it stands\n"
+    );
+    assert_eq!(fs::read(f.path("other")).unwrap(), b"clean side addition\n");
+    assert!(f.yes(&["status"])["paths"].as_array().unwrap().is_empty());
+    assert!(f.repo.pending_merge().unwrap().is_none());
+    assert!(f.repo.pending_switch().unwrap().is_none());
+    f.repo.verify(true).unwrap();
+}
+
+#[test]
+fn switch_adopts_identical_untracked_entries_but_not_different_ones() {
+    let f = Fixture::new();
+    f.yes(&["switch", "side"]);
+    f.commit(&f.side, "incoming", b"same bytes\n");
+    fs::remove_file(f.path("shared")).unwrap();
+    f.repo
+        .stage_removals(&f.side, vec!["shared".parse().unwrap()])
+        .unwrap();
+    f.repo
+        .commit_staged(
+            &f.side,
+            Identity {
+                name: b"Fixture".to_vec(),
+                email: b"fixture@example.test".to_vec(),
+                seconds: 1234,
+                offset_minutes: 0,
+            },
+            b"drop shared".to_vec(),
+        )
+        .unwrap();
+    f.yes(&["switch", "main"]);
+    // An untracked file with different bytes is still never overwritten.
+    fs::write(f.path("incoming"), b"different bytes\n").unwrap();
+    assert!(!f.call(&["switch", "side"]).status.success());
+    assert_eq!(fs::read(f.path("incoming")).unwrap(), b"different bytes\n");
+    fs::write(f.path("incoming"), b"same bytes\n").unwrap();
+    f.yes(&["switch", "side"]);
+    assert_eq!(fs::read(f.path("incoming")).unwrap(), b"same bytes\n");
+    assert!(!f.path("shared").exists());
+    assert!(f.yes(&["status"])["paths"].as_array().unwrap().is_empty());
+    f.repo.verify(true).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn working_resolution_never_reads_through_an_aliased_parent() {
+    let f = Fixture::new();
+    let alternate = tempfile::tempdir().unwrap();
+    fs::write(alternate.path().join("shared"), b"ordinary fixture bytes").unwrap();
+    std::os::unix::fs::symlink(alternate.path(), f.path("alias")).unwrap();
+    assert!(
+        f.repo
+            .read_working_merge_resolution(&"alias/shared".parse().unwrap())
+            .is_err()
+    );
+    assert_eq!(
+        f.repo
+            .read_working_merge_resolution(&"shared".parse().unwrap())
+            .unwrap(),
+        fs::read(f.path("shared")).unwrap()
+    );
+}
