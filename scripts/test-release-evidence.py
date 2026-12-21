@@ -84,6 +84,40 @@ class ReleaseProtocol(unittest.TestCase):
             self.assertFalse((Path(path)/"outputs").exists())
 
 
+    def test_expiry_during_draft_lookup_refuses_to_create_a_release(self):
+        with tempfile.TemporaryDirectory() as path, \
+             patch.object(release, "find_release", return_value=None), \
+             patch.object(release, "before_cutoff", side_effect=ValueError("window closed")), \
+             patch.object(release, "command") as api:
+            with self.assertRaisesRegex(ValueError, "window closed"):
+                self.reconcile(Path(path))
+            api.assert_not_called()
+
+    def test_expiry_after_checking_main_refuses_to_create_a_tag(self):
+        ref = {"object": {"type": "commit", "sha": REVISION}}
+        narrative = "Ravel v0.2.0\n" + ("Verified release notes. " * 80)
+        with tempfile.TemporaryDirectory() as path, \
+             patch.object(release, "before_cutoff", side_effect=[None, ValueError("window closed")]), \
+             patch.object(release, "require_after_final_freeze"), \
+             patch.object(release, "check_source_version"), \
+             patch.object(release, "checked_package_set", return_value=({}, {})), \
+             patch.object(release.subprocess, "run",
+                          return_value=type("Probe", (), {"returncode": 1, "stderr": "HTTP 404"})()), \
+             patch.object(release, "reconcile_release") as reconcile, \
+             patch.object(release, "command", side_effect=["", narrative, json.dumps(ref)]) as api, \
+             patch.dict(os.environ, {
+                 "GITHUB_REF": "refs/heads/main", "GITHUB_REPOSITORY": REPO,
+                 "GITHUB_SHA": REVISION, "GITHUB_RUN_ID": "123",
+                 "RELEASE_VERSION": "v0.2.0", "SOURCE_REVISION": REVISION,
+                 "RELEASE_REHEARSAL": "false", "PACKAGE_RUN": "",
+             }):
+            with self.assertRaisesRegex(ValueError, "window closed"):
+                release.publish(Path(path))
+            self.assertTrue((Path(path) / "release-notes.md").exists())
+            self.assertEqual(api.call_count, 3)
+            self.assertFalse(any("POST" in call.args for call in api.call_args_list))
+            reconcile.assert_not_called()
+
     def test_rehearsal_is_selected_without_the_final_freeze_guard(self):
         with tempfile.TemporaryDirectory() as path, patch.object(release, "before_cutoff"), \
              patch.object(release, "check_source_version"), \

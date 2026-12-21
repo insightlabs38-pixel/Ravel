@@ -272,6 +272,7 @@ def upload_one(repo, ident, release, path):
 def reconcile_release(repo, version, revision, notes, directory, assets):
     current = find_release(repo, version, revision)
     if current is None:
+        before_cutoff()
         # REST creation returns the exact release ID including for a draft.
         # Do not depend on rediscovering it in the list or by a public tag.
         current = json.loads(command(
@@ -385,22 +386,6 @@ def publish(directory):
     checksum.write_text("".join(f"{info['sha256']}  {name}\n" for name, info in sorted(assets.items())),
                         encoding="ascii")
     assets[checksum.name] = {"bytes": checksum.stat().st_size, "sha256": sha256(checksum)}
-    refs_path = f"repos/{repo}/git/ref/tags/{version}"
-    # Never move a release tag. Only an unpublished exact tag may be reused.
-    probe = subprocess.run(["gh", "api", refs_path], capture_output=True, text=True, timeout=30)
-    if probe.returncode:
-        require("HTTP 404" in probe.stderr, "cannot establish whether GitHub already has the release tag")
-        # The native Actions token cannot create a tag at arbitrary older
-        # workflow history. Require the actual public main tip before using
-        # it to create a new tag; preserve an already existing exact tag.
-        main = json.loads(command("gh", "api", f"repos/{repo}/git/ref/heads/main"))
-        require(main["object"]["type"] == "commit" and main["object"]["sha"] == revision,
-                "an untagged release must use the exact verified main tip; main has advanced")
-        command("gh", "api", "--method", "POST", f"repos/{repo}/git/refs", "-f", f"ref=refs/tags/{version}",
-                "-f", f"sha={revision}")
-    tag = json.loads(command("gh", "api", refs_path))
-    require(tag["object"]["type"] == "commit" and tag["object"]["sha"] == revision,
-            "existing release tag resolves to a different revision")
     notes = directory / "release-notes.md"
     downloads = f"https://github.com/{repo}/releases/download/{version}"
     profiles = "".join(
@@ -422,6 +407,23 @@ def publish(directory):
           "The manifest binds each checked archive to its platform, exact version, compiled features, and source.\n",
         encoding="utf-8",
     )
+    refs_path = f"repos/{repo}/git/ref/tags/{version}"
+    # Never move a release tag. Only an unpublished exact tag may be reused.
+    probe = subprocess.run(["gh", "api", refs_path], capture_output=True, text=True, timeout=30)
+    if probe.returncode:
+        require("HTTP 404" in probe.stderr, "cannot establish whether GitHub already has the release tag")
+        # The native Actions token cannot create a tag at arbitrary older
+        # workflow history. Require the actual public main tip before using
+        # it to create a new tag; preserve an already existing exact tag.
+        main = json.loads(command("gh", "api", f"repos/{repo}/git/ref/heads/main"))
+        require(main["object"]["type"] == "commit" and main["object"]["sha"] == revision,
+                "an untagged release must use the exact verified main tip; main has advanced")
+        before_cutoff()
+        command("gh", "api", "--method", "POST", f"repos/{repo}/git/refs", "-f", f"ref=refs/tags/{version}",
+                "-f", f"sha={revision}")
+    tag = json.loads(command("gh", "api", refs_path))
+    require(tag["object"]["type"] == "commit" and tag["object"]["sha"] == revision,
+            "existing release tag resolves to a different revision")
     before_cutoff()
     print(reconcile_release(repo, version, revision, notes, directory, assets))
 
