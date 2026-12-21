@@ -4,6 +4,7 @@ on:
     branches: [develop, main]
     paths:
       - 'scripts/windows-native-rename-binding-probe.py'
+      - 'scripts/windows-private-resume-probe.py'
       - '.github/workflows/windows-native-rename-probe.yml'
   workflow_dispatch:
 permissions:
@@ -21,3 +22,5 @@ jobs:
           persist-credentials: false
       - name: Check bounded source and target handles in disposable fixtures
         run: python scripts/windows-native-rename-binding-probe.py
+      - name: Check protected cache creation and interruption on native NTFS
+        run: python scripts/windows-private-resume-probe.py
