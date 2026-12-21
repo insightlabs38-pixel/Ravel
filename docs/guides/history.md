@@ -173,3 +173,11 @@ For draft revisions, local reviews, or coordinated multi-repository
 changes, use the [Project and Change model](projects.md). For exact
 cross-branch content tracing, treat equivalence and replay plans as
 advisory evidence, not as authorization or proof of program behavior.
+
+
+On Linux and macOS, a checked link change can be replayed, undone, and
+redone through the exact journal when its destination remains valid in the
+resulting tree. This does not follow links when computing the delta or
+open a target outside the checkout. The replay still refuses unsupported
+file/directory topology changes and does not enable writable links on
+Windows. See [Git interoperability](git.md) for the checked export model.

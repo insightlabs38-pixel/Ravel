@@ -345,8 +345,8 @@ impl Repository {
                 plan.files.remove(&conflict.path);
             }
         }
-        let empty =
-            crate::transition::between(&self.tree_files(plan.ours)?, &plan.files)?.is_empty();
+        let empty = crate::transition::worktree_between(&self.tree_files(plan.ours)?, &plan.files)?
+            .is_empty();
         Ok((plan, empty))
     }
 
@@ -508,7 +508,7 @@ impl Repository {
                 ),
             ));
         }
-        let changes = crate::transition::between(base.1, &plan.files)?.len();
+        let changes = crate::transition::worktree_between(base.1, &plan.files)?.len();
         if changes == 0 {
             return Err(invalid("combined Changes have no net file changes"));
         }
@@ -627,7 +627,7 @@ impl Repository {
             let planner = if allow_worktree_topology {
                 crate::transition::checkout_between
             } else {
-                crate::transition::between
+                crate::transition::worktree_between
             };
             planner(our_files, &plan.files)?;
         }
@@ -646,7 +646,7 @@ impl Repository {
             let planner = if allow_worktree_topology {
                 crate::transition::checkout_between
             } else {
-                crate::transition::between
+                crate::transition::worktree_between
             };
             planner(our_files, &plan.files)?;
         }

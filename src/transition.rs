@@ -23,6 +23,22 @@ pub fn between(old: &Files, new: &Files) -> io::Result<Vec<(RepoPath, Transition
     between_inner(old, new, false, false, false)
 }
 
+/// A worktree transition without file/directory topology groups, as used by
+/// replay, rebase and reversal journals. Checked links are admitted on Linux
+/// and macOS exactly as in an ordinary checkout.
+pub(crate) fn worktree_between(
+    old: &Files,
+    new: &Files,
+) -> io::Result<Vec<(RepoPath, Transition)>> {
+    between_inner(
+        old,
+        new,
+        false,
+        false,
+        cfg!(any(target_os = "linux", target_os = "macos")),
+    )
+}
+
 /// An immutable stage/commit transition has no platform-specific working
 /// file replacement. Each collapsed or expanded path still needs explicit rows.
 pub(crate) fn patch_between(
@@ -192,7 +208,7 @@ fn supported(mode: Mode, links: bool) -> io::Result<()> {
     if matches!(mode, Mode::File | Mode::Executable) || (links && mode == Mode::Symlink) {
         Ok(())
     } else if mode == Mode::Symlink {
-        invalid("this transition supports symbolic link changes only in a Linux or macOS checkout")
+        invalid("symbolic link changes are applied only in a Linux or macOS worktree")
     } else {
         invalid("the initial transition planner supports regular-file changes only")
     }

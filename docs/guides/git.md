@@ -82,9 +82,12 @@ filesystem semantics from a link.
 Native `status` and `diff` observe the link's stored target without
 opening the target file and distinguish a changed link from an ordinary
 file containing the same text. On Linux and macOS, supported native
-branch switches journal link creation, removal, and retargeting. These
-transitions do not overwrite later edits during recovery. Windows does
-not support these in-place link transitions. A Project on a host with
+branch switches journal link creation, removal, and retargeting.
+Eligible ordinary merges, cherry-picks, rebases, and content reversals
+also use checked link transitions. They do not overwrite later edits
+during recovery. Replays do not acquire wider file/directory topology
+support just because a link is supported. Windows does not support
+these in-place link transitions. A Project on a host with
 checked links can materialize them only within the component's own
 tree; another Project mount does not make an otherwise missing target
 available.

@@ -102,7 +102,7 @@ impl SwitchPlan {
         let planner = if self.allows_topology() {
             crate::transition::checkout_between
         } else {
-            crate::transition::between
+            crate::transition::worktree_between
         };
         planner(
             &repo.tree_files(self.old_tip)?,
