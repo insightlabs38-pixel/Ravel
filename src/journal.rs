@@ -181,7 +181,7 @@ impl Repository {
             rebase,
         };
         plan.changes = plan.derived_changes(self)?;
-        self.preflight_changes(&plan.changes)?;
+        self.preflight_changes(&plan.changes, Some(plan.new_tip))?;
         #[cfg(windows)]
         self.validate_windows_checkout(&plan)?;
         self.persist_plan(plan, merge)
@@ -247,7 +247,7 @@ impl Repository {
             rebase: None,
         };
         self.validate_worktree_removal(&plan, true)?;
-        self.preflight_changes(&plan.changes)?;
+        self.preflight_changes(&plan.changes, None)?;
         #[cfg(windows)]
         self.validate_windows_checkout(&plan)?;
         Ok((self.persist_plan(plan, None)?, paths))
@@ -394,14 +394,33 @@ impl Repository {
         if let Some(recipe) = &plan.rebase {
             crate::rebase::write_recipe(&tx, operation, recipe, false)?;
         }
+        let has_links = plan.changes.iter().any(|(_, step)| touches_link(step));
+        if has_links {
+            ensure_link_path_schema(&tx)?;
+        }
         let mut insert = tx
             .prepare("INSERT INTO switch_paths VALUES(?1,?2,?3,?4,?5,?6,?7)")
             .map_err(sql_error)?;
+        let mut insert_link = if has_links {
+            Some(
+                tx.prepare("INSERT INTO switch_link_paths VALUES(?1,?2,?3,?4,?5,?6,?7)")
+                    .map_err(sql_error)?,
+            )
+        } else {
+            None
+        };
         for (pos, (path, step)) in plan.changes.into_iter().enumerate() {
+            let link = touches_link(&step);
             let (old, new) = match step {
                 Transition::Add { new } => (None, Some(new)),
                 Transition::Remove { old } => (Some(old), None),
                 Transition::Replace { old, new } => (Some(old), Some(new)),
+            };
+            // Link rows live in their own table. A binary that predates it
+            // sees a gap or an exact path-count mismatch and refuses recovery.
+            let insert = match (link, insert_link.as_mut()) {
+                (true, Some(statement)) => statement,
+                _ => &mut insert,
             };
             insert
                 .execute(params![
@@ -416,6 +435,7 @@ impl Repository {
                 .map_err(sql_error)?;
         }
         drop(insert);
+        drop(insert_link);
         tx.commit().map_err(sql_error)?;
         Ok(operation)
     }
@@ -507,7 +527,17 @@ pub(crate) fn read_pending_switch(tx: &Connection) -> io::Result<Option<PendingS
     else {
         return Ok(None);
     };
-    let mut query = tx.prepare("SELECT position,path,old_mode,old_id,new_mode,new_id FROM switch_paths WHERE operation=?1 ORDER BY position").map_err(sql_error)?;
+    let links = link_paths_present(tx)?;
+    let mut query = tx
+        .prepare(if links {
+            "SELECT position,path,old_mode,old_id,new_mode,new_id FROM switch_paths WHERE operation=?1
+             UNION ALL
+             SELECT position,path,old_mode,old_id,new_mode,new_id FROM switch_link_paths WHERE operation=?1
+             ORDER BY position"
+        } else {
+            "SELECT position,path,old_mode,old_id,new_mode,new_id FROM switch_paths WHERE operation=?1 ORDER BY position"
+        })
+        .map_err(sql_error)?;
     let rows = query
         .query_map([&operation], |r| {
             Ok((
@@ -536,6 +566,9 @@ pub(crate) fn read_pending_switch(tx: &Connection) -> io::Result<Option<PendingS
             (Some(old), Some(new)) if old != new => Transition::Replace { old, new },
             _ => return invalid("invalid switch journal transition"),
         };
+        if touches_link(&action) && !cfg!(any(target_os = "linux", target_os = "macos")) {
+            return invalid("a native link journal can only be resumed on Linux or macOS");
+        }
         changes.push((path, action));
     }
     if path_count == 0 || changes.len() != path_count {
@@ -1046,10 +1079,51 @@ fn id(data: Vec<u8>) -> io::Result<ObjectId> {
         .map(ObjectId)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid journal object ID"))
 }
+fn touches_link(step: &Transition) -> bool {
+    let (old, new) = match step {
+        Transition::Add { new } => (None, Some(new)),
+        Transition::Remove { old } => (Some(old), None),
+        Transition::Replace { old, new } => (Some(old), Some(new)),
+    };
+    [old, new]
+        .into_iter()
+        .flatten()
+        .any(|(mode, _)| *mode == Mode::Symlink)
+}
+
+/// Rows that create, replace or remove a checked native link (Linux and
+/// macOS). The table is additive, like the staged-removal tables: it needs
+/// no schema version, and only a journal that contains a link uses it.
+fn ensure_link_path_schema(tx: &rusqlite::Transaction<'_>) -> io::Result<()> {
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS switch_link_paths (
+            operation TEXT NOT NULL REFERENCES switch_intent(operation) ON DELETE CASCADE,
+            position INTEGER NOT NULL CHECK(position>=0), path TEXT NOT NULL,
+            old_mode INTEGER, old_id BLOB, new_mode INTEGER, new_id BLOB,
+            CHECK((old_mode IS NULL AND old_id IS NULL) OR
+                  (old_mode IS NOT NULL AND old_mode IN (1,2,4) AND old_id IS NOT NULL AND length(old_id)=32)),
+            CHECK((new_mode IS NULL AND new_id IS NULL) OR
+                  (new_mode IS NOT NULL AND new_mode IN (1,2,4) AND new_id IS NOT NULL AND length(new_id)=32)),
+            CHECK(COALESCE(old_mode=4,0) OR COALESCE(new_mode=4,0)),
+            PRIMARY KEY(operation,position), UNIQUE(operation,path)
+         ) WITHOUT ROWID, STRICT;",
+    )
+    .map_err(sql_error)
+}
+
+fn link_paths_present(db: &Connection) -> io::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='switch_link_paths')",
+        [],
+        |row| row.get(0),
+    )
+    .map_err(sql_error)
+}
+
 fn node(mode: Option<u8>, raw: Option<Vec<u8>>) -> io::Result<Option<(Mode, ObjectId)>> {
     match (mode, raw) {
         (None, None) => Ok(None),
-        (Some(m @ (1 | 2)), Some(raw)) => Ok(Some((
+        (Some(m @ (1 | 2 | 4)), Some(raw)) => Ok(Some((
             Mode::try_from(m).map_err(io::Error::other)?,
             id(raw)?,
         ))),

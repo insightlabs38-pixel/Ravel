@@ -9,7 +9,7 @@ use crate::{
     path::RepoPath,
     repository::Repository,
     restore::{open_directory, open_parent},
-    status::compare_file,
+    status::compare_entry,
     transition::{Endpoint, Forward, Transition, roll_forward},
 };
 #[cfg(windows)]
@@ -25,6 +25,7 @@ use std::io;
 use std::os::unix::fs::PermissionsExt;
 use uuid::Uuid;
 
+pub(crate) mod links;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) mod topology;
 
@@ -424,6 +425,9 @@ impl Item {
         let Some((mode, id)) = self.new else {
             return Ok(());
         };
+        if mode == Mode::Symlink {
+            return self.prepare_link(repo, scratch, id, before_link);
+        }
         if present(scratch, &self.staged)? {
             if !matches_file(scratch, &self.staged, (mode, id))? {
                 return Err(invalid("unexpected file in switch staging directory"));
@@ -480,11 +484,55 @@ impl Item {
         self.clear_partial(scratch)
     }
 
+    /// Stage a checked native link as its own inode, so install and recovery
+    /// keep the same identity rules as regular files.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn prepare_link(
+        &self,
+        repo: &Repository,
+        scratch: &Dir,
+        id: ObjectId,
+        before_link: impl FnOnce(),
+    ) -> io::Result<()> {
+        if present(scratch, &self.staged)? {
+            if !matches_file(scratch, &self.staged, (Mode::Symlink, id))? {
+                return Err(invalid("unexpected link in switch staging directory"));
+            }
+            return self.clear_partial(scratch);
+        }
+        if present(scratch, &self.partial)?
+            && !matches_file(scratch, &self.partial, (Mode::Symlink, id))?
+        {
+            self.clear_partial(scratch)?;
+        }
+        if !present(scratch, &self.partial)? {
+            let target = crate::checkout::links::link_target(repo, id)?;
+            rustix::fs::symlinkat(target.as_str(), scratch, self.partial.as_str())?;
+            sync_dir(scratch)?;
+        }
+        before_link();
+        scratch.hard_link(&self.partial, scratch, &self.staged)?;
+        sync_dir(scratch)?;
+        self.clear_partial(scratch)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    fn prepare_link(
+        &self,
+        _: &Repository,
+        _: &Dir,
+        _: ObjectId,
+        _: impl FnOnce(),
+    ) -> io::Result<()> {
+        Err(invalid("native link checkout requires Linux or macOS"))
+    }
+
     fn clear_partial(&self, scratch: &Dir) -> io::Result<()> {
         if !present(scratch, &self.partial)? {
             return Ok(());
         }
-        if !scratch.symlink_metadata(&self.partial)?.is_file()
+        let partial = scratch.symlink_metadata(&self.partial)?;
+        if !(partial.is_file() || partial.is_symlink())
             || (present(scratch, &self.staged)?
                 && !same_file(scratch, &self.partial, scratch, &self.staged)?)
         {
@@ -539,6 +587,11 @@ impl Item {
 fn same_file(left: &Dir, from: &str, right: &Dir, to: &str) -> io::Result<bool> {
     #[cfg(unix)]
     let (l, r) = (left.symlink_metadata(from)?, right.symlink_metadata(to)?);
+    // A staged native link is installed by hard-linking the link itself.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if l.is_symlink() && r.is_symlink() {
+        return Ok(l.dev() == r.dev() && l.ino() == r.ino());
+    }
     #[cfg(windows)]
     let (l, r) = {
         if !left.symlink_metadata(from)?.is_file() || !right.symlink_metadata(to)?.is_file() {
@@ -563,7 +616,7 @@ fn present(dir: &Dir, name: &str) -> io::Result<bool> {
 
 fn matches_file(dir: &Dir, leaf: &str, expected: FileState) -> io::Result<bool> {
     let path: RepoPath = leaf.parse().map_err(io::Error::other)?;
-    Ok(compare_file(dir, &path, expected)?.is_none())
+    Ok(compare_entry(dir, &path, expected)?.is_none())
 }
 
 fn parent_of<'a>(
@@ -866,6 +919,207 @@ mod tests {
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn checked_link_switch_recovers_at_every_journal_cut() {
+        use crate::format::{Commit, MetadataObject, TreeEntry};
+        use std::os::unix::fs::symlink;
+        // alias (add link), old-link (remove link), retarget (replace link).
+        let events = [
+            ("applying", 0),
+            ("backup", 1),
+            ("backup", 2),
+            ("install", 0),
+            ("install", 2),
+            ("before-commit", 0),
+            ("after-commit", 0),
+        ];
+        for (event, pos) in events {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            let repo = Repository::initialize(root).unwrap();
+            let main = "main".parse().unwrap();
+            let target = "target".parse().unwrap();
+            let who = Identity {
+                name: b"A".to_vec(),
+                email: b"a@example.test".to_vec(),
+                seconds: 1,
+                offset_minutes: 0,
+            };
+            let pool = repo.pool();
+            let blob = |bytes: &[u8]| pool.put_blob(bytes, bytes.len() as u64).unwrap();
+            let entry = |name: &str, mode, child| TreeEntry {
+                name: name.as_bytes().to_vec(),
+                mode,
+                child,
+            };
+            let commit = |entries: Vec<TreeEntry>, parents: Vec<ObjectId>| {
+                let root = pool.put_metadata(&MetadataObject::Tree(entries)).unwrap();
+                pool.put_metadata(&MetadataObject::Commit(Commit {
+                    git_witness: None,
+                    root,
+                    parents,
+                    message: b"links".to_vec(),
+                    author: who.clone(),
+                    committer: who.clone(),
+                }))
+                .unwrap()
+            };
+            let (a, b) = (blob(b"A\n"), blob(b"B\n"));
+            let (to_a, to_b) = (blob(b"a"), blob(b"b"));
+            let before = commit(
+                vec![
+                    entry("a", Mode::File, a),
+                    entry("b", Mode::File, b),
+                    entry("old-link", Mode::Symlink, to_a),
+                    entry("retarget", Mode::Symlink, to_a),
+                ],
+                vec![],
+            );
+            let after = commit(
+                vec![
+                    entry("a", Mode::File, a),
+                    entry("alias", Mode::Symlink, to_b),
+                    entry("b", Mode::File, b),
+                    entry("retarget", Mode::Symlink, to_b),
+                ],
+                vec![before],
+            );
+            fs::write(root.join("a"), b"A\n").unwrap();
+            fs::write(root.join("b"), b"B\n").unwrap();
+            symlink("a", root.join("old-link")).unwrap();
+            symlink("a", root.join("retarget")).unwrap();
+            fs::write(root.join("private-note"), b"keep").unwrap();
+            repo.compare_and_set_branch(&main, None, before).unwrap();
+            repo.compare_and_set_branch(&target, None, after).unwrap();
+            assert!(repo.workspace_status(false).unwrap().is_empty());
+            let operation = repo.record_switch_intent(&target).unwrap();
+            if let Some(older) =
+                std::env::var_os("RAVEL_PRELINK_SWITCH_CLI").filter(|_| event == "applying")
+            {
+                for action in ["--pending", "--resume", "--abort-prepared"] {
+                    let attempt = std::process::Command::new(&older)
+                        .arg("--at")
+                        .arg(root)
+                        .args(["switch", action])
+                        .output()
+                        .unwrap();
+                    assert!(!attempt.status.success(), "{action}: {attempt:?}");
+                    assert_eq!(repo.current_branch().unwrap(), main);
+                    assert_eq!(
+                        fs::read_link(root.join("old-link")).unwrap(),
+                        Path::new("a")
+                    );
+                    assert_eq!(repo.pending_switch().unwrap().unwrap().operation, operation);
+                    assert!(!root.join("alias").exists());
+                }
+            }
+            cut(root, operation, event, pos);
+            let reopened = Repository::open(root).unwrap();
+            reopened.apply_pending_switch(operation).unwrap();
+            assert_eq!(reopened.current_branch().unwrap(), target);
+            assert_eq!(
+                fs::read_link(root.join("alias")).unwrap(),
+                Path::new("b"),
+                "{event} {pos}"
+            );
+            assert_eq!(
+                fs::read_link(root.join("retarget")).unwrap(),
+                Path::new("b")
+            );
+            assert!(fs::symlink_metadata(root.join("old-link")).is_err());
+            assert_eq!(fs::read(root.join("alias")).unwrap(), b"B\n");
+            assert_eq!(fs::read(root.join("private-note")).unwrap(), b"keep");
+            assert!(reopened.workspace_status(false).unwrap().is_empty());
+            assert_eq!(reopened.verify(true).unwrap().pending_worktree, None);
+            assert!(!root.join(format!(".ravel/switch-{operation}")).exists());
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn link_switch_never_replaces_a_changed_link_or_admits_an_escaping_target() {
+        use crate::format::{Commit, MetadataObject, TreeEntry};
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let repo = Repository::initialize(root).unwrap();
+        let main = "main".parse().unwrap();
+        let who = Identity {
+            name: b"A".to_vec(),
+            email: b"a@example.test".to_vec(),
+            seconds: 1,
+            offset_minutes: 0,
+        };
+        let pool = repo.pool();
+        let blob = |bytes: &[u8]| pool.put_blob(bytes, bytes.len() as u64).unwrap();
+        let commit = |entries: Vec<(&str, Mode, ObjectId)>, parents: Vec<ObjectId>| {
+            let tree = entries
+                .into_iter()
+                .map(|(name, mode, child)| TreeEntry {
+                    name: name.as_bytes().to_vec(),
+                    mode,
+                    child,
+                })
+                .collect();
+            let root = pool.put_metadata(&MetadataObject::Tree(tree)).unwrap();
+            pool.put_metadata(&MetadataObject::Commit(Commit {
+                git_witness: None,
+                root,
+                parents,
+                message: b"links".to_vec(),
+                author: who.clone(),
+                committer: who.clone(),
+            }))
+            .unwrap()
+        };
+        let a = blob(b"A\n");
+        let before = commit(
+            vec![("a", Mode::File, a), ("link", Mode::Symlink, blob(b"a"))],
+            vec![],
+        );
+        let retarget = commit(
+            vec![("a", Mode::File, a), ("link", Mode::Symlink, blob(b"./a"))],
+            vec![before],
+        );
+        let escape = commit(
+            vec![
+                ("a", Mode::File, a),
+                ("link", Mode::Symlink, blob(b"a")),
+                ("out", Mode::Symlink, blob(b"../../etc/passwd")),
+            ],
+            vec![before],
+        );
+        fs::write(root.join("a"), b"A\n").unwrap();
+        symlink("a", root.join("link")).unwrap();
+        repo.compare_and_set_branch(&main, None, before).unwrap();
+        let moved = "moved".parse().unwrap();
+        let outside = "outside".parse().unwrap();
+        repo.compare_and_set_branch(&moved, None, retarget).unwrap();
+        repo.compare_and_set_branch(&outside, None, escape).unwrap();
+        let refused = repo.record_switch_intent(&outside).unwrap_err();
+        assert!(
+            refused.to_string().contains("leaves the repository"),
+            "{refused}"
+        );
+        assert!(!root.join("out").exists());
+        // A locally retargeted link is user data and is never replaced.
+        fs::remove_file(root.join("link")).unwrap();
+        symlink("elsewhere", root.join("link")).unwrap();
+        assert!(repo.record_switch_intent(&moved).is_err());
+        assert_eq!(
+            fs::read_link(root.join("link")).unwrap(),
+            Path::new("elsewhere")
+        );
+        // The destination link already in place converges without a write.
+        fs::remove_file(root.join("link")).unwrap();
+        symlink("./a", root.join("link")).unwrap();
+        let operation = repo.record_switch_intent(&moved).unwrap();
+        repo.apply_pending_switch(operation).unwrap();
+        assert_eq!(repo.current_branch().unwrap(), moved);
+        assert!(repo.workspace_status(false).unwrap().is_empty());
     }
 
     #[cfg(target_os = "linux")]

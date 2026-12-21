@@ -820,7 +820,20 @@ fn open_stage_file(root: &Dir, path: &RepoPath) -> io::Result<File> {
     options.read(true).follow(FollowSymlinks::No);
     #[cfg(unix)]
     options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
-    let file = parent.open_with(name, &options)?.into_std();
+    let file = match parent.open_with(name, &options) {
+        Ok(file) => file.into_std(),
+        // A no-follow open of a link fails with ELOOP; name the real limit.
+        Err(error) if parent.symlink_metadata(name).is_ok_and(|m| m.is_symlink()) => {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!(
+                    "{} is a symbolic link; the index stages ordinary files only, and links change through switch, merge and Git import ({error})",
+                    path.as_str()
+                ),
+            ));
+        }
+        Err(error) => return Err(error),
+    };
     if !file.metadata()?.is_file() {
         return invalid("only ordinary files can be staged");
     }

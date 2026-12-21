@@ -364,6 +364,16 @@ pub(crate) fn compare_file(
     compare_file_buffered::<false>(root, path, expected, &mut [0; 64 * 1024])
 }
 
+/// Like `compare_file`, but an expected native link on Linux or macOS
+/// compares by its exact target text, as status reports it.
+pub(crate) fn compare_entry(
+    root: &Dir,
+    path: &RepoPath,
+    expected: (Mode, ObjectId),
+) -> io::Result<Option<Change>> {
+    compare_file_buffered::<true>(root, path, expected, &mut [0; 64 * 1024])
+}
+
 fn compare_file_buffered<const STATUS_LINKS: bool>(
     root: &Dir,
     path: &RepoPath,

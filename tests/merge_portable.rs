@@ -248,3 +248,61 @@ fn working_resolution_never_reads_through_an_aliased_parent() {
         fs::read(f.path("shared")).unwrap()
     );
 }
+
+/// A merge whose other side adds and retargets checked links applies them
+/// through the same journal as regular files.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn ordinary_merge_installs_checked_links_from_the_other_side() {
+    use ravel::format::{Commit, Mode, TreeEntry};
+    let f = Fixture::new();
+    let base = f.repo.read_branch(&f.main).unwrap().unwrap();
+    let MetadataObject::Commit(parent) = f.repo.pool().get_metadata(base, Kind::Commit).unwrap()
+    else {
+        panic!("base is a Commit");
+    };
+    let MetadataObject::Tree(mut entries) =
+        f.repo.pool().get_metadata(parent.root, Kind::Tree).unwrap()
+    else {
+        panic!("root is a Tree");
+    };
+    let target = f.repo.pool().put_blob(b"shared".as_slice(), 6).unwrap();
+    entries.push(TreeEntry {
+        name: b"alias".to_vec(),
+        mode: Mode::Symlink,
+        child: target,
+    });
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    let root = f
+        .repo
+        .pool()
+        .put_metadata(&MetadataObject::Tree(entries))
+        .unwrap();
+    let side = f
+        .repo
+        .pool()
+        .put_metadata(&MetadataObject::Commit(Commit {
+            git_witness: None,
+            root,
+            parents: vec![base],
+            message: b"add link".to_vec(),
+            author: parent.author.clone(),
+            committer: parent.committer.clone(),
+        }))
+        .unwrap();
+    f.repo
+        .compare_and_set_branch(&f.side, Some(base), side)
+        .unwrap();
+    let left = f.commit(&f.main, "left", b"main contribution");
+    f.run_merge(&["side"]);
+    let result = f.repo.read_branch(&f.main).unwrap().unwrap();
+    assert_eq!(f.parents(result), vec![left, side]);
+    assert_eq!(
+        fs::read_link(f.path("alias")).unwrap(),
+        std::path::Path::new("shared")
+    );
+    assert_eq!(fs::read(f.path("alias")).unwrap(), b"exact original line\n");
+    assert!(f.yes(&["status"])["paths"].as_array().unwrap().is_empty());
+    assert!(f.yes(&["diff"])["paths"].as_array().unwrap().is_empty());
+    f.repo.verify(true).unwrap();
+}

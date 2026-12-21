@@ -158,7 +158,7 @@ impl Repository {
             &self.tree_files(old_tip)?,
             &self.tree_files(Some(new_tip))?,
         )?;
-        self.preflight_changes(&changes)?;
+        self.preflight_changes(&changes, Some(new_tip))?;
         Ok(SwitchPlan {
             origin,
             destination: dest.clone(),
@@ -175,7 +175,23 @@ impl Repository {
         })
     }
 
-    pub(crate) fn preflight_changes(&self, changes: &[(RepoPath, Transition)]) -> io::Result<()> {
+    pub(crate) fn preflight_changes(
+        &self,
+        changes: &[(RepoPath, Transition)],
+        destination: Option<ObjectId>,
+    ) -> io::Result<()> {
+        if changes.iter().any(|(_, step)| {
+            matches!(step, Transition::Add { new } | Transition::Replace { new, .. }
+                if new.0 == crate::format::Mode::Symlink)
+        }) {
+            let destination = destination
+                .ok_or_else(|| conflict("a link transition needs its destination tree"))?;
+            crate::checkout::links::validate_planned_links(
+                self,
+                &self.tree_files(Some(destination))?,
+                changes,
+            )?;
+        }
         let root = Dir::open_ambient_dir(&self.info().root, ambient_authority())?;
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let expansions = crate::checkout::topology::Groups::from_rows(changes)?;
@@ -358,7 +374,7 @@ fn verify_working(
     path: &RepoPath,
     expected: (crate::format::Mode, ObjectId),
 ) -> io::Result<()> {
-    if crate::status::compare_file(root, path, expected)?.is_some() {
+    if crate::status::compare_entry(root, path, expected)?.is_some() {
         Err(io::Error::new(
             io::ErrorKind::WouldBlock,
             format!(
@@ -377,7 +393,7 @@ fn converged(
     path: &RepoPath,
     new: (crate::format::Mode, ObjectId),
 ) -> io::Result<bool> {
-    match crate::status::compare_file(root, path, new) {
+    match crate::status::compare_entry(root, path, new) {
         Ok(change) => Ok(change.is_none()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error),

@@ -20,7 +20,7 @@ pub enum Transition {
 }
 
 pub fn between(old: &Files, new: &Files) -> io::Result<Vec<(RepoPath, Transition)>> {
-    between_inner(old, new, false, false)
+    between_inner(old, new, false, false, false)
 }
 
 /// An immutable stage/commit transition has no platform-specific working
@@ -30,7 +30,7 @@ pub(crate) fn patch_between(
     new: &Files,
     topology: bool,
 ) -> io::Result<Vec<(RepoPath, Transition)>> {
-    between_inner(old, new, topology, false)
+    between_inner(old, new, topology, false, false)
 }
 
 pub(crate) fn checkout_between(
@@ -42,6 +42,7 @@ pub(crate) fn checkout_between(
         new,
         cfg!(any(target_os = "linux", target_os = "macos")),
         cfg!(target_os = "linux"),
+        cfg!(any(target_os = "linux", target_os = "macos")),
     )
 }
 
@@ -50,6 +51,7 @@ fn between_inner(
     new: &Files,
     topologies: bool,
     independent_leaf_aliases: bool,
+    links: bool,
 ) -> io::Result<Vec<(RepoPath, Transition)>> {
     // A case-only leaf move can be two independent journal endpoints, but
     // never permit two aliases in either immutable tree. The checkout still
@@ -129,23 +131,34 @@ fn between_inner(
         previous = full;
     }
     let mut output = Vec::new();
-    for (path, old, new) in ordered_files(old, new) {
+    let (before, after) = (old, new);
+    for (path, old, new) in ordered_files(before, after) {
         let change = match (old, new) {
             (None, Some(new)) => {
-                supported(new.0)?;
+                supported(new.0, links)?;
                 Transition::Add { new }
             }
             (Some(old), None) => {
-                supported(old.0)?;
+                supported(old.0, links)?;
                 Transition::Remove { old }
             }
             (Some(old), Some(new)) if old != new => {
-                supported(old.0)?;
-                supported(new.0)?;
+                supported(old.0, links)?;
+                supported(new.0, links)?;
                 Transition::Replace { old, new }
             }
             _ => continue,
         };
+        if [old, new]
+            .iter()
+            .flatten()
+            .any(|(mode, _)| *mode == Mode::Symlink)
+            && changes_topology(path, before, after)
+        {
+            return invalid(
+                "a symbolic link replacing a directory, or the reverse, requires explicit handling",
+            );
+        }
         output.push((path.clone(), change));
     }
     Ok(output)
@@ -175,12 +188,33 @@ pub(crate) fn ordered_files<'a>(
     })
 }
 
-fn supported(mode: Mode) -> io::Result<()> {
-    if matches!(mode, Mode::File | Mode::Executable) {
+fn supported(mode: Mode, links: bool) -> io::Result<()> {
+    if matches!(mode, Mode::File | Mode::Executable) || (links && mode == Mode::Symlink) {
         Ok(())
+    } else if mode == Mode::Symlink {
+        invalid("this transition supports symbolic link changes only in a Linux or macOS checkout")
     } else {
         invalid("the initial transition planner supports regular-file changes only")
     }
+}
+
+/// A link row may never take part in a file/directory topology group: the
+/// group stages ordinary files only. Refuse instead of guessing.
+fn changes_topology(path: &RepoPath, old: &Files, new: &Files) -> bool {
+    let full = path.as_str();
+    let prefix = format!("{full}/");
+    [old, new].iter().any(|files| {
+        files
+            .range::<str, _>((
+                std::ops::Bound::Included(prefix.as_str()),
+                std::ops::Bound::Unbounded,
+            ))
+            .next()
+            .is_some_and(|(next, _)| next.as_str().starts_with(&prefix))
+            || full
+                .match_indices('/')
+                .any(|(cut, _)| files.contains_key(&full[..cut]))
+    })
 }
 
 fn invalid<T>(why: &'static str) -> io::Result<T> {
@@ -276,16 +310,16 @@ mod planner_tests {
         for path in paths {
             let change = match (old.get(path).copied(), new.get(path).copied()) {
                 (None, Some(new)) => {
-                    supported(new.0)?;
+                    supported(new.0, false)?;
                     Transition::Add { new }
                 }
                 (Some(old), None) => {
-                    supported(old.0)?;
+                    supported(old.0, false)?;
                     Transition::Remove { old }
                 }
                 (Some(old), Some(new)) if old != new => {
-                    supported(old.0)?;
-                    supported(new.0)?;
+                    supported(old.0, false)?;
+                    supported(new.0, false)?;
                     Transition::Replace { old, new }
                 }
                 _ => continue,

@@ -1,0 +1,1 @@
+{"clean_switch_both_ways": true, "git_input": "3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f", "independent_git_fsck": true, "original_target": "pkg/brew", "path": "HomebrewFormula", "retarget_commit": "0ed5b30265cb831b11113a02338df4f5461b3f9faf023ec5139e534587209730", "retargeted": "README.md"}

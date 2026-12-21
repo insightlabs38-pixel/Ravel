@@ -42,5 +42,7 @@ See the [local exchange scope and receipts](../internal/development/planning/sub
 When a checked fresh link checkout is supported on Linux or macOS,
 worktree `status` and `diff` observe the literal link target without
 opening the target file. A changed target is different from a new
-ordinary file with the same text. This does not enable writable native
-link transitions on Windows or every in-place operation.
+ordinary file with the same text. On Linux and macOS, native branch switches also journal checked link
+creation, removal, and retargeting. The destination must remain inside
+the checkout; a later local edit is not overwritten during recovery.
+Windows does not support these in-place link transitions.
