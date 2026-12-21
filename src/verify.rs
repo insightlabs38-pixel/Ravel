@@ -517,25 +517,47 @@ fn verify_in_batches<T>(
     // Retain at most one 64 KiB batch of distinct Blob identifiers.
     // The walker remains authoritative for type, count, and budget.
     let mut pending = Vec::new();
+    let mut batch_failure = None;
     let result = verify(&mut |id| {
         pending.push(id);
         if pending.len() == MAX_PENDING {
-            let result = verify_blobs_parallel(repo.pool(), &pending);
+            if let Err(failure) = verify_blobs_parallel(repo.pool(), &pending) {
+                let kind = failure.error.kind();
+                batch_failure = Some(failure);
+                // Stop the walk. Its current Blob is not necessarily the
+                // failed Blob in this wave, so replace this contextualized
+                // control error with the real failure below.
+                return Err(io::Error::from(kind));
+            }
             pending.clear();
-            result?;
         }
         Ok(())
     });
-    verify_blobs_parallel(repo.pool(), &pending)?;
+    if let Some(failure) = batch_failure {
+        return Err(failure.contextual());
+    }
+    verify_blobs_parallel(repo.pool(), &pending).map_err(BlobFailure::contextual)?;
     result
 }
 
-/// Fully verify each listed Blob. The reported error is the one for the
-/// earliest listed Blob that fails, independent of thread scheduling.
-pub(crate) fn verify_blobs_parallel(
+#[derive(Debug)]
+struct BlobFailure {
+    id: ObjectId,
+    error: io::Error,
+}
+
+impl BlobFailure {
+    fn contextual(self) -> io::Error {
+        with_object(self.error, Kind::Blob, self.id)
+    }
+}
+
+/// Fully verify each listed Blob. Report the exact earliest failing Blob
+/// independently of where the graph walker flushed the wave.
+fn verify_blobs_parallel(
     pool: &crate::pool::LoosePool,
     blobs: &[ObjectId],
-) -> io::Result<()> {
+) -> Result<(), BlobFailure> {
     use std::sync::{
         Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -546,7 +568,10 @@ pub(crate) fn verify_blobs_parallel(
         .min(8)
         .min(blobs.len().div_ceil(SEQUENTIAL_BELOW).max(1));
     if workers <= 1 {
-        return blobs.iter().try_for_each(|&id| pool.verify_blob(id));
+        return blobs.iter().try_for_each(|&id| {
+            pool.verify_blob(id)
+                .map_err(|error| BlobFailure { id, error })
+        });
     }
     let next = AtomicUsize::new(0);
     let failed: Mutex<Option<(usize, io::Error)>> = Mutex::new(None);
@@ -572,7 +597,10 @@ pub(crate) fn verify_blobs_parallel(
         }
     });
     match failed.into_inner().unwrap_or_else(|e| e.into_inner()) {
-        Some((_, error)) => Err(error),
+        Some((index, error)) => Err(BlobFailure {
+            id: blobs[index],
+            error,
+        }),
         None => Ok(()),
     }
 }
@@ -1803,6 +1831,28 @@ mod parallel_blob_tests {
     }
 
     #[test]
+    fn a_full_wave_reports_the_missing_object_not_its_flush_boundary() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = Repository::initialize(temp.path()).unwrap();
+        let good = repo.pool().put_blob(b"fixture".as_slice(), 7).unwrap();
+        let missing = ObjectId([42; 32]);
+        assert_ne!(good, missing);
+        let fail = verify_in_batches(&repo, true, |check| {
+            for at in 0..2048 {
+                let id = if at == 15 { missing } else { good };
+                // The production graph walker adds context for the current
+                // object. An earlier parallel failure must replace it.
+                check(id).map_err(|error| with_object(error, Kind::Blob, id))?;
+            }
+            Ok(())
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(fail.contains(&missing.to_string()), "{fail}");
+        assert!(!fail.contains(&good.to_string()), "{fail}");
+    }
+
+    #[test]
     fn parallel_blob_proofs_report_the_earliest_listed_failure() {
         let temp = tempfile::tempdir().unwrap();
         let pool = crate::pool::LoosePool::open(temp.path()).unwrap();
@@ -1832,14 +1882,19 @@ mod parallel_blob_tests {
                 .try_for_each(|&id| pool.verify_blob(id))
                 .unwrap_err()
                 .to_string();
-            let parallel = verify_blobs_parallel(&pool, &blobs)
-                .unwrap_err()
-                .to_string();
-            assert_eq!(parallel, sequential);
+            let parallel = verify_blobs_parallel(&pool, &blobs).unwrap_err();
+            assert_eq!(parallel.id, blobs[300]);
+            assert_eq!(parallel.error.to_string(), sequential);
+            let message = parallel.contextual().to_string();
+            assert!(message.contains(&blobs[300].to_string()));
+            assert!(!message.contains(&blobs[1100].to_string()));
         }
         let mut reversed = blobs.clone();
         reversed.reverse();
-        assert!(verify_blobs_parallel(&pool, &reversed).is_err());
+        assert_eq!(
+            verify_blobs_parallel(&pool, &reversed).unwrap_err().id,
+            blobs[1100]
+        );
         verify_blobs_parallel(&pool, &blobs[..300]).unwrap();
     }
 }
