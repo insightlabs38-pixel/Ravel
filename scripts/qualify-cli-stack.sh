@@ -28,6 +28,8 @@ ulimit -s 1024
 "$binary" log --help >/dev/null
 "$binary" project rollout trace-artifact --help >/dev/null
 "$binary" dev status --help >/dev/null
+"$binary" dev validate --help >/dev/null
+"$binary" dev up --help >/dev/null
 "$binary" git import --help >/dev/null
 "$binary" git export --help >/dev/null
 "$binary" git bridge-push --help >/dev/null

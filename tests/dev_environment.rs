@@ -1,4 +1,15 @@
-use ravel::dev_spec::DevSpec;
+use ravel::{
+    dev_spec::DevSpec,
+    format::Identity,
+    object::ObjectId,
+    project::{ComponentSpec, Project},
+    repository::Repository,
+};
+use std::{
+    fs,
+    path::Path,
+    process::{Command, Output},
+};
 
 fn example(image: &str) -> String {
     format!(
@@ -55,36 +66,191 @@ fn strict_dev_definition_pins_images_and_renders_only_bounded_loopback_services(
     );
 }
 
+fn invoke(root: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_ravel"))
+        .arg("--at")
+        .arg(root)
+        .arg("--json")
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn json_success(out: Output) -> serde_json::Value {
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+fn commit_spec(repo: &Repository, bytes: &str) -> ObjectId {
+    fs::write(repo.info().root.join("development.toml"), bytes).unwrap();
+    repo.stage_files(vec!["development.toml".parse().unwrap()])
+        .unwrap();
+    commit(repo)
+}
+
+fn commit(repo: &Repository) -> ObjectId {
+    repo.commit_staged(
+        &"main".parse().unwrap(),
+        Identity {
+            name: b"Fixture".to_vec(),
+            email: b"fixture@example.test".to_vec(),
+            seconds: 1,
+            offset_minutes: 0,
+        },
+        b"Track development definition".to_vec(),
+    )
+    .unwrap()
+}
+
+fn bind(project: &Project, repo: &Repository, name: &str) {
+    project
+        .add_component(
+            repo,
+            ComponentSpec {
+                name: name.into(),
+                mount: name.into(),
+                role: "source".into(),
+                requires: Vec::new(),
+            },
+        )
+        .unwrap();
+}
+
+#[test]
+fn development_definitions_use_exact_commits_and_published_component_pins_without_docker() {
+    let t = tempfile::tempdir().unwrap();
+    let [app, lib, project] = ["app", "lib", "project"].map(|name| {
+        let dir = t.path().join(name);
+        fs::create_dir(&dir).unwrap();
+        dir
+    });
+    let app_repo = Repository::initialize(&app).unwrap();
+    let lib_repo = Repository::initialize(&lib).unwrap();
+    let project_model = Project::initialize(&project, "development").unwrap();
+    let original = example(&format!("busybox@sha256:{}", "a".repeat(64)));
+    let wrong = original.replace("$UNCHANGED", "changed");
+    let old_commit = commit_spec(&app_repo, &original).to_string();
+    commit_spec(&lib_repo, &wrong);
+    bind(&project_model, &app_repo, "app");
+    bind(&project_model, &lib_repo, "lib");
+    let create = |extra: &[&str]| {
+        let mut args = vec!["project", "snapshot", "create"];
+        args.extend(extra);
+        json_success(invoke(&project, &args))["snapshot"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let old_snapshot = create(&[]);
+    let new_commit = commit_spec(&app_repo, &wrong).to_string();
+    let new_snapshot = create(&["--pin", "app=@"]);
+    assert_ne!(old_snapshot, new_snapshot);
+    fs::write(app.join("development.toml"), "uncommitted invalid TOML").unwrap();
+    let by_commit = json_success(invoke(
+        &app,
+        &[
+            "dev",
+            "validate",
+            "development.toml",
+            "--revision",
+            &old_commit,
+        ],
+    ));
+    let by_snapshot = |snap: &str, component: &str| {
+        json_success(invoke(
+            &project,
+            &[
+                "dev",
+                "validate",
+                "development.toml",
+                "--snapshot",
+                snap,
+                "--component",
+                component,
+            ],
+        ))
+    };
+    let pinned = by_snapshot(&old_snapshot, "app");
+    let newer = by_snapshot(&new_snapshot, "app");
+    let other = by_snapshot(&old_snapshot, "lib");
+    assert_eq!(by_commit["source"]["kind"], "repository");
+    assert_eq!(pinned["source"]["kind"], "project");
+    assert_eq!(by_commit["source"]["commit"], old_commit);
+    assert_eq!(pinned["source"]["snapshot"], old_snapshot);
+    assert_eq!(newer["source"]["commit"], new_commit);
+    assert_eq!(
+        by_commit["source"]["repository"],
+        pinned["source"]["repository"]
+    );
+    assert_eq!(by_commit["source"]["config"], pinned["source"]["config"]);
+    assert_eq!(by_commit["identity"], pinned["identity"]);
+    assert_ne!(newer["identity"], pinned["identity"]);
+    assert_eq!(newer["identity"], other["identity"]);
+    assert_ne!(other["source"]["repository"], newer["source"]["repository"]);
+    assert_eq!(pinned["started"], false);
+    for args in [
+        vec![
+            "dev",
+            "validate",
+            "development.toml",
+            "--snapshot",
+            &old_snapshot,
+        ],
+        vec![
+            "dev",
+            "validate",
+            "development.toml",
+            "--snapshot",
+            &old_snapshot,
+            "--component",
+            "absent",
+        ],
+        vec![
+            "dev",
+            "validate",
+            "../development.toml",
+            "--snapshot",
+            &old_snapshot,
+            "--component",
+            "app",
+        ],
+        vec![
+            "dev",
+            "up",
+            "candidate",
+            "development.toml",
+            "--snapshot",
+            &old_snapshot,
+            "--component",
+            "app",
+        ],
+    ] {
+        assert!(!invoke(&project, &args).status.success(), "{args:?}");
+    }
+    assert!(!project.join(".ravel-project/dev").exists());
+    assert!(!app.join(".ravel/dev").exists());
+}
+
 #[cfg(target_os = "linux")]
 mod hosted {
     use super::*;
-    use ravel::repository::Repository;
     use std::{
-        fs,
         io::{Read, Write},
         net::{SocketAddr, TcpStream},
-        path::Path,
-        process::{Command, Output},
         time::Duration,
     };
 
     fn cmd(root: &Path, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_ravel"))
-            .arg("--at")
-            .arg(root)
-            .args(["--json", "dev"])
-            .args(args)
-            .output()
-            .unwrap()
+        let mut dev_args = vec!["dev"];
+        dev_args.extend(args);
+        invoke(root, &dev_args)
     }
     fn success(root: &Path, args: &[&str]) -> serde_json::Value {
-        let out = cmd(root, args);
-        assert!(
-            out.status.success(),
-            "{args:?}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        serde_json::from_slice(&out.stdout).unwrap()
+        json_success(cmd(root, args))
     }
     fn get(endpoint: SocketAddr, phase: &str) -> String {
         let mut stream = TcpStream::connect_timeout(&endpoint, Duration::from_secs(3))
@@ -358,6 +524,91 @@ ports=[{{target=8080}}]
         let log = after["log"].as_str().unwrap();
         assert!(log.contains("second-generation-failed"), "{log}");
         assert!(!log.contains("app-ready"), "{log}");
+    }
+
+    #[test]
+    #[ignore = "requires Docker Compose and a preloaded trusted image"]
+    fn pinned_project_dev_stays_on_one_verified_snapshot_until_stopped() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path();
+        let component_root = root.join("app");
+        let project_root = root.join("project");
+        fs::create_dir(&component_root).unwrap();
+        fs::create_dir(&project_root).unwrap();
+        let app = Repository::initialize(&component_root).unwrap();
+        let project = Project::initialize(&project_root, "pinned-dev").unwrap();
+        let spec = example(&image());
+        let original = commit_spec(&app, &spec).to_string();
+        bind(&project, &app, "app");
+        let snapshot = |args: &[&str]| {
+            let mut command = vec!["project", "snapshot", "create"];
+            command.extend(args);
+            json_success(invoke(&project_root, &command))["snapshot"]["id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let first = snapshot(&[]);
+        let next = commit_spec(&app, &format!("# different tracked bytes\n{spec}")).to_string();
+        let second = snapshot(&["--pin", "app=@"]);
+        assert_ne!(next, original);
+        assert_ne!(first, second);
+        fs::write(
+            component_root.join("development.toml"),
+            "invalid dirty bytes",
+        )
+        .unwrap();
+
+        struct StopProject<'a>(&'a Path);
+        impl Drop for StopProject<'_> {
+            fn drop(&mut self) {
+                let _ = cmd(self.0, &["down", "demo", "--project"]);
+            }
+        }
+        let _stop = StopProject(&project_root);
+        let up = |id: &str| {
+            cmd(
+                &project_root,
+                &[
+                    "up",
+                    "demo",
+                    "development.toml",
+                    "--snapshot",
+                    id,
+                    "--component",
+                    "app",
+                    "--trusted-docker",
+                ],
+            )
+        };
+        let status = || success(&project_root, &["status", "demo", "--project"]);
+        let boot = json_success(up(&first));
+        assert_eq!(boot["environment"]["source"]["snapshot"], first);
+        assert_eq!(boot["environment"]["source"]["commit"], original);
+        let service = service_id(&boot, "app");
+        let repeated = json_success(up(&first));
+        assert_eq!(service_id(&repeated, "app"), service);
+        let other = up(&second);
+        assert!(!other.status.success());
+        assert!(String::from_utf8_lossy(&other.stderr).contains("configuration or source changed"));
+        assert_eq!(
+            status()["environment"]["source"],
+            boot["environment"]["source"]
+        );
+        let port = success(&project_root, &["port", "demo", "app", "8080", "--project"]);
+        let address = port["address"].as_str().unwrap().parse().unwrap();
+        assert!(get(address, "pinned Snapshot").ends_with("underlying"));
+        success(&project_root, &["down", "demo", "--project"]);
+        let rebased = json_success(up(&second));
+        assert_eq!(rebased["environment"]["source"]["snapshot"], second);
+        assert_eq!(
+            rebased["environment"]["identity"],
+            boot["environment"]["identity"]
+        );
+        assert_ne!(service_id(&rebased, "app"), service);
+        assert_eq!(status()["environment"]["source"]["commit"], next);
+        success(&project_root, &["down", "demo", "--project"]);
+        assert_eq!(status()["environment"]["source"]["snapshot"], second);
     }
 
     #[test]

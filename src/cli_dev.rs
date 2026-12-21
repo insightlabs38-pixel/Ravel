@@ -1,5 +1,10 @@
-use clap::Subcommand;
-use ravel::dev_spec::DevSpec;
+use clap::{Args, Subcommand};
+use ravel::{
+    dev_spec::{DevSource, DevSpec, PinnedDevDefinition},
+    path::RepoPath,
+    selector::Revision,
+    snapshots::SnapshotSelector,
+};
 use serde_json::json;
 use std::{
     fs::File,
@@ -7,17 +12,87 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[derive(Args)]
+pub(super) struct DefinitionArgs {
+    file: PathBuf,
+    /// Read this tracked repository path from an immutable Commit.
+    #[arg(long, conflicts_with = "snapshot")]
+    revision: Option<Revision>,
+    /// Read this tracked component path from a published Project Snapshot.
+    #[arg(long, requires = "component")]
+    snapshot: Option<SnapshotSelector>,
+    /// Name of the component containing the definition.
+    #[arg(long, requires = "snapshot")]
+    component: Option<String>,
+}
+
+enum LoadedDefinition {
+    Local(DevSpec),
+    Pinned(PinnedDevDefinition),
+}
+
+impl LoadedDefinition {
+    fn definition(&self) -> &DevSpec {
+        match self {
+            Self::Local(spec) => spec,
+            Self::Pinned(plan) => plan.definition(),
+        }
+    }
+    fn source(&self) -> Option<&DevSource> {
+        match self {
+            Self::Local(_) => None,
+            Self::Pinned(plan) => Some(plan.source()),
+        }
+    }
+}
+
+impl DefinitionArgs {
+    fn load(&self, cli: &crate::Cli) -> io::Result<LoadedDefinition> {
+        if let Some(revision) = &self.revision {
+            let repo = crate::repository_at(cli)?;
+            return Ok(LoadedDefinition::Pinned(
+                repo.dev_definition(revision, &self.tracked_path()?)?,
+            ));
+        }
+        if let (Some(snapshot), Some(component)) = (&self.snapshot, &self.component) {
+            let at = cli
+                .at
+                .clone()
+                .map(Ok)
+                .unwrap_or_else(std::env::current_dir)?;
+            let project = crate::cli_project::project_at(&at)?;
+            return Ok(LoadedDefinition::Pinned(project.dev_definition(
+                snapshot,
+                component,
+                &self.tracked_path()?,
+            )?));
+        }
+        Ok(LoadedDefinition::Local(read(&self.file)?))
+    }
+
+    fn tracked_path(&self) -> io::Result<RepoPath> {
+        self.file
+            .to_str()
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "tracked path must be UTF-8")
+            })?
+            .parse()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
+    }
+}
+
 #[derive(Subcommand)]
 pub(super) enum DevCommand {
     /// Validate a strict service definition without contacting Docker.
-    Validate { file: PathBuf },
+    Validate(DefinitionArgs),
     /// Start an explicitly trusted local Docker Compose environment.
     Up {
         name: String,
-        file: PathBuf,
+        #[command(flatten)]
+        definition: DefinitionArgs,
         #[arg(long)]
         trusted_docker: bool,
-        #[arg(long)]
+        #[arg(long, conflicts_with = "revision")]
         project: bool,
     },
     /// Stop services and preserve the last combined logs.
@@ -61,23 +136,30 @@ pub(super) enum DevCommand {
     },
 }
 pub(super) fn run(cli: &crate::Cli, cmd: &DevCommand) -> io::Result<()> {
-    if let DevCommand::Validate { file } = cmd {
-        let spec = read(file)?;
+    if let DevCommand::Validate(definition) = cmd {
+        let loaded = definition.load(cli)?;
+        let spec = loaded.definition();
+        let source = loaded.source();
         let id = spec.identity()?;
         let order = spec.order()?;
         let mut out = io::stdout().lock();
         if cli.json {
-            return writeln!(
-                out,
-                "{}",
-                json!({"schema":1,"identity":id.to_string(),"services":order,"started":false})
-            );
+            let mut report =
+                json!({"schema":1,"identity":id.to_string(),"services":order,"started":false});
+            if let Some(source) = source {
+                report["source"] = json!(source);
+            }
+            return writeln!(out, "{report}");
         }
-        return writeln!(
+        writeln!(
             out,
             "Validated development environment {id}: {}. No services started.",
             order.join(" -> ")
-        );
+        )?;
+        if let Some(source) = source {
+            writeln!(out, "Definition: {}", json!(source))?;
+        }
+        return Ok(());
     }
     #[cfg(unix)]
     {
@@ -86,7 +168,7 @@ pub(super) fn run(cli: &crate::Cli, cmd: &DevCommand) -> io::Result<()> {
                 name,
                 project,
                 trusted_docker,
-                ..
+                definition,
             } => {
                 if !trusted_docker {
                     return Err(io::Error::new(
@@ -94,7 +176,7 @@ pub(super) fn run(cli: &crate::Cli, cmd: &DevCommand) -> io::Result<()> {
                         "dev up requires --trusted-docker and locally available pinned images",
                     ));
                 }
-                (name, *project, true)
+                (name, *project || definition.snapshot.is_some(), true)
             }
             DevCommand::Down { name, project }
             | DevCommand::Status { name, project }
@@ -102,10 +184,10 @@ pub(super) fn run(cli: &crate::Cli, cmd: &DevCommand) -> io::Result<()> {
             | DevCommand::Port { name, project, .. }
             | DevCommand::Restart { name, project, .. }
             | DevCommand::Shell { name, project, .. } => (name, *project, false),
-            DevCommand::Validate { .. } => unreachable!(),
+            DevCommand::Validate(_) => unreachable!(),
         };
-        let parsed = if let DevCommand::Up { file, .. } = cmd {
-            Some(read(file)?)
+        let parsed = if let DevCommand::Up { definition, .. } = cmd {
+            Some(definition.load(cli)?)
         } else {
             None
         };
@@ -114,7 +196,13 @@ pub(super) fn run(cli: &crate::Cli, cmd: &DevCommand) -> io::Result<()> {
         let mut out = io::stdout().lock();
         let value = match cmd {
             DevCommand::Up { .. } => {
-                json!({"schema":1,"environment":env.up(&parsed.ok_or_else(|| io::Error::other("missing development definition"))?)?})
+                let started = match parsed
+                    .ok_or_else(|| io::Error::other("missing development definition"))?
+                {
+                    LoadedDefinition::Local(spec) => env.up(&spec)?,
+                    LoadedDefinition::Pinned(plan) => env.up_pinned(&plan)?,
+                };
+                json!({"schema":1,"environment":started})
             }
             DevCommand::Down { .. } => {
                 env.down()?;
@@ -144,7 +232,7 @@ pub(super) fn run(cli: &crate::Cli, cmd: &DevCommand) -> io::Result<()> {
                 drop(out);
                 return env.shell(service, argv);
             }
-            DevCommand::Validate { .. } => unreachable!(),
+            DevCommand::Validate(_) => unreachable!(),
         };
         if cli.json {
             writeln!(out, "{value}")

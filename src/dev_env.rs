@@ -1,6 +1,10 @@
 //! Local Compose development lifecycle. This is separate from deployment
 //! generations and never executes a user-supplied Compose document.
-use crate::{dev_spec::DevSpec, oci::Docker, project_manifest::valid_name};
+use crate::{
+    dev_spec::{DevSource, DevSpec, PinnedDevDefinition},
+    oci::Docker,
+    project_manifest::valid_name,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -41,6 +45,8 @@ struct State {
     identity: String,
     spec: DevSpec,
     phase: Phase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source: Option<DevSource>,
 }
 
 const LOG_MAGIC: &[u8; 8] = b"RVDLOG1\n";
@@ -66,6 +72,8 @@ pub struct DevStatus {
     pub identity: String,
     pub desired: String,
     pub services: Vec<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<DevSource>,
 }
 impl DevEnv {
     pub fn open(metadata: &Path, name: &str, create: bool) -> io::Result<Self> {
@@ -111,26 +119,15 @@ impl DevEnv {
     }
 
     pub fn up(&self, spec: &DevSpec) -> io::Result<DevStatus> {
-        let identity = spec.identity()?.to_string();
-        let mut state = match self.optional_state()? {
-            Some(old) if old.identity == identity => old,
-            Some(old) if old.phase == Phase::Stopped => State {
-                identity,
-                spec: spec.clone(),
-                ..old
-            },
-            Some(_) => {
-                return Err(invalid(
-                    "development configuration changed; stop the existing environment before replacing it",
-                ));
-            }
-            None => State {
-                project: Uuid::new_v4(),
-                identity,
-                spec: spec.clone(),
-                phase: Phase::Stopped,
-            },
-        };
+        self.up_from(spec, None)
+    }
+
+    pub fn up_pinned(&self, plan: &PinnedDevDefinition) -> io::Result<DevStatus> {
+        self.up_from(plan.definition(), Some(plan.source().clone()))
+    }
+
+    fn up_from(&self, spec: &DevSpec, source: Option<DevSource>) -> io::Result<DevStatus> {
+        let mut state = start_state(self.optional_state()?, spec, source)?;
         let docker = Docker::local(&self.root)?;
         let uid = rustix::process::geteuid().as_raw();
         let gid = rustix::process::getegid().as_raw();
@@ -593,6 +590,35 @@ impl DevEnv {
     }
 }
 
+fn start_state(
+    prior: Option<State>,
+    spec: &DevSpec,
+    source: Option<DevSource>,
+) -> io::Result<State> {
+    let identity = spec.identity()?.to_string();
+    Ok(match prior {
+        Some(old) if old.identity == identity && old.source == source => old,
+        Some(old) if old.phase == Phase::Stopped => State {
+            identity,
+            spec: spec.clone(),
+            source,
+            ..old
+        },
+        Some(_) => {
+            return Err(invalid(
+                "development configuration or source changed; stop the existing environment before replacing it",
+            ));
+        }
+        None => State {
+            project: Uuid::new_v4(),
+            identity,
+            spec: spec.clone(),
+            phase: Phase::Stopped,
+            source,
+        },
+    })
+}
+
 fn framed_log(attempt: Uuid, bytes: &[u8]) -> Vec<u8> {
     let tail = &bytes[bytes.len().saturating_sub(CAP - LOG_HEADER)..];
     let mut framed = Vec::with_capacity(LOG_HEADER + tail.len());
@@ -626,6 +652,7 @@ fn summary(state: &State, services: Vec<Value>) -> DevStatus {
         identity: state.identity.clone(),
         desired: desired.into(),
         services,
+        source: state.source.clone(),
     }
 }
 fn require_service(state: &State, name: &str) -> io::Result<()> {
@@ -721,6 +748,59 @@ mod log_attempt_tests {
     use super::*;
 
     #[test]
+    fn exact_definition_source_guards_active_and_resuming_configurations() {
+        let folder = tempfile::tempdir().unwrap();
+        let spec = DevSpec::parse(&format!(
+            "schema=1\n[services.app]\nimage='busybox@sha256:{}'\nargv=['/bin/true']\n",
+            "a".repeat(64),
+        ))
+        .unwrap();
+        let repo = Uuid::new_v4();
+        let origin = |n| DevSource::Repository {
+            repository: repo,
+            commit: crate::object::ObjectId([n; 32]).to_string(),
+            config: crate::object::ObjectId([3; 32]).to_string(),
+            path: "definition.toml".into(),
+        };
+        let active = Some(origin(1));
+        let different = Some(origin(2));
+        let env = DevEnv::open(folder.path(), "pinned", true).unwrap();
+        let mut state = start_state(None, &spec, active.clone()).unwrap();
+        let id = state.project;
+        state.phase = Phase::Starting;
+        env.persist(&state).unwrap();
+        for attempt in [None, different.clone()] {
+            assert!(start_state(env.optional_state().unwrap(), &spec, attempt).is_err());
+        }
+        assert_eq!(
+            start_state(env.optional_state().unwrap(), &spec, active.clone())
+                .unwrap()
+                .phase,
+            Phase::Starting
+        );
+        state.phase = Phase::Active;
+        env.persist(&state).unwrap();
+        assert!(start_state(env.optional_state().unwrap(), &spec, different.clone()).is_err());
+        state.phase = Phase::Stopped;
+        env.persist(&state).unwrap();
+        let next = start_state(env.optional_state().unwrap(), &spec, different.clone()).unwrap();
+        assert_eq!(next.project, id);
+        assert_eq!(next.identity, state.identity);
+        assert_eq!(next.source, different);
+        assert!(env.state().unwrap().source == active);
+        let legacy = start_state(None, &spec, None).unwrap();
+        env.persist(&legacy).unwrap();
+        assert!(
+            !serde_json::to_value(legacy)
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .contains_key("source")
+        );
+        assert!(env.state().unwrap().source.is_none());
+    }
+
+    #[test]
     fn stopped_log_never_returns_a_different_attempts_saved_output() {
         let folder = tempfile::tempdir().unwrap();
         let env = DevEnv::open(folder.path(), "fixture", true).unwrap();
@@ -734,6 +814,7 @@ mod log_attempt_tests {
             identity: spec.identity().unwrap().to_string(),
             spec,
             phase: Phase::Stopped,
+            source: None,
         };
         env.write("last.log", b"legacy output").unwrap();
         assert_eq!(env.stopped_log(&state).unwrap(), b"legacy output");
@@ -786,6 +867,7 @@ mod log_attempt_tests {
                 identity: spec.identity().unwrap().to_string(),
                 spec: spec.clone(),
                 phase: Phase::Stopped,
+                source: None,
             };
             let original = env.ensure_log_attempt(&old, true).unwrap();
             env.write("last-capture.log", &framed_log(original.id, b"old capture"))

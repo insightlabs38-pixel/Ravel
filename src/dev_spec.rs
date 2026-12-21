@@ -1,6 +1,10 @@
 //! Bounded declarative local development services. The generated Compose
 //! document has no user-defined privileged flags, bind mounts or host network.
-use crate::{object::ObjectId, pipeline::valid_image, project_manifest::valid_name};
+use crate::{
+    format::Mode, object::ObjectId, path::RepoPath, pipeline::valid_image, project::Project,
+    project_manifest::valid_name, repository::Repository, selector::Revision,
+    snapshots::SnapshotSelector,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -16,6 +20,128 @@ pub struct DevSpec {
     pub schema: u8,
     pub services: BTreeMap<String, Service>,
 }
+/// Identifies the immutable definition consulted, not admission or CI authority.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DevSource {
+    Repository {
+        repository: uuid::Uuid,
+        commit: String,
+        config: String,
+        path: String,
+    },
+    Project {
+        project: uuid::Uuid,
+        snapshot: String,
+        component: uuid::Uuid,
+        repository: uuid::Uuid,
+        commit: String,
+        config: String,
+        path: String,
+    },
+}
+
+/// A parsed definition paired with its verified immutable source.
+pub struct PinnedDevDefinition {
+    definition: DevSpec,
+    source: DevSource,
+}
+
+impl PinnedDevDefinition {
+    pub fn definition(&self) -> &DevSpec {
+        &self.definition
+    }
+    pub fn source(&self) -> &DevSource {
+        &self.source
+    }
+}
+
+impl Repository {
+    pub fn dev_definition(
+        &self,
+        revision: &Revision,
+        path: &RepoPath,
+    ) -> io::Result<PinnedDevDefinition> {
+        let selected = self.inspect_revision(revision)?;
+        let (definition, config) = tracked_definition(self, selected.commit.root, path)?;
+        let source = DevSource::Repository {
+            repository: self.info().id,
+            commit: selected.id.to_string(),
+            config: config.to_string(),
+            path: path.as_str().into(),
+        };
+        Ok(PinnedDevDefinition { definition, source })
+    }
+}
+
+impl Project {
+    pub fn dev_definition(
+        &self,
+        selector: &SnapshotSelector,
+        component: &str,
+        path: &RepoPath,
+    ) -> io::Result<PinnedDevDefinition> {
+        let snapshot = self.resolve_snapshot(selector)?;
+        let manifest = self.snapshot_manifest(snapshot.manifest)?.manifest;
+        let component = manifest
+            .components
+            .iter()
+            .find(|entry| entry.name == component)
+            .ok_or_else(|| invalid("development component is not in this Snapshot"))?;
+        let pin = snapshot
+            .pins
+            .iter()
+            .find(|pin| pin.component == component.id && pin.repository == component.repository)
+            .ok_or_else(|| invalid("development component lacks its exact Snapshot pin"))?;
+        let bindings = crate::project::bindings(&self.connection()?)?;
+        let repo = crate::snapshots::bound_repository(&bindings, component.id, pin.repository)?;
+        if crate::history::load_commit(&repo, pin.commit)?.root != pin.tree {
+            return Err(invalid(
+                "development component tree differs from its Snapshot pin",
+            ));
+        }
+        let (definition, config) = tracked_definition(&repo, pin.tree, path)?;
+        let source = DevSource::Project {
+            project: snapshot.project,
+            snapshot: snapshot.id.to_string(),
+            component: component.id,
+            repository: pin.repository,
+            commit: pin.commit.to_string(),
+            config: config.to_string(),
+            path: path.as_str().into(),
+        };
+        Ok(PinnedDevDefinition { definition, source })
+    }
+}
+
+fn tracked_definition(
+    repo: &Repository,
+    tree: ObjectId,
+    path: &RepoPath,
+) -> io::Result<(DevSpec, ObjectId)> {
+    let (mode, config) = crate::restore::tree_entry(repo, tree, path)?.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "development definition is not in the selected tree",
+        )
+    })?;
+    if !matches!(mode, Mode::File | Mode::Executable) {
+        return Err(invalid(
+            "development definition must be an ordinary tracked file",
+        ));
+    }
+    let size = repo.pool().blob_length(config)?;
+    if size > LIMIT as u64 {
+        return Err(invalid(
+            "development environment exceeds its definition limit",
+        ));
+    }
+    let mut raw = Vec::with_capacity(size as usize);
+    repo.pool().copy_blob_sized(config, size, &mut raw)?;
+    let definition = DevSpec::parse(std::str::from_utf8(&raw).map_err(io::Error::other)?)?;
+    Ok((definition, config))
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Service {
