@@ -791,6 +791,156 @@ struct S3PinBackupInspectArgs {
     admission: S3PinBackupAdmission,
 }
 
+// Keep large release and range builders off the nested S3 command frame.
+#[cfg(feature = "s3")]
+#[derive(clap::Args)]
+struct S3ReleasePushArgs {
+    archive: PathBuf,
+    #[arg(long)]
+    expect: ObjectId,
+    /// Explicit logical artifact admission for a large archive.
+    #[arg(long)]
+    artifact_budget: Option<u64>,
+    #[command(flatten)]
+    source_admission: crate::cli_project::ReleaseSourceAdmission,
+    /// Bound S3 payload bytes independently of source and logical artifact admission.
+    #[arg(long)]
+    transfer_byte_budget: Option<u64>,
+    /// Verify the sealed source in private packed repositories, without changing the archive.
+    #[arg(long)]
+    packed_source: bool,
+}
+
+#[cfg(feature = "s3")]
+#[derive(clap::Args)]
+struct S3ReleaseFetchArgs {
+    id: ObjectId,
+    #[arg(long)]
+    into: PathBuf,
+    /// Explicit logical artifact admission before requesting any payload.
+    #[arg(long)]
+    artifact_budget: Option<u64>,
+    /// Keep independently verified parts in this private Unix directory.
+    #[arg(long)]
+    resume_dir: Option<PathBuf>,
+    /// Limit verified part cache storage; defaults to 512 MiB.
+    #[arg(long, requires = "resume_dir")]
+    resume_byte_budget: Option<u64>,
+    #[command(flatten)]
+    source_admission: crate::cli_project::ReleaseSourceAdmission,
+    /// Bound S3 payload bytes independently of source and logical artifact admission.
+    #[arg(long)]
+    transfer_byte_budget: Option<u64>,
+    /// Verify the sealed source in private packed repositories, without changing the archive.
+    #[arg(long)]
+    packed_source: bool,
+}
+
+#[cfg(feature = "s3")]
+#[derive(clap::Args)]
+struct S3ReleaseFetchSourceArgs {
+    id: ObjectId,
+    #[arg(long)]
+    into: PathBuf,
+    /// Restore native source using independent packed repositories.
+    #[arg(long)]
+    packed_source: bool,
+    #[arg(long)]
+    resume_dir: Option<PathBuf>,
+    #[arg(long, requires = "resume_dir")]
+    resume_byte_budget: Option<u64>,
+    #[arg(long)]
+    transfer_byte_budget: Option<u64>,
+    #[command(flatten)]
+    source_admission: crate::cli_project::ReleaseSourceAdmission,
+}
+
+#[cfg(feature = "s3")]
+#[derive(clap::Args)]
+struct S3ReleaseFetchOutputsArgs {
+    id: ObjectId,
+    #[arg(long)]
+    artifact: ObjectId,
+    #[arg(long)]
+    into: PathBuf,
+    /// Recover only this exact output path; repeat for more.
+    #[arg(long = "select")]
+    paths: Vec<ravel::path::RepoPath>,
+    /// Maximum logical bytes across the selected outputs.
+    #[arg(long)]
+    artifact_budget: Option<u64>,
+    /// Keep independently verified parts in this private Unix directory.
+    #[arg(long)]
+    resume_dir: Option<PathBuf>,
+    /// Limit verified part cache storage; defaults to 512 MiB.
+    #[arg(long, requires = "resume_dir")]
+    resume_byte_budget: Option<u64>,
+    /// Bound S3 payload bytes independently of source and logical artifact admission.
+    #[arg(long)]
+    transfer_byte_budget: Option<u64>,
+}
+
+#[cfg(feature = "s3")]
+#[derive(clap::Args)]
+struct S3ArtifactPushArgs {
+    id: ObjectId,
+    #[arg(long)]
+    project: bool,
+    /// Maximum logical artifact bytes to publish. Defaults to 512 MiB.
+    #[arg(long)]
+    artifact_budget: Option<u64>,
+}
+
+#[cfg(feature = "s3")]
+#[derive(clap::Args)]
+struct S3ArtifactFetchArgs {
+    id: ObjectId,
+    #[arg(long)]
+    into: PathBuf,
+    /// Recover only this exact file; repeat for several paths.
+    #[arg(long = "select")]
+    paths: Vec<ravel::path::RepoPath>,
+    /// Maximum logical bytes across selected paths. Defaults to 512 MiB.
+    #[arg(long)]
+    artifact_budget: Option<u64>,
+    /// Keep independently verified parts in this private Unix directory.
+    #[arg(long)]
+    resume_dir: Option<PathBuf>,
+    /// Limit verified part cache storage; defaults to 512 MiB.
+    #[arg(long, requires = "resume_dir")]
+    resume_byte_budget: Option<u64>,
+}
+
+#[cfg(feature = "s3")]
+#[derive(clap::Args)]
+struct S3BlobRangeWitnessArgs {
+    id: ObjectId,
+    #[arg(long)]
+    into: PathBuf,
+}
+
+#[cfg(feature = "s3")]
+#[derive(clap::Args)]
+struct S3BlobRangeArgs {
+    id: ObjectId,
+    #[arg(long)]
+    expect_layout: ObjectId,
+    #[arg(long)]
+    offset: u64,
+    #[arg(long)]
+    length: u64,
+    #[arg(long)]
+    into: PathBuf,
+    /// Maximum checked body bytes to read. Defaults to 64 MiB.
+    #[arg(long)]
+    download_budget: Option<u64>,
+    /// Read smaller checked windows from an exact independently pinned witness.
+    #[arg(long, requires = "expect_witness")]
+    witness: Option<PathBuf>,
+    #[arg(long, requires = "witness")]
+    expect_witness: Option<ObjectId>,
+}
+
 #[cfg(feature = "s3")]
 #[derive(Subcommand)]
 enum S3Command {
@@ -809,22 +959,7 @@ enum S3Command {
     /// Inspect one exact backup manifest and budget requirements without requesting any parts.
     PinBackupInspect(S3PinBackupInspectArgs),
     /// Publish an immutable verified static release archive.
-    ReleasePush {
-        archive: PathBuf,
-        #[arg(long)]
-        expect: ObjectId,
-        /// Explicit logical artifact admission for a large archive.
-        #[arg(long)]
-        artifact_budget: Option<u64>,
-        #[command(flatten)]
-        source_admission: crate::cli_project::ReleaseSourceAdmission,
-        /// Bound S3 payload bytes independently of source and logical artifact admission.
-        #[arg(long)]
-        transfer_byte_budget: Option<u64>,
-        /// Verify the sealed source in private packed repositories, without changing the archive.
-        #[arg(long)]
-        packed_source: bool,
-    },
+    ReleasePush(S3ReleasePushArgs),
     /// Inspect an exact remote release descriptor without fetching source or output parts.
     ReleaseInspect {
         id: ObjectId,
@@ -833,95 +968,15 @@ enum S3Command {
         transfer_byte_budget: Option<u64>,
     },
     /// Recover a verified static release archive into a new directory.
-    ReleaseFetch {
-        id: ObjectId,
-        #[arg(long)]
-        into: PathBuf,
-        /// Explicit logical artifact admission before requesting any payload.
-        #[arg(long)]
-        artifact_budget: Option<u64>,
-        /// Keep independently verified parts in this private Unix directory.
-        #[arg(long)]
-        resume_dir: Option<PathBuf>,
-        /// Limit verified part cache storage; defaults to 512 MiB.
-        #[arg(long, requires = "resume_dir")]
-        resume_byte_budget: Option<u64>,
-        #[command(flatten)]
-        source_admission: crate::cli_project::ReleaseSourceAdmission,
-        /// Bound S3 payload bytes independently of source and logical artifact admission.
-        #[arg(long)]
-        transfer_byte_budget: Option<u64>,
-        /// Verify the sealed source in private packed repositories, without changing the archive.
-        #[arg(long)]
-        packed_source: bool,
-    },
+    ReleaseFetch(S3ReleaseFetchArgs),
     /// Restore only the native Project source of an exact release, without fetching outputs.
-    ReleaseFetchSource {
-        id: ObjectId,
-        #[arg(long)]
-        into: PathBuf,
-        /// Restore native source using independent packed repositories.
-        #[arg(long)]
-        packed_source: bool,
-        #[arg(long)]
-        resume_dir: Option<PathBuf>,
-        #[arg(long, requires = "resume_dir")]
-        resume_byte_budget: Option<u64>,
-        #[arg(long)]
-        transfer_byte_budget: Option<u64>,
-        #[command(flatten)]
-        source_admission: crate::cli_project::ReleaseSourceAdmission,
-    },
+    ReleaseFetchSource(S3ReleaseFetchSourceArgs),
     /// Recover exact selected release outputs without downloading their source capsule.
-    ReleaseFetchOutputs {
-        id: ObjectId,
-        #[arg(long)]
-        artifact: ObjectId,
-        #[arg(long)]
-        into: PathBuf,
-        /// Recover only this exact output path; repeat for more.
-        #[arg(long = "select")]
-        paths: Vec<ravel::path::RepoPath>,
-        /// Maximum logical bytes across the selected outputs.
-        #[arg(long)]
-        artifact_budget: Option<u64>,
-        /// Keep independently verified parts in this private Unix directory.
-        #[arg(long)]
-        resume_dir: Option<PathBuf>,
-        /// Limit verified part cache storage; defaults to 512 MiB.
-        #[arg(long, requires = "resume_dir")]
-        resume_byte_budget: Option<u64>,
-        /// Bound S3 payload bytes independently of source and logical artifact admission.
-        #[arg(long)]
-        transfer_byte_budget: Option<u64>,
-    },
+    ReleaseFetchOutputs(S3ReleaseFetchOutputsArgs),
     /// Upload one verified artifact by its complete content ID, not its Run.
-    ArtifactPush {
-        id: ObjectId,
-        #[arg(long)]
-        project: bool,
-        /// Maximum logical artifact bytes to publish. Defaults to 512 MiB.
-        #[arg(long)]
-        artifact_budget: Option<u64>,
-    },
+    ArtifactPush(S3ArtifactPushArgs),
     /// Restore one exact artifact to a fresh directory without importing provenance.
-    ArtifactFetch {
-        id: ObjectId,
-        #[arg(long)]
-        into: PathBuf,
-        /// Recover only this exact file; repeat for several paths.
-        #[arg(long = "select")]
-        paths: Vec<ravel::path::RepoPath>,
-        /// Maximum logical bytes across selected paths. Defaults to 512 MiB.
-        #[arg(long)]
-        artifact_budget: Option<u64>,
-        /// Keep independently verified parts in this private Unix directory.
-        #[arg(long)]
-        resume_dir: Option<PathBuf>,
-        /// Limit verified part cache storage; defaults to 512 MiB.
-        #[arg(long, requires = "resume_dir")]
-        resume_byte_budget: Option<u64>,
-    },
+    ArtifactFetch(S3ArtifactFetchArgs),
     #[command(flatten)]
     Project(S3ProjectCommand),
     List {
@@ -954,31 +1009,9 @@ enum S3Command {
         local_proof: bool,
     },
     /// Write a narrow-read witness from an exact local Blob and its verified remote layout.
-    BlobRangeWitness {
-        id: ObjectId,
-        #[arg(long)]
-        into: PathBuf,
-    },
+    BlobRangeWitness(S3BlobRangeWitnessArgs),
     /// Read exact range bytes under an independently known, verified layout ID.
-    BlobRange {
-        id: ObjectId,
-        #[arg(long)]
-        expect_layout: ObjectId,
-        #[arg(long)]
-        offset: u64,
-        #[arg(long)]
-        length: u64,
-        #[arg(long)]
-        into: PathBuf,
-        /// Maximum checked body bytes to read. Defaults to 64 MiB.
-        #[arg(long)]
-        download_budget: Option<u64>,
-        /// Read smaller checked windows from an exact independently pinned witness.
-        #[arg(long, requires = "expect_witness")]
-        witness: Option<PathBuf>,
-        #[arg(long, requires = "witness")]
-        expect_witness: Option<ObjectId>,
-    },
+    BlobRange(S3BlobRangeArgs),
     /// Upload the exact verified closure before advancing the expected remote head.
     Push(S3RepositoryPushArgs),
     /// Receive exact immutable objects on a new inactive branch.
@@ -1208,26 +1241,26 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
             resume_byte_budget,
             ..
         })
-        | S3Command::ReleaseFetch {
+        | S3Command::ReleaseFetch(S3ReleaseFetchArgs {
             resume_dir,
             resume_byte_budget,
             ..
-        }
-        | S3Command::ReleaseFetchSource {
+        })
+        | S3Command::ReleaseFetchSource(S3ReleaseFetchSourceArgs {
             resume_dir,
             resume_byte_budget,
             ..
-        }
-        | S3Command::ReleaseFetchOutputs {
+        })
+        | S3Command::ReleaseFetchOutputs(S3ReleaseFetchOutputsArgs {
             resume_dir,
             resume_byte_budget,
             ..
-        }
-        | S3Command::ArtifactFetch {
+        })
+        | S3Command::ArtifactFetch(S3ArtifactFetchArgs {
             resume_dir,
             resume_byte_budget,
             ..
-        }
+        })
         | S3Command::Project(
             S3ProjectCommand::Clone(S3ProjectCloneArgs {
                 resume_dir,
@@ -1297,26 +1330,26 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
         _ => None,
     };
     let release_budget = match &args.command {
-        S3Command::ReleasePush {
+        S3Command::ReleasePush(S3ReleasePushArgs {
             transfer_byte_budget,
             ..
-        }
+        })
         | S3Command::ReleaseInspect {
             transfer_byte_budget,
             ..
         }
-        | S3Command::ReleaseFetch {
+        | S3Command::ReleaseFetch(S3ReleaseFetchArgs {
             transfer_byte_budget,
             ..
-        }
-        | S3Command::ReleaseFetchSource {
+        })
+        | S3Command::ReleaseFetchSource(S3ReleaseFetchSourceArgs {
             transfer_byte_budget,
             ..
-        }
-        | S3Command::ReleaseFetchOutputs {
+        })
+        | S3Command::ReleaseFetchOutputs(S3ReleaseFetchOutputsArgs {
             transfer_byte_budget,
             ..
-        } => *transfer_byte_budget,
+        }) => *transfer_byte_budget,
         _ => None,
     };
     let remote = S3Remote::open(&config)?
@@ -1352,14 +1385,14 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
                 args.id, args.admission.artifact_budget, args.admission.transfer_byte_budget,
             )?})
         }
-        S3Command::ReleasePush {
+        S3Command::ReleasePush(S3ReleasePushArgs {
             archive,
             expect,
             artifact_budget,
             source_admission,
             transfer_byte_budget: _,
             packed_source,
-        } => {
+        }) => {
             json!({"schema":1,"release_transfer":remote.push_static_release_profile(
                 archive, *expect,
                 ravel::release_archive::ReleaseArchiveVerification {
@@ -1371,7 +1404,7 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
         S3Command::ReleaseInspect { id, .. } => {
             json!({"schema":1,"release_admission":remote.inspect_static_release(*id)?})
         }
-        S3Command::ReleaseFetch {
+        S3Command::ReleaseFetch(S3ReleaseFetchArgs {
             id,
             into,
             artifact_budget,
@@ -1380,7 +1413,7 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
             source_admission,
             transfer_byte_budget: _,
             packed_source,
-        } => {
+        }) => {
             let (receipt, stats) = remote.fetch_static_release_profile(
                 *id,
                 into,
@@ -1397,14 +1430,14 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
                 json!({"schema":1,"release_archive":receipt})
             }
         }
-        S3Command::ReleaseFetchSource {
+        S3Command::ReleaseFetchSource(S3ReleaseFetchSourceArgs {
             id,
             into,
             packed_source,
             resume_dir,
             source_admission,
             ..
-        } => {
+        }) => {
             let (proof, stats) = remote.fetch_release_source(
                 *id,
                 into,
@@ -1418,7 +1451,7 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
                 json!({"schema":1,"release_source":proof})
             }
         }
-        S3Command::ReleaseFetchOutputs {
+        S3Command::ReleaseFetchOutputs(S3ReleaseFetchOutputsArgs {
             id,
             artifact,
             into,
@@ -1427,7 +1460,7 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
             resume_dir,
             resume_byte_budget: _,
             transfer_byte_budget: _,
-        } => {
+        }) => {
             if let Some(stage) = resume_dir {
                 let (receipt, stats) = remote.fetch_release_outputs_resuming(
                     *id,
@@ -1442,23 +1475,23 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
                 json!({"schema":1,"release_outputs":remote.fetch_release_outputs(*id,*artifact,paths,into,*artifact_budget)?})
             }
         }
-        S3Command::ArtifactPush {
+        S3Command::ArtifactPush(S3ArtifactPushArgs {
             id,
             project,
             artifact_budget,
-        } => {
+        }) => {
             let context = crate::cli_pipeline::Source::context(cli, *project)?;
             let store = ravel::run_store::RunStore::open_read_only(&context.metadata())?;
             json!({"schema":1,"artifact_transfer":remote.push_artifact_with_budget(&store,*id,*artifact_budget)?})
         }
-        S3Command::ArtifactFetch {
+        S3Command::ArtifactFetch(S3ArtifactFetchArgs {
             id,
             into,
             paths,
             artifact_budget,
             resume_dir,
             resume_byte_budget: _,
-        } => {
+        }) => {
             if let Some(stage) = resume_dir {
                 let (projection, stats) =
                     remote.fetch_artifact_resuming(*id, into, paths, *artifact_budget, stage)?;
@@ -1720,12 +1753,12 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
             };
             json!({"schema":1,"blob_layout":proof})
         }
-        S3Command::BlobRangeWitness { id, into } => {
+        S3Command::BlobRangeWitness(S3BlobRangeWitnessArgs { id, into }) => {
             let proof =
                 remote.write_repository_range_witness(&crate::repository_at(cli)?, *id, into)?;
             json!({"schema":1,"blob_range_witness":proof})
         }
-        S3Command::BlobRange {
+        S3Command::BlobRange(S3BlobRangeArgs {
             id,
             expect_layout,
             offset,
@@ -1734,7 +1767,7 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
             download_budget,
             witness,
             expect_witness,
-        } => {
+        }) => {
             let proof = if let (Some(witness), Some(expect_witness)) = (witness, expect_witness) {
                 remote.export_repository_witness_range(ravel::s3_remote::RepositoryWitnessRead {
                     blob: *id,
