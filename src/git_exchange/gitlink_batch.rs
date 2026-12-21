@@ -4,6 +4,10 @@ use super::*;
 use crate::path::RepoPath;
 use serde::Deserialize;
 
+mod modules;
+pub use modules::{GitmodulesReceipt, gitmodules_blob};
+use modules::{ModulesEdit, prepare_modules};
+
 const MAX_PLAN: u64 = 4 << 20;
 const MAX_EDITS: usize = 4096;
 
@@ -12,7 +16,9 @@ const MAX_EDITS: usize = 4096;
 struct Plan {
     schema: u8,
     algorithm: String,
+    #[serde(default)]
     edits: Vec<Edit>,
+    gitmodules: Option<ModulesEdit>,
 }
 
 #[derive(Deserialize)]
@@ -73,6 +79,8 @@ pub struct GitlinkBatch {
     pub native_commit: String,
     pub algorithm: &'static str,
     pub edits: Vec<GitlinkBatchRow>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gitmodules: Option<GitmodulesReceipt>,
 }
 
 #[derive(Debug, Serialize)]
@@ -245,8 +253,13 @@ pub fn apply_gitlink_batch(
     let input = crate::io::open_regular_nofollow(request.plan)?;
     let plan: Plan = serde_json::from_slice(&crate::io::read_bounded(input, MAX_PLAN)?)
         .map_err(io::Error::other)?;
-    if plan.schema != 1 || !(1..=MAX_EDITS).contains(&plan.edits.len()) {
-        return Err(invalid("Gitlink plan requires schema 1 and 1–4096 edits"));
+    if plan.schema != 1
+        || plan.edits.len() > MAX_EDITS
+        || (plan.edits.is_empty() && plan.gitmodules.is_none())
+    {
+        return Err(invalid(
+            "Gitlink plan requires schema 1 and an edit, with at most 4096 pin changes",
+        ));
     }
     let algorithm: GitAlgorithm = plan.algorithm.parse()?;
     let dir = request
@@ -300,6 +313,21 @@ pub fn apply_gitlink_batch(
         });
     }
 
+    let modules = plan
+        .gitmodules
+        .map(|edit| {
+            prepare_modules(
+                repo,
+                root,
+                request.expect_native,
+                dir,
+                &checked,
+                edit,
+                algorithm,
+            )
+        })
+        .transpose()?;
+
     // Validate immutable donor objects per explicit donor without holding
     // one Git object database and its descriptors per path.
     for (source, ids) in donors {
@@ -344,6 +372,9 @@ pub fn apply_gitlink_batch(
             removed.push(path);
         }
     }
+    let modules = modules
+        .map(|prepared| prepared.stage(repo, &mut changed_paths, &mut removed))
+        .transpose()?;
     let root = repo.edit_tree(Some(root), changed_paths, removed)?;
     let new = repo.pool().put_metadata(&MetadataObject::Commit(Commit {
         root,
@@ -368,5 +399,6 @@ pub fn apply_gitlink_batch(
         native_commit: new.to_string(),
         algorithm: algorithm.name(),
         edits,
+        gitmodules: modules,
     })
 }

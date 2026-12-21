@@ -415,7 +415,10 @@ pub fn import_with_large_blob_budget(
 }
 
 mod gitlink_batch;
-pub use gitlink_batch::{GitlinkBatch, GitlinkBatchRequest, GitlinkBatchRow, apply_gitlink_batch};
+pub use gitlink_batch::{
+    GitlinkBatch, GitlinkBatchRequest, GitlinkBatchRow, GitmodulesReceipt, apply_gitlink_batch,
+    gitmodules_blob,
+};
 mod gitlinks;
 pub use gitlinks::{
     GitlinkPin, GitlinkUpdate, GitlinkUpdateRequest, gitlink_pins, import_preserving_gitlinks,

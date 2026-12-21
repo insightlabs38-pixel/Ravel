@@ -7312,3 +7312,165 @@ fn exact_native_gitlink_batch_adds_repins_and_removes_in_one_inactive_commit() {
         git(&result, &["fsck", "--full", "--strict"]);
     }
 }
+
+#[test]
+fn gitlink_plan_commits_exact_modules_and_typed_paths_together() {
+    if !external_git() {
+        eprintln!("Git executable unavailable: exact Git modules plan not exercised.");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let at = tmp.path();
+    let donor = source(at, "dependency");
+    let pin = git(&donor, &["rev-parse", "HEAD"]);
+    let base_source = source(at, "origin");
+    let initial_git = git(&base_source, &["rev-parse", "HEAD"]);
+    let native = at.join("native");
+    cli(
+        at,
+        &[
+            "git",
+            "import",
+            base_source.to_str().unwrap(),
+            "--into",
+            native.to_str().unwrap(),
+        ],
+    );
+    let repo = Repository::open(&native).unwrap();
+    let main = "main".parse().unwrap();
+    let side = "review".parse().unwrap();
+    let base = repo.read_branch(&main).unwrap().unwrap();
+    repo.compare_and_set_branch(&side, None, base).unwrap();
+    let plan = at.join("revision.json");
+    let file = at.join("literal-config");
+    let add = |path| serde_json::json!({"op":"add","path":path,"new":pin,"donor":"dependency"});
+    let remove = |path| serde_json::json!({"op":"remove","path":path,"expect":pin});
+    let request = |expect: &str, edits, metadata, payload: &[u8], succeeds| {
+        fs::write(&file, payload).unwrap();
+        fs::write(
+            &plan,
+            serde_json::to_vec(&serde_json::json!({
+                "schema":1, "algorithm":"sha1", "edits":edits, "gitmodules":metadata,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .arg("--json")
+            .arg("--at")
+            .arg(&native)
+            .args([
+                "git",
+                "edit-gitlinks",
+                plan.to_str().unwrap(),
+                "--branch",
+                "review",
+                "--expect-native",
+                expect,
+                "-m",
+                "Exact Gitlink and config",
+                "--author-name",
+                "Fixture",
+                "--author-email",
+                "fixture@example.test",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.success(), succeeds, "{out:?}");
+        if succeeds {
+            serde_json::from_slice(&out.stdout).unwrap()
+        } else {
+            serde_json::Value::Null
+        }
+    };
+    let add_file = serde_json::json!({"op":"add","file":"literal-config"});
+    let one = b"# preserve this literal comment\n[submodule \"alpha\"]\n path = vendors/alpha\n url = ../first\n";
+    let both = b"# same exact config bytes\n[submodule \"alpha\"]\n path = vendors/alpha\n url = ../first\n[submodule \"beta\"]\n path = vendors/beta\n url = ../second\n";
+    request(
+        &base.to_string(),
+        vec![add("vendors/beta")],
+        add_file.clone(),
+        one,
+        false,
+    );
+    request(
+        &base.to_string(),
+        vec![add("vendors/alpha")],
+        add_file.clone(),
+        b"[submodule \"alpha\"]\n path = vendors/alpha\n url = ../first\n update = unrecognized\n",
+        false,
+    );
+    assert_eq!(repo.read_branch(&side).unwrap(), Some(base));
+    let initial = request(
+        &base.to_string(),
+        vec![add("vendors/alpha"), add("vendors/beta")],
+        add_file,
+        both,
+        true,
+    );
+    let first = initial["gitlink_batch"]["native_commit"].as_str().unwrap();
+    let first_blob = initial["gitlink_batch"]["gitmodules"]["next_blob"]
+        .as_str()
+        .unwrap();
+    assert_eq!(first_blob, ravel::object::blob_id(both).to_string());
+    let update = serde_json::json!({"op":"replace","expect":first_blob,"file":"literal-config"});
+    let omitted = serde_json::json!({"op":"remove","expect":first_blob});
+    request(first, vec![remove("vendors/beta")], omitted, b"", false);
+    request(
+        first,
+        vec![remove("vendors/beta")],
+        update.clone(),
+        both,
+        false,
+    );
+    let revised = request(first, vec![remove("vendors/beta")], update, one, true);
+    let second = revised["gitlink_batch"]["native_commit"].as_str().unwrap();
+    let second_blob = revised["gitlink_batch"]["gitmodules"]["next_blob"]
+        .as_str()
+        .unwrap();
+    assert_eq!(second_blob, ravel::object::blob_id(one).to_string());
+    let config = cli(
+        &native,
+        &["git", "gitlinks", "branch:review", "--with-config"],
+    );
+    assert_eq!(config["gitmodules_blob"], second_blob);
+
+    request(
+        second,
+        vec![remove("vendors/alpha")],
+        serde_json::json!({"op":"remove","expect":first_blob}),
+        b"",
+        false,
+    );
+    let retired = request(
+        second,
+        vec![remove("vendors/alpha")],
+        serde_json::json!({"op":"remove","expect":second_blob}),
+        b"",
+        true,
+    );
+    assert!(retired["gitlink_batch"]["gitmodules"]["next_blob"].is_null());
+    assert_eq!(repo.read_branch(&main).unwrap(), Some(base));
+    assert_eq!(repo.current_branch().unwrap(), main);
+    assert!(!native.join(".gitmodules").exists());
+
+    fs::rename(&donor, at.join("donor-offline")).unwrap();
+    let exported = at.join("returned");
+    cli(
+        &native,
+        &["git", "export", "--into", exported.to_str().unwrap()],
+    );
+    assert_eq!(git(&exported, &["rev-parse", "review^^^"]), initial_git);
+    assert!(git(&exported, &["ls-tree", "review", ".gitmodules", "vendors"]).is_empty());
+    assert_eq!(
+        git(&exported, &["show", "review^:.gitmodules"]),
+        std::str::from_utf8(one).unwrap().trim_end()
+    );
+    assert_eq!(
+        git(&exported, &["show", "review^^:.gitmodules"]),
+        std::str::from_utf8(both).unwrap().trim_end()
+    );
+    assert!(git(&exported, &["ls-tree", "review^^", "vendors/beta"]).contains(&pin));
+    assert!(git(&exported, &["ls-tree", "review^", "vendors/beta"]).is_empty());
+    git(&exported, &["fsck", "--full", "--strict"]);
+}

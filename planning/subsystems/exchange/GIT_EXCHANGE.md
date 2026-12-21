@@ -1443,8 +1443,8 @@ overlapping, portability-alias and Git control-file paths refuse. The checked gr
 exact inactive-branch compare-and-set control publication of the whole
 batch. The current branch, index and working files stay as they were.
 
-This command never fetches Git, checks out donor worktrees, or changes
-`.gitmodules`; prepare that ordinary tracked file separately.
+This command never fetches Git or checks out donor worktrees. Without
+an explicit configuration edit, it leaves `.gitmodules` unchanged.
 [Git distinguishes the tree pin and checkout configuration](https://git-scm.com/docs/gitsubmodules). Native selective export
 can bind a donor explicitly, and fresh same-algorithm Git export
 preserves the exact links and removal history without the donor.
@@ -1464,3 +1464,25 @@ pointer bytes as text or an opaque binary change. The same applies to
 composed file comparisons, and exact moves keep both path endpoints.
 The no-body `--name-only` command is unchanged. No donor is contacted.
 Re-run the real holdout with `--check-diff` to compare all three changes.
+
+#### Include exact submodule configuration in the same commit
+
+An optional top-level `gitmodules` record can add, replace, or remove
+the ordinary config file in the same atomic edit. To replace it, include
+`"gitmodules": {"op": "replace", "expect": "OLD_NATIVE_BLOB", "file": "new.gitmodules"}`
+in the plan. Use `git gitlinks branch:review --with-config` to get the
+exact old Blob ID without switching branches. `add` requires the file to
+be absent; `remove` takes only the old Blob and requires no remaining
+Gitlinks. A plan with only a config change is also allowed.
+
+Paths in the supplied Git config must match the exact resulting Gitlink
+paths one-to-one. Ravel parses literal submodule sections without
+resolving includes, executing update commands or following URLs, and
+commits the original config bytes, including comments. Git retains both
+historical config revisions and the pin changes in a fresh export.
+
+The [combined ripgrep/QOI holdout](../../research/exchange/GITMODULES_RIPGREP_QOI.json)
+preserved both literal config revisions and all exact pin changes in a
+1,436-object strict Git round trip with the donor offline. To check
+config and typed diffs together, run the holdout with
+`--with-config --check-diff`.

@@ -513,10 +513,7 @@ enum GitCommand {
         reftable: bool,
     },
     /// Show the exact independent Git submodule pins in a native revision.
-    Gitlinks {
-        #[arg(default_value = "@")]
-        revision: ravel::selector::Revision,
-    },
+    Gitlinks(GitlinkInspectArgs),
     /// Atomically add, repin and remove exact local Gitlinks on an inactive branch.
     EditGitlinks(EditGitlinksArgs),
     /// Commit one exact Gitlink update on an inactive native branch.
@@ -948,6 +945,15 @@ struct MergeArgs {
     author_name: Option<String>,
     #[arg(long, requires = "message")]
     author_email: Option<String>,
+}
+
+#[derive(Args)]
+struct GitlinkInspectArgs {
+    #[arg(default_value = "@")]
+    revision: ravel::selector::Revision,
+    /// Also verify and show the exact ordinary .gitmodules Blob, when present.
+    #[arg(long)]
+    with_config: bool,
 }
 
 #[derive(Args)]
@@ -2505,22 +2511,51 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
             } else {
                 writeln!(
                     out,
-                    "{}: {} exact Gitlink edits in {}",
+                    "{}: {} exact Gitlink edits{} in {}",
                     receipt.branch,
                     receipt.edits.len(),
+                    if receipt.gitmodules.is_some() {
+                        " and a .gitmodules change"
+                    } else {
+                        ""
+                    },
                     receipt.native_commit
                 )
             }
         }
-        GitCommand::Gitlinks { revision } => {
-            let (commit, pins) = git_exchange::gitlink_pins(&repository_at(cli)?, revision)?;
-            if cli.json {
+        GitCommand::Gitlinks(GitlinkInspectArgs {
+            revision,
+            with_config,
+        }) => {
+            let repo = repository_at(cli)?;
+            let (commit, pins) = git_exchange::gitlink_pins(&repo, revision)?;
+            let configuration = if *with_config {
+                // The pin report provides the native Commit identity as text.
+                let id = commit.parse().map_err(io::Error::other)?;
+                Some(git_exchange::gitmodules_blob(&repo, id)?)
+            } else {
+                None
+            };
+            if cli.json && *with_config {
+                writeln!(
+                    out,
+                    "{}",
+                    json!({
+                        "schema":1, "commit":commit, "gitlinks":pins, "gitmodules_blob":configuration.flatten().map(|id| id.to_string()),
+                    })
+                )
+            } else if cli.json {
                 writeln!(
                     out,
                     "{}",
                     json!({"schema":1,"commit":commit,"gitlinks":pins})
                 )
             } else {
+                match configuration {
+                    Some(Some(blob)) => writeln!(out, ".gitmodules: {blob}")?,
+                    Some(None) => writeln!(out, ".gitmodules: absent")?,
+                    None => (),
+                }
                 for pin in pins {
                     writeln!(
                         out,
