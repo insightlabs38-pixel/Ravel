@@ -522,7 +522,7 @@ impl crate::repository::Repository {
                 EvidenceScope::Full,
                 (&report.pipeline, &report.config),
                 self.pipeline_plan(&exact, spec.path),
-                |destination| self.materialize(&exact, destination).map(|_| ()),
+                |destination| self.materialize_run_source(&exact, destination).map(|_| ()),
             )? {
                 Probe::Run(id) => id,
                 Probe::Stop(reason) => break reason,

@@ -98,6 +98,39 @@ impl Repository {
         self.materialize_with_directory_sync(revision, into, true)
     }
 
+    /// Materialize the full pinned source of a Run or history probe.
+    /// This does not relax the separate scoped-input or isolated-task rules.
+    pub fn materialize_run_source(
+        &self,
+        revision: &Revision,
+        into: &Path,
+    ) -> io::Result<Materialized> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let found = self.inspect_revision(revision)?;
+            let mut manifest = Manifest::collect_with_links(
+                found.commit.root,
+                None,
+                |id| self.pool().get_metadata(id, Kind::Tree),
+                true,
+            )?;
+            let links =
+                linked_export::prepare_links(&mut manifest, None, &BTreeSet::new(), |_| {
+                    self.pool()
+                })?;
+            if links.is_empty() {
+                self.verify_materialized_blobs(&manifest)?;
+                return self.write_materialized(found.id, manifest, into, true);
+            }
+            // Every distinct regular Blob is verified during installation in
+            // a private stage. The linked path exposes no partial checkout.
+            let result = linked_export::write_checked(self, found.id, manifest, into, &links)?;
+            Ok(result.tree)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        self.materialize(revision, into)
+    }
+
     fn materialize_with_directory_sync(
         &self,
         revision: &Revision,
@@ -355,13 +388,18 @@ impl Repository {
         let found = self.inspect_revision(revision)?;
         let manifest = Manifest::collect(self, found.commit.root, selection)?;
         // A standalone export has not had Project-wide deep preflight.
+        self.verify_materialized_blobs(&manifest)?;
+        self.write_materialized(found.id, manifest, into, grouped)
+    }
+
+    fn verify_materialized_blobs(&self, manifest: &Manifest) -> io::Result<()> {
         let mut verified = HashSet::new();
         for &(mode, id) in manifest.entries.values() {
             if mode != Mode::Directory && verified.insert(id) {
                 self.pool().verify_blob(id)?;
             }
         }
-        self.write_materialized(found.id, manifest, into, grouped)
+        Ok(())
     }
 
     fn write_materialized(

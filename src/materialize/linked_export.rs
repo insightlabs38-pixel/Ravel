@@ -32,26 +32,36 @@ impl Repository {
         let verified = prepare_links(&mut manifest, picks.as_ref(), &BTreeSet::new(), |_| {
             self.pool()
         })?;
-        crate::bundle::restore_new(
-            into,
-            |private| {
-                let tree = write_materialized(
-                    found.id,
-                    manifest,
-                    private,
-                    true,
-                    MaterializeRoot::Private,
-                    |id, output| self.pool().copy_blob(id, output),
-                )?;
-                publish_links(private, &verified)?;
-                Ok(MaterializedWithLinks {
-                    tree,
-                    links: verified.len(),
-                })
-            },
-            || {},
-        )
+        write_checked(self, found.id, manifest, into, &verified)
     }
+}
+
+pub(super) fn write_checked(
+    repo: &Repository,
+    commit: ObjectId,
+    manifest: Manifest,
+    into: &Path,
+    verified: &[(RepoPath, String)],
+) -> io::Result<MaterializedWithLinks> {
+    crate::bundle::restore_new(
+        into,
+        |private| {
+            let tree = write_materialized(
+                commit,
+                manifest,
+                private,
+                true,
+                MaterializeRoot::Private,
+                |id, output| repo.pool().copy_blob(id, output),
+            )?;
+            publish_links(private, verified)?;
+            Ok(MaterializedWithLinks {
+                tree,
+                links: verified.len(),
+            })
+        },
+        || {},
+    )
 }
 
 pub(super) fn prepare_links<'pool>(

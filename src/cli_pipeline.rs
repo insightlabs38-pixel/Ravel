@@ -649,7 +649,7 @@ impl Source {
         };
         let materialize = |path: &std::path::Path| match self {
             Self::Native(repo) => repo
-                .materialize(&Revision::Commit(plan.history), path)
+                .materialize_run_source(&Revision::Commit(plan.history), path)
                 .map(|_| ()),
             Self::Project(project) => match proposal {
                 Some(id) => project.materialize_proposal(id, path).map(|_| ()),

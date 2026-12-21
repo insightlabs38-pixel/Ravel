@@ -104,3 +104,58 @@ fn project_ci_materializes_a_component_with_a_checked_link() {
     );
     assert_eq!(run["run"]["state"], "succeeded", "{run}");
 }
+
+/// A fresh standalone Run independently verifies the pinned link-bearing source.
+#[test]
+fn standalone_ci_materializes_checked_links_without_using_worktree_bytes() {
+    if Command::new("git").arg("--version").output().is_err() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path().join("upstream");
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(&source)
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+    };
+    fs::create_dir_all(source.join("pkg")).unwrap();
+    git(&["init", "-q", "--initial-branch=main"]);
+    fs::write(source.join("pkg/data"), b"linked bytes\n").unwrap();
+    std::os::unix::fs::symlink("pkg/data", source.join("alias")).unwrap();
+    fs::write(
+        source.join("ci.toml"),
+        "schema=1\nname='ci'\n[[tasks]]\nname='read'\nargv=['/bin/sh','-c','test -L alias && cat alias | grep -q linked && cat alias > out.txt']\noutputs=['out.txt']\n",
+    )
+    .unwrap();
+    git(&["add", "-A"]);
+    git(&[
+        "-c",
+        "user.name=U",
+        "-c",
+        "user.email=u@example.test",
+        "commit",
+        "-qm",
+        "link",
+    ]);
+    let tool = tmp.path().join("tool");
+    ok(
+        tmp.path(),
+        &[
+            "git",
+            "import",
+            source.to_str().unwrap(),
+            "--checkout",
+            "--checkout-safe-links",
+            "--into",
+            tool.to_str().unwrap(),
+        ],
+    );
+    fs::write(tool.join("pkg/data"), b"dirty worktree bytes\n").unwrap();
+    let run = json(&tool, &["pipeline", "run", "ci.toml", "--trusted-host"]);
+    assert_eq!(run["run"]["state"], "succeeded", "{run}");
+}
