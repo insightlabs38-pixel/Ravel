@@ -103,6 +103,8 @@ Options:
           On Linux and macOS, create only relative links contained in the exact imported tree
       --preserve-signed
           Preserve opaque Git commit and tag signatures for exact same-format export
+      --strict-metadata
+          Reject otherwise preservable opaque signatures and legacy message encoding
       --linked-common <LINKED_COMMON>
           Explicit common Git repository; detached linked worktrees require --from-commit
       --complete-donor <COMPLETE_DONOR>
@@ -376,6 +378,8 @@ Options:
           Supply exact missing objects from local donors, never from a remote
       --preserve-signed
           Verify exact reverse export with preserved Git commit signatures
+      --strict-metadata
+          Rehearse without preserving opaque signatures or legacy message encoding
       --preserve-gitlinks
           
       --preserve-object-tags

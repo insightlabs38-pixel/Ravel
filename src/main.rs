@@ -480,6 +480,9 @@ struct GitImportArgs {
     /// Preserve opaque Git commit and tag signatures for exact same-format export.
     #[arg(long)]
     preserve_signed: bool,
+    /// Reject otherwise preservable opaque signatures and legacy message encoding.
+    #[arg(long, conflicts_with_all = ["preserve_signed", "preserve_encoding"])]
+    strict_metadata: bool,
     /// Explicit common Git repository; detached linked worktrees require --from-commit.
     #[arg(long)]
     linked_common: Option<PathBuf>,
@@ -824,6 +827,9 @@ enum GitCommand {
         /// Verify exact reverse export with preserved Git commit signatures.
         #[arg(long)]
         preserve_signed: bool,
+        /// Rehearse without preserving opaque signatures or legacy message encoding.
+        #[arg(long, conflicts_with_all = ["preserve_signed", "preserve_encoding"])]
+        strict_metadata: bool,
         #[arg(long)]
         preserve_gitlinks: bool,
         #[arg(long)]
@@ -2349,6 +2355,7 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
             checkout,
             checkout_safe_links,
             preserve_signed,
+            strict_metadata,
             linked_common,
             complete_donor,
             reftable,
@@ -2368,13 +2375,15 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
             object_budget,
             progress,
         }) => {
+            let preserve_metadata =
+                cfg!(any(target_os = "linux", target_os = "macos", windows)) && !*strict_metadata;
             let options = git_exchange::GitImportOptions {
                 checkout: *checkout,
                 checkout_safe_links: *checkout_safe_links,
-                preserve_signed: *preserve_signed,
+                preserve_signed: preserve_metadata || *preserve_signed,
                 preserve_gitlinks: *preserve_gitlinks,
                 preserve_object_tags: *preserve_object_tags,
-                preserve_encoding: *preserve_encoding,
+                preserve_encoding: preserve_metadata || *preserve_encoding,
                 preserve_device_names: *preserve_device_names,
                 compact_blobs: *compact_blobs,
                 group_metadata: *group_metadata,
@@ -2455,7 +2464,8 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
                     branch.as_ref(),
                     options,
                 )?
-            } else if options.adaptive_storage
+            } else if preserve_metadata
+                || options.adaptive_storage
                 || *preserve_object_tags
                 || *checkout_safe_links
                 || *preserve_encoding
@@ -2718,7 +2728,7 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
             let report = if *summarize_blockers {
                 git_exchange::inspect_source_blockers(source, branch.as_ref())?
             } else {
-                git_exchange::inspect_source(source, branch.as_ref())?
+                git_exchange::inspect_migration_metadata(source, branch.as_ref())?
             };
             if cli.json {
                 writeln!(out, "{}", json!({"schema":1,"inspection":report}))
@@ -2770,6 +2780,7 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
             local_partial,
             missing_from,
             preserve_signed,
+            strict_metadata,
             preserve_gitlinks,
             preserve_object_tags,
             preserve_encoding,
@@ -2823,15 +2834,17 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
                     _ => git_exchange::GitCheckInput::Files,
                 }
             };
+            let preserve_metadata =
+                cfg!(any(target_os = "linux", target_os = "macos", windows)) && !*strict_metadata;
             let report = git_exchange::check_input(
                 source,
                 branch.as_ref(),
                 scratch.as_deref(),
                 git_exchange::GitCheckOptions {
-                    preserve_signed: *preserve_signed,
+                    preserve_signed: preserve_metadata || *preserve_signed,
                     preserve_gitlinks: *preserve_gitlinks,
                     preserve_object_tags: *preserve_object_tags,
-                    preserve_encoding: *preserve_encoding,
+                    preserve_encoding: preserve_metadata || *preserve_encoding,
                     preserve_device_names: *preserve_device_names,
                     packed: *packed,
                     decoded_byte_budget: *decoded_byte_budget,

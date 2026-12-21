@@ -1,6 +1,6 @@
 //! Read-only Git closure preflight, deliberately not a native round trip.
 use super::{
-    DISPOSABLE_CHECK, GitId, GitKind, MAX_OBJECT_BYTES, git_children_with_census, git_err, invalid,
+    DISPOSABLE_CHECK, GitId, GitKind, MAX_OBJECT_BYTES, git_children_profile, git_err, invalid,
     open_local, read_git_object, read_selected_source_refs,
 };
 use crate::refs::BranchName;
@@ -75,7 +75,30 @@ pub struct GitSourceBlocker {
 }
 
 pub fn inspect_source(source: &Path, branch: Option<&BranchName>) -> io::Result<GitInspection> {
-    inspect_limited(source, branch, DISPOSABLE_CHECK.objects, 512 << 20, false)
+    inspect_limited(
+        source,
+        branch,
+        DISPOSABLE_CHECK.objects,
+        512 << 20,
+        false,
+        false,
+    )
+}
+
+/// Inspect whether the ordinary CLI migration profile can represent
+/// metadata. This does not read full Blobs or verify a key's trust.
+pub fn inspect_migration_metadata(
+    source: &Path,
+    branch: Option<&BranchName>,
+) -> io::Result<GitInspection> {
+    inspect_limited(
+        source,
+        branch,
+        DISPOSABLE_CHECK.objects,
+        512 << 20,
+        false,
+        cfg!(any(target_os = "linux", target_os = "macos", windows)),
+    )
 }
 
 /// Count known translation blockers without importing, reading Blob bodies
@@ -84,7 +107,14 @@ pub fn inspect_source_blockers(
     source: &Path,
     branch: Option<&BranchName>,
 ) -> io::Result<GitInspection> {
-    inspect_limited(source, branch, DISPOSABLE_CHECK.objects, 512 << 20, true)
+    inspect_limited(
+        source,
+        branch,
+        DISPOSABLE_CHECK.objects,
+        512 << 20,
+        true,
+        false,
+    )
 }
 
 fn inspect_limited(
@@ -93,6 +123,7 @@ fn inspect_limited(
     max_objects: usize,
     max_metadata: u64,
     census: bool,
+    preserve_metadata: bool,
 ) -> io::Result<GitInspection> {
     let mut git = open_local(source)?;
     git.object_cache_size(8 << 20);
@@ -174,7 +205,14 @@ fn inspect_limited(
                 return Err(invalid("Git metadata length changed during inspection"));
             }
             report.checked_metadata_bytes = bytes;
-            match git_children_with_census(raw, report.blockers.as_mut(), false) {
+            match git_children_profile(
+                raw,
+                report.blockers.as_mut(),
+                preserve_metadata,
+                false,
+                false,
+                preserve_metadata,
+            ) {
                 Ok(children) => {
                     if children.len() + pending.len() > max_objects {
                         report.result = GitInspectionResult::InspectionBudgetReached;
@@ -257,16 +295,16 @@ mod tests {
         );
         assert!(!clean.native_import_verified && clean.blocker.is_none());
 
-        let short = inspect_limited(&donor, Some(&main), 2, u64::MAX, false).unwrap();
+        let short = inspect_limited(&donor, Some(&main), 2, u64::MAX, false, false).unwrap();
         assert_eq!(short.result, GitInspectionResult::InspectionBudgetReached);
         assert_eq!(short.checked_objects, 2);
         assert_eq!(short.blob_headers, 0);
         assert!(!short.native_import_verified);
-        let partial = inspect_limited(&donor, Some(&main), 2, u64::MAX, true).unwrap();
+        let partial = inspect_limited(&donor, Some(&main), 2, u64::MAX, true, false).unwrap();
         assert_eq!(partial.result, GitInspectionResult::InspectionBudgetReached);
         assert!(!partial.blockers.unwrap().complete);
 
-        let no_bytes = inspect_limited(&donor, None, 1_000, 0, false).unwrap();
+        let no_bytes = inspect_limited(&donor, None, 1_000, 0, false, false).unwrap();
         assert_eq!(
             no_bytes.result,
             GitInspectionResult::InspectionBudgetReached

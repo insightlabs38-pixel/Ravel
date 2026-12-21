@@ -1,0 +1,19 @@
+{
+  "algorithm": "sha1",
+  "commit_objects_byte_identical": 2381,
+  "git_tip": "3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f",
+  "native_counts": {
+    "blobs": 5207,
+    "commits": 2381,
+    "tags": 0,
+    "trees": 6674
+  },
+  "ordered_ancestry_sha256": "c95abc0505f0da93b0b927a1a5258cfe1cd5d44c9af0b153d7fcd2e807f3d02b",
+  "raw_commits_sha256": "7f726d90d463541b9111e6ad5c0b9d3db03ef763e34d0c1247652e4d140958a8",
+  "signed_commit_witnesses_preserved": 982,
+  "strict_git_fsck": true,
+  "strict_profile_refused_before_publication": true,
+  "qualification": "ordinary inspect, disposable check, import, and export; strict metadata refuses before opening a native destination",
+  "trust": "Opaque signature bytes were preserved exactly, not verified against a key trust policy.",
+  "reproduce": "scripts/git-metadata-default-holdout.py BINARY LOCAL_RIPGREP_WITH_ONE_MAIN_REF main 982"
+}

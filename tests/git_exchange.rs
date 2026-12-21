@@ -1334,6 +1334,47 @@ fn explicit_git_signature_preservation_keeps_exact_same_format_objects() {
         assert_ne!(native_id("main"), native_id("unsigned"));
         assert_ne!(native_id("other-signature"), native_id("unsigned"));
 
+        if cfg!(any(target_os = "linux", target_os = "macos", windows)) {
+            let automatic = temp.path().join(format!("automatic-metadata-{algorithm}"));
+            let git_source = from.to_str().unwrap();
+            let imported = cli(
+                temp.path(),
+                &[
+                    "git",
+                    "import",
+                    git_source,
+                    "--loose",
+                    "--into",
+                    automatic.to_str().unwrap(),
+                ],
+            );
+            assert_eq!(imported["import"]["preserved_signed_commits"], 2);
+            let opened = Repository::open(&automatic).unwrap();
+            for name in ["main", "other-signature", "unsigned"] {
+                assert_eq!(
+                    opened.read_branch(&name.parse().unwrap()).unwrap(),
+                    Some(native_id(name))
+                );
+            }
+            let inspection = cli(temp.path(), &["git", "inspect", git_source]);
+            assert_eq!(inspection["inspection"]["result"], "metadata_checks_clear");
+            assert_eq!(inspection["inspection"]["native_import_verified"], false);
+            let rehearsal = cli(temp.path(), &["git", "check", git_source]);
+            assert_eq!(rehearsal["check"]["exact_ref_roundtrip"], true);
+            assert_eq!(
+                rehearsal["check"]["selection"]["preserved_signed_commits"],
+                2
+            );
+            let intentionally_strict = temp.path().join(format!("strict-cli-{algorithm}"));
+            let result = Command::new(env!("CARGO_BIN_EXE_ravel"))
+                .args(["git", "import", git_source, "--strict-metadata", "--into"])
+                .arg(&intentionally_strict)
+                .output()
+                .unwrap();
+            assert!(!result.status.success() && !intentionally_strict.exists());
+            assert!(String::from_utf8_lossy(&result.stderr).contains("signature metadata"));
+        }
+
         let into = temp.path().join(format!("roundtrip-{algorithm}"));
         let wrong = temp.path().join(format!("wrong-{algorithm}"));
         let result = Command::new(env!("CARGO_BIN_EXE_ravel"))
@@ -4337,17 +4378,17 @@ fn git_legacy_message_encoding_and_exact_bytes_survive_native_archive_roundtrip(
         assert!(error.to_string().contains("encoding"));
         assert!(Repository::open(&strict).is_err());
         let native = home.join("native");
-        let report = cli(
-            &home,
-            &[
-                "git",
-                "import",
-                donor.to_str().unwrap(),
-                "--preserve-encoding",
-                "--into",
-                native.to_str().unwrap(),
-            ],
-        );
+        let mut args = vec![
+            "git",
+            "import",
+            donor.to_str().unwrap(),
+            "--into",
+            native.to_str().unwrap(),
+        ];
+        if !cfg!(any(target_os = "linux", target_os = "macos", windows)) {
+            args.push("--preserve-encoding");
+        }
+        let report = cli(&home, &args);
         assert_eq!(report["import"]["preserved_encoded_commits"], 1);
         assert!(report["import"].get("preserved_signed_commits").is_none());
         let archive = home.join("archive");

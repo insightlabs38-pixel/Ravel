@@ -54,7 +54,7 @@ pub use bridge_push::{
 };
 pub use inspect::{
     GitBlockerCensus, GitBlockerCount, GitInspection, GitInspectionResult, GitSourceBlocker,
-    InspectedGitRef, inspect_source, inspect_source_blockers,
+    InspectedGitRef, inspect_migration_metadata, inspect_source, inspect_source_blockers,
 };
 
 const MAX_OBJECT_BYTES: u64 = 64 << 20;
@@ -1766,14 +1766,6 @@ fn check_git_tag_target(
 
 // Both walks decode the same Git graph. Only the explicit read-only census
 // may follow Git edges past a translation blocker; the importer remains strict.
-fn git_children_with_census(
-    raw: gix::Object<'_>,
-    census: Option<&mut GitBlockerCensus>,
-    preserve_signed: bool,
-) -> io::Result<Vec<(GitId, GitKind)>> {
-    git_children_profile(raw, census, preserve_signed, false, false, false)
-}
-
 fn git_children_profile(
     raw: gix::Object<'_>,
     census: Option<&mut GitBlockerCensus>,
