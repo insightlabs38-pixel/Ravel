@@ -129,14 +129,14 @@ enum RepositorySetupCommand {
 enum LocalCommand {
     /// Stage explicit root-relative files, or scan named directories.
     Add {
-        /// Scan ordinary files under named directories; use "." for the root.
+        /// Scan files under named directories; use "." for the root.
         #[arg(long)]
         recursive: bool,
         /// Also stage missing tracked files within the named directory scopes.
         #[arg(long, requires = "recursive")]
         include_deletions: bool,
-        /// Stage named portable symbolic links without following their targets (Linux and macOS).
-        #[arg(long, conflicts_with = "recursive")]
+        /// Also stage portable symbolic links without following them (Linux and macOS).
+        #[arg(long)]
         safe_links: bool,
         /// Maximum directory entries visited by recursive staging (default: 262144).
         #[arg(long, requires = "recursive")]
@@ -1844,7 +1844,7 @@ fn add(
     safe_links: bool,
     budget: ravel::index::RecursiveBudget,
 ) -> io::Result<()> {
-    use ravel::index::RecursiveAdd;
+    use ravel::index::{RecursiveAdd, RecursiveStagePolicy};
     let repository = repository_at(cli)?;
     let parse = || {
         paths
@@ -1858,7 +1858,14 @@ fn add(
         } else {
             RecursiveAdd::Directories(parse()?)
         };
-        let result = repository.stage_recursive_budgeted(scope, include_deletions, budget)?;
+        let result = repository.stage_recursive_profile(
+            scope,
+            RecursiveStagePolicy {
+                include_deletions,
+                safe_links,
+            },
+            budget,
+        )?;
         (result.entries, result.removed)
     } else if safe_links {
         (repository.stage_files_and_links(parse()?)?, Vec::new())

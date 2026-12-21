@@ -1,0 +1,17 @@
+{
+  "branch_unchanged_while_staged": true,
+  "exact_tree_entries_after": 231,
+  "exact_tree_entries_before": 231,
+  "link": "HomebrewFormula",
+  "literal_target": "pkg/brew",
+  "only_link_removed": false,
+  "pinned_source": "3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f",
+  "recursive_rename": "portable-formula",
+  "strict_git_fsck": true,
+  "target_files_unchanged": {
+    "pkg/brew/ripgrep-bin.rb": "799fa34cd353e212d48e2c9a86e5a9254990c4266d4402455cefbc75d9f93a52"
+  },
+  "platform": "native Linux",
+  "scope": "root recursive staging, checked portable links and explicit deletions",
+  "reproduce": "python3 scripts/native-link-removal-holdout.py RAVEL RIPGREP_GIT 3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f HomebrewFormula --recursive-rename portable-formula"
+}

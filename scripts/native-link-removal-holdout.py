@@ -14,6 +14,8 @@ def main():
     p.add_argument("source", type=Path)
     p.add_argument("pin")
     p.add_argument("link")
+    p.add_argument("--recursive-rename", metavar="NEW_LINK",
+                   help="move the link in place and stage it with a scoped safe-link scan")
     args = p.parse_args()
     binary, donor = args.ravel.resolve(strict=True), args.source.resolve(strict=True)
 
@@ -42,24 +44,43 @@ def main():
                  if target.is_dir() else {str(target.relative_to(native)): hashlib.sha256(target.read_bytes()).hexdigest()})
         assert owned
         active = ravel(native, "show", "@")["id"]
-        removed = ravel(native, "rm", args.link)
-        assert removed["removed"] == [args.link] and removed["worktree"]
+        path_before = Path(args.link)
+        if args.recursive_rename:
+            sibling = Path(args.recursive_rename)
+            assert sibling.parent == path_before.parent and sibling.name != path_before.name
+            replacement = native / sibling
+            assert not replacement.exists() and not replacement.is_symlink()
+            path.rename(replacement)
+            removed = ravel(native, "add", "--recursive", "--safe-links",
+                            "--include-deletions", str(sibling.parent))
+            assert removed["removed"] == [args.link]
+            assert any(row["path"] == str(sibling) for row in removed["staged"])
+            assert str(replacement.readlink()) == literal
+        else:
+            removed = ravel(native, "rm", args.link)
+            assert removed["removed"] == [args.link] and removed["worktree"]
         assert not path.exists() and not path.is_symlink()
         assert ravel(native, "show", "@")["id"] == active
         for rel, sha in owned.items():
             assert hashlib.sha256((native / rel).read_bytes()).hexdigest() == sha
-        ravel(native, "commit", "-m", "Remove the tracked link only",
+        ravel(native, "commit", "-m", "Move the tracked link only" if args.recursive_rename
+              else "Remove the tracked link only",
               "--author-name", "Fixture", "--author-email", "fixture@example.test")
         algorithm = git(donor, "rev-parse", "--show-object-format").decode().strip()
         ravel(native, "verify", "--deep")
         ravel(native, "git", "export", "--algorithm", algorithm, "--into", returned)
         after = git(returned, "ls-tree", "-r", "-z", "main").split(b"\0")[:-1]
-        assert after == [row for row in before if row not in rows]
+        if args.recursive_rename:
+            added = rows[0].split(b"\t", 1)[0] + b"\t" + args.recursive_rename.encode()
+            assert set(after) == (set(before) - set(rows)) | {added}
+        else:
+            assert after == [row for row in before if row not in rows]
         assert git(returned, "rev-parse", "main^").decode().strip() == pin
         git(returned, "fsck", "--full", "--strict")
         print(json.dumps({"pinned_source": pin, "link": args.link, "literal_target": literal,
                           "target_files_unchanged": owned, "exact_tree_entries_before": len(before),
-                          "exact_tree_entries_after": len(after), "only_link_removed": True,
+                          "exact_tree_entries_after": len(after), "only_link_removed": not args.recursive_rename,
+                          "recursive_rename": args.recursive_rename,
                           "strict_git_fsck": True, "branch_unchanged_while_staged": True},
                          sort_keys=True))
 

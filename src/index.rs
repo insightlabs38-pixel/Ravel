@@ -56,6 +56,13 @@ pub struct RecursiveStage {
     pub removed: Vec<RepoPath>,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RecursiveStagePolicy {
+    pub include_deletions: bool,
+    /// Capture bounded literal link targets without traversing those paths.
+    pub safe_links: bool,
+}
+
 /// Resource budget for working-directory discovery. It does not change
 /// immutable metadata limits or authorize any previously refused path kind.
 #[derive(Clone, Copy, Debug)]
@@ -78,15 +85,19 @@ struct Discovery {
     count: u64,
     bytes: u64,
     paths: BTreeSet<RepoPath>,
+    links: BTreeSet<RepoPath>,
+    safe_links: bool,
 }
 
 impl Discovery {
-    fn new(budget: RecursiveBudget) -> Self {
+    fn new(budget: RecursiveBudget, safe_links: bool) -> Self {
         Self {
             budget,
             count: 0,
             bytes: 0,
             paths: BTreeSet::new(),
+            links: BTreeSet::new(),
+            safe_links,
         }
     }
 
@@ -157,10 +168,17 @@ impl Discovery {
                     self.collect(&next, path.as_str(), depth + 1, rules, tracked, removed)?;
                 }
             } else if !removed.contains(&path) && (!ignored || tracked.contains(&path)) {
-                if !kind.is_file() {
-                    return invalid("recursive staging admits only ordinary files");
+                if kind.is_file() {
+                    self.paths.insert(path);
+                } else if self.safe_links && kind.is_symlink() {
+                    // The target may be a directory, but this link is always
+                    // a terminal entry and contributes only its literal bytes.
+                    self.links.insert(path);
+                } else {
+                    return invalid(
+                        "recursive staging found an unsupported entry; use --safe-links for portable symbolic links",
+                    );
                 }
-                self.paths.insert(path);
             }
         }
         Ok(())
@@ -170,7 +188,12 @@ impl Discovery {
 // Only absence in an anchored ordinary directory authorizes deletion.
 // Discovery omissions, permission failures, and wrong/reparse path kinds
 // must not be turned into deletions.
-fn missing_ordinary_path(root: &Dir, path: &RepoPath, directory: bool) -> io::Result<bool> {
+fn missing_scoped_path(
+    root: &Dir,
+    path: &RepoPath,
+    directory: bool,
+    safe_links: bool,
+) -> io::Result<bool> {
     let mut current = root.try_clone()?;
     let mut parts = path.as_str().split('/').peekable();
     while let Some(component) = parts.next() {
@@ -181,7 +204,9 @@ fn missing_ordinary_path(root: &Dir, path: &RepoPath, directory: bool) -> io::Re
         };
         let last = parts.peek().is_none();
         if last {
-            if (directory && meta.is_dir()) || (!directory && meta.is_file()) {
+            if (directory && meta.is_dir())
+                || (!directory && (meta.is_file() || (safe_links && meta.is_symlink())))
+            {
                 return Ok(false);
             }
         } else if meta.is_dir() {
@@ -293,16 +318,42 @@ impl Repository {
         include_deletions: bool,
         budget: RecursiveBudget,
     ) -> io::Result<RecursiveStage> {
-        self.stage_recursive_with(scope, include_deletions, budget, || {})
+        self.stage_recursive_profile(
+            scope,
+            RecursiveStagePolicy {
+                include_deletions,
+                ..RecursiveStagePolicy::default()
+            },
+            budget,
+        )
+    }
+
+    pub fn stage_recursive_profile(
+        &self,
+        scope: RecursiveAdd,
+        policy: RecursiveStagePolicy,
+        budget: RecursiveBudget,
+    ) -> io::Result<RecursiveStage> {
+        self.stage_recursive_with(scope, policy, budget, || {})
     }
 
     fn stage_recursive_with(
         &self,
         scope: RecursiveAdd,
-        include_deletions: bool,
+        policy: RecursiveStagePolicy,
         budget: RecursiveBudget,
         before_publish: impl FnOnce(),
     ) -> io::Result<RecursiveStage> {
+        let RecursiveStagePolicy {
+            include_deletions,
+            safe_links,
+        } = policy;
+        if safe_links && !cfg!(any(target_os = "linux", target_os = "macos")) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "staging working symbolic links requires Linux or macOS",
+            ));
+        }
         let roots = match scope {
             RecursiveAdd::Root => None,
             RecursiveAdd::Directories(paths) => {
@@ -352,7 +403,7 @@ impl Repository {
         let removed: BTreeSet<_> = removed.into_iter().collect();
         let root = Dir::open_ambient_dir(&self.info().root, ambient_authority())?;
         let rules = IgnoreRules::load(&root)?;
-        let mut found = Discovery::new(budget);
+        let mut found = Discovery::new(budget, safe_links);
         if let Some(roots) = roots {
             for path in roots {
                 let dir = match crate::restore::open_parent(root.try_clone()?, path.as_str()) {
@@ -369,7 +420,7 @@ impl Repository {
                                 ))
                                 .next()
                                 .is_some_and(|(p, _)| p.as_str().starts_with(&prefix))
-                        }) && missing_ordinary_path(&root, &path, true)?
+                        }) && missing_scoped_path(&root, &path, true, false)?
                         {
                             continue;
                         }
@@ -394,10 +445,13 @@ impl Repository {
         let mut deletions = Vec::new();
         if let Some(original) = original {
             for (path, (mode, _)) in original {
-                if removed.contains(&path) || found.paths.contains(&path) {
+                if removed.contains(&path)
+                    || found.paths.contains(&path)
+                    || found.links.contains(&path)
+                {
                     continue;
                 }
-                if !missing_ordinary_path(&root, &path, false)? {
+                if !missing_scoped_path(&root, &path, false, safe_links)? {
                     return Err(io::Error::new(
                         io::ErrorKind::WouldBlock,
                         format!(
@@ -406,24 +460,42 @@ impl Repository {
                         ),
                     ));
                 }
-                if !matches!(mode, Mode::File | Mode::Executable) {
-                    return invalid(
-                        "recursive deletion admits only previously tracked ordinary files",
-                    );
+                if !(matches!(mode, Mode::File | Mode::Executable)
+                    || safe_links && mode == Mode::Symlink)
+                {
+                    return invalid("recursive deletion requires a supported tracked entry kind");
                 }
                 deletions.push(path);
             }
         }
-        if found.paths.is_empty() && deletions.is_empty() {
+        if found.paths.is_empty() && found.links.is_empty() && deletions.is_empty() {
             return Ok(RecursiveStage {
                 entries: Vec::new(),
                 removed: Vec::new(),
             });
         }
         let entries = self.capture_unique(found.paths)?;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let entries = if found.links.is_empty() {
+            entries
+        } else {
+            let mut entries = entries;
+            for path in found.links {
+                let entry = capture_file_or_link(&root, self.pool(), path)?;
+                if entry.mode != Mode::Symlink {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "a symbolic link changed kind during recursive staging",
+                    ));
+                }
+                entries.push(entry);
+            }
+            entries.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+            entries
+        };
         before_publish();
         for path in &deletions {
-            if !missing_ordinary_path(&root, path, false)? {
+            if !missing_scoped_path(&root, path, false, safe_links)? {
                 return Err(io::Error::new(
                     io::ErrorKind::WouldBlock,
                     format!("{} reappeared during scoped staging", path.as_str()),
@@ -1151,10 +1223,18 @@ mod recursive_stage_tests {
 
         fs::write(root.join("scan/new"), b"would have staged").unwrap();
         let failed = repo
-            .stage_recursive_with(explicit("scan"), true, RecursiveBudget::default(), || {
-                fs::create_dir(root.join("scan/deep")).unwrap();
-                fs::write(root.join("scan/deep/gone"), b"anything").unwrap();
-            })
+            .stage_recursive_with(
+                explicit("scan"),
+                RecursiveStagePolicy {
+                    include_deletions: true,
+                    safe_links: false,
+                },
+                RecursiveBudget::default(),
+                || {
+                    fs::create_dir(root.join("scan/deep")).unwrap();
+                    fs::write(root.join("scan/deep/gone"), b"anything").unwrap();
+                },
+            )
             .unwrap_err();
         assert_eq!(failed.kind(), io::ErrorKind::WouldBlock);
         assert!(repo.staged_entries().unwrap().is_empty());
@@ -1189,6 +1269,137 @@ mod recursive_stage_tests {
         );
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn recursive_safe_links_capture_literal_moves_without_visiting_targets() {
+        use std::{fs, os::unix::fs::symlink};
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let repo = scoped_fixture(root);
+        let scope = || RecursiveAdd::Directories(vec!["scan".parse().unwrap()]);
+        let policy = RecursiveStagePolicy {
+            include_deletions: true,
+            safe_links: true,
+        };
+        let commit = || {
+            repo.commit_staged(
+                &"main".parse().unwrap(),
+                crate::format::Identity {
+                    name: b"Fixture".to_vec(),
+                    email: b"x@example.test".to_vec(),
+                    seconds: 2,
+                    offset_minutes: 0,
+                },
+                b"Committed literal links".to_vec(),
+            )
+            .unwrap()
+        };
+        symlink("../elsewhere", root.join("scan/old-link")).unwrap();
+        assert!(repo.stage_recursive(scope()).is_err());
+        assert!(repo.staged_entries().unwrap().is_empty());
+        repo.stage_files_and_links(vec!["scan/old-link".parse().unwrap()])
+            .unwrap();
+        let before = repo.tree_files(Some(commit())).unwrap();
+
+        fs::rename(root.join("scan/old-link"), root.join("scan/new-link")).unwrap();
+        fs::write(root.join("elsewhere/unstaged"), b"must not be visited").unwrap();
+        fs::write(root.join("scan/new-file"), b"legitimate addition").unwrap();
+        fs::write(root.join(".ravelignore"), b"scan/skip-link\n").unwrap();
+        symlink("../../outside", root.join("scan/skip-link")).unwrap();
+        let empty = repo
+            .stage_recursive_profile(
+                scope(),
+                policy,
+                RecursiveBudget {
+                    max_entries: 1,
+                    ..RecursiveBudget::default()
+                },
+            )
+            .unwrap_err();
+        assert_eq!(empty.kind(), io::ErrorKind::InvalidInput);
+        assert!(repo.staged_entries().unwrap().is_empty());
+
+        let staged = repo
+            .stage_recursive_profile(scope(), policy, RecursiveBudget::default())
+            .unwrap();
+        assert_eq!(staged.removed, vec!["scan/old-link".parse().unwrap()]);
+        assert_eq!(
+            staged
+                .entries
+                .iter()
+                .map(|e| e.path.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "scan/deep/gone",
+                "scan/ignored/gone",
+                "scan/new-file",
+                "scan/new-link",
+                "scan/old"
+            ]
+        );
+        assert_eq!(staged.entries[3].mode, Mode::Symlink);
+        assert_eq!(staged.entries[3].id, before["scan/old-link"].1);
+        let after = repo.tree_files(Some(commit())).unwrap();
+        assert_eq!(after["scan/new-link"], before["scan/old-link"]);
+        assert_eq!(after["elsewhere/gone"], before["elsewhere/gone"]);
+        for path in ["scan/old-link", "scan/skip-link", "elsewhere/unstaged"] {
+            assert!(!after.contains_key(path));
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn recursive_safe_link_deletion_rechecks_and_never_accepts_an_unsafe_link() {
+        use std::{fs, os::unix::fs::symlink};
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let repo = scoped_fixture(root);
+        let scope = || RecursiveAdd::Directories(vec!["scan".parse().unwrap()]);
+        let policy = RecursiveStagePolicy {
+            include_deletions: true,
+            safe_links: true,
+        };
+        let link = root.join("scan/checked-link");
+        symlink("old", &link).unwrap();
+        repo.stage_files_and_links(vec!["scan/checked-link".parse().unwrap()])
+            .unwrap();
+        repo.commit_staged(
+            &"main".parse().unwrap(),
+            crate::format::Identity {
+                name: b"Fixture".to_vec(),
+                email: b"x@example.test".to_vec(),
+                seconds: 2,
+                offset_minutes: 0,
+            },
+            b"Scoped link fixture".to_vec(),
+        )
+        .unwrap();
+        fs::remove_file(&link).unwrap();
+        let race = repo
+            .stage_recursive_with(scope(), policy, RecursiveBudget::default(), || {
+                symlink("old", &link).unwrap();
+            })
+            .unwrap_err();
+        assert_eq!(race.kind(), io::ErrorKind::WouldBlock);
+        assert!(repo.staged_entries().unwrap().is_empty());
+        assert!(
+            removals(&database(&root.join(".ravel"), false).unwrap())
+                .unwrap()
+                .is_empty()
+        );
+        symlink("../../outside", root.join("scan/unsafe")).unwrap();
+        let invalid = repo
+            .stage_recursive_profile(scope(), policy, RecursiveBudget::default())
+            .unwrap_err();
+        assert!(invalid.to_string().contains("leaves the repository"));
+        assert!(repo.staged_entries().unwrap().is_empty());
+        assert!(
+            removals(&database(&root.join(".ravel"), false).unwrap())
+                .unwrap()
+                .is_empty()
+        );
+    }
+
     #[test]
     fn staged_index_change_invalidates_a_recursive_capture() {
         let temp = tempfile::tempdir().unwrap();
@@ -1200,7 +1411,7 @@ mod recursive_stage_tests {
         let err = repo
             .stage_recursive_with(
                 RecursiveAdd::Directories(vec!["scan".parse().unwrap()]),
-                false,
+                RecursiveStagePolicy::default(),
                 RecursiveBudget::default(),
                 || {
                     assert_eq!(repo.unstage(vec!["kept".parse().unwrap()]).unwrap(), 1);
