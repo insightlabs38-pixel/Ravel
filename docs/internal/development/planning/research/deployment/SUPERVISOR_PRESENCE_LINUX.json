@@ -1,0 +1,1 @@
+{"independent_process_checks": {"deployment_events::presence::tests::graceful_supervisor_shutdown_releases_its_lease_without_expiry": 64, "deployment_events::presence::tests::observes_independent_supervisors_and_releases_after_process_exit": 64}, "platform": "linux", "seconds": 0.273, "test_binary_sha256": "cbf7e51662bb8928cc4ae1bc1c5092cc57dbe5de2d7d4dc376145f22ece06f54"}

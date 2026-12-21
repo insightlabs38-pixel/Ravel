@@ -11,6 +11,7 @@ TOOLCHAIN = "+1.85.1"
 CARGO = ("cargo", TOOLCHAIN)
 PORTABILITY = (
     (*CARGO, "test", "--locked", "--workspace"),
+    (sys.executable, "scripts/repeat-supervisor-presence.py"),
     (*CARGO, "run", "--locked", "--no-default-features", "--", "--version"),
     (*CARGO, "check", "--locked", "--features", "s3", "--bin", "ravel"),
     (*CARGO, "test", "--locked", "--features", "s3", "--lib",

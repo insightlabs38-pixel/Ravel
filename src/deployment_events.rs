@@ -29,7 +29,7 @@ pub(crate) struct Wake<'a> {
     token: Uuid,
     socket: UdpSocket,
     renewed: Instant,
-    _presence: Option<std::fs::File>,
+    presence: presence::Registration,
 }
 
 #[derive(Clone, Copy)]
@@ -83,7 +83,7 @@ impl<'a> Wake<'a> {
             token: Uuid::new_v4(),
             socket,
             renewed: Instant::now(),
-            _presence: presence::hold(store.root(), kind.scope(), name).ok(),
+            presence: presence::Registration::new(store.root(), kind.scope(), name),
         };
         let mut db = store.connection()?;
         let tx = db
@@ -132,6 +132,8 @@ impl<'a> Wake<'a> {
         seen: Option<i64>,
         timeout: Duration,
     ) -> io::Result<bool> {
+        self.presence
+            .reconcile(self.store.root(), self.kind.scope(), self.name);
         if self.renewed.elapsed().as_secs() >= LEASE_SECONDS / 3 {
             let (listeners, _) = self.kind.names();
             db.execute(
