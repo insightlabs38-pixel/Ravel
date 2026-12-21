@@ -110,6 +110,8 @@ pub struct ReleaseArchiveReceipt {
     pub generation: Uuid,
     pub release: String,
     pub run: Uuid,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub archived_native_programs: Option<crate::run_store::NativeProgramProof>,
     pub artifacts: usize,
     pub files: usize,
     pub source_bytes: u64,
@@ -157,6 +159,14 @@ impl Archive {
             || !crate::project_manifest::valid_name(&self.rollout)
         {
             return invalid("release archive identity or bounds do not match");
+        }
+        if self
+            .evidence
+            .native_programs
+            .as_ref()
+            .is_some_and(|p| !p.matches(&self.pipeline))
+        {
+            return invalid("archived native commands do not match the exact Pipeline");
         }
         #[cfg(feature = "backend")]
         if self
@@ -219,6 +229,7 @@ impl Archive {
             generation: self.generation,
             release: self.release.clone(),
             run: self.evidence.run,
+            archived_native_programs: self.evidence.native_programs.clone(),
             artifacts: self.artifacts.len(),
             files: self.artifacts.iter().map(|a| a.entries.len()).sum(),
             source_bytes: self.source_bytes,
@@ -1320,6 +1331,7 @@ mod static_budget_tests {
             run: Uuid::new_v4(),
             pipeline: String::new(),
             config: String::new(),
+            native_programs: None,
             migration: Migration::None,
             services: vec![route("app", &first), route("help", &first)],
         };

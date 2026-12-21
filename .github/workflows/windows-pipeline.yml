@@ -30,6 +30,10 @@ on:
       - 'tests/build_info.rs'
       - 'tests/windows_pipeline.rs'
       - 'tests/gitlink_run.rs'
+      - 'tests/cross_host_rebuild.rs'
+      - 'tests/fixtures/portable-archive-selective/**'
+      - 'src/release_archive/**'
+      - 'src/release_archive.rs'
       - 'src/gitlink_run.rs'
       - 'tests/fixtures/windows-pipeline-task.rs'
   workflow_dispatch:

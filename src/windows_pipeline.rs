@@ -83,6 +83,7 @@ fn admit_windows_definition(plan: &PipelinePlan, scope: RunScope<'_>) -> io::Res
                 | RunScope::WindowsProjectSnapshot(_)
                 | RunScope::ProposalPreview(..)
                 | RunScope::Focused(..)
+                | RunScope::ArchiveRebuild(..)
                 | RunScope::GitlinkInputs(_)
                 | RunScope::LfsInputs(_)
         ) || plan
@@ -231,14 +232,17 @@ impl RunStore {
         selected: Option<&crate::impact::Impact>,
         materialize: impl FnOnce(&Path) -> io::Result<()>,
     ) -> io::Result<RunReceipt> {
-        if selected.is_some() {
-            return Err(bad(
-                "selective archive rebuild requires an isolated Unix provider",
-            ));
+        if let Some(impact) = selected {
+            if plan.definition.isolated_jobs.is_none() {
+                return Err(bad(
+                    "selective Windows archive rebuild requires isolated task checkouts",
+                ));
+            }
+            crate::impact::validate_focused_selection(plan, impact, false)?;
         }
         self.run_windows_scoped(
             plan,
-            RunScope::ArchiveRebuild(archive, None),
+            RunScope::ArchiveRebuild(archive, selected),
             None,
             materialize,
         )
@@ -268,10 +272,10 @@ impl RunStore {
         {
             return Err(io::Error::other("Run changed before Windows launch"));
         }
-        let skip_reason = if matches!(scope, RunScope::ProposalPreview(..)) {
-            crate::run_store::PREVIEW_SKIP_REASON
-        } else {
-            crate::run_store::IMPACT_SKIP_REASON
+        let skip_reason = match scope {
+            RunScope::ArchiveRebuild(..) => "outside selected archived services",
+            RunScope::ProposalPreview(..) => crate::run_store::PREVIEW_SKIP_REASON,
+            _ => crate::run_store::IMPACT_SKIP_REASON,
         };
         if scope
             .task_selection()

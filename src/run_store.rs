@@ -119,11 +119,25 @@ pub struct RunStore {
     #[cfg(all(unix, feature = "signing"))]
     pub(crate) cache_capsules: Option<crate::signing::ActionDonors>,
 }
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, serde::Deserialize)]
 pub struct NativeProgramProof {
     pub os: String,
     pub arch: String,
     pub program_set: String,
+}
+
+impl NativeProgramProof {
+    pub(crate) fn matches(&self, plan: &Pipeline) -> bool {
+        !(self.os.is_empty() || self.os.len() > 32 || self.arch.is_empty() || self.arch.len() > 32)
+            && self
+                .os
+                .bytes()
+                .chain(self.arch.bytes())
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+            && plan
+                .host_program_set(&self.os, &self.arch)
+                .is_some_and(|id| id.to_string() == self.program_set)
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -1180,34 +1194,19 @@ fn native_program_proof(
     let Some((os, arch, program_set, definition)) = recorded else {
         return Ok(None);
     };
-    if os.is_empty()
-        || os.len() > 32
-        || arch.is_empty()
-        || arch.len() > 32
-        || !os
-            .bytes()
-            .chain(arch.bytes())
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-    {
-        return Err(invalid("invalid recorded native execution platform"));
-    }
     let definition = Pipeline::parse(&definition)?;
-    if definition.identity()?.0.as_slice() != expected_pipeline
-        || definition
-            .host_program_set(&os, &arch)
-            .is_none_or(|id| id.0.as_slice() != program_set)
-    {
+    let proof = NativeProgramProof {
+        os,
+        arch,
+        program_set: hex(program_set)?,
+    };
+    if definition.identity()?.0.as_slice() != expected_pipeline || !proof.matches(&definition) {
         return Err(invalid(
             "recorded native programs do not match the frozen Pipeline",
         ));
     }
-    Ok(Some(NativeProgramProof {
-        os,
-        arch,
-        program_set: hex(program_set)?,
-    }))
+    Ok(Some(proof))
 }
-
 const RUN_LOG_LIMIT: u64 = (1 << 20) + 128;
 
 fn tail_lines(log: &mut (impl Read + Seek), length: u64, lines: usize) -> io::Result<Vec<u8>> {

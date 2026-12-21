@@ -54,6 +54,8 @@ pub struct ReleaseEvidence {
     pub run: Uuid,
     pub pipeline: String,
     pub config: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_programs: Option<crate::run_store::NativeProgramProof>,
     pub migration: Migration,
     pub services: Vec<ReleaseService>,
 }
@@ -531,6 +533,7 @@ impl Project {
             run,
             pipeline: receipt.pipeline,
             config: receipt.config,
+            native_programs: receipt.native_programs,
             migration: spec.migration,
             services,
         };
@@ -610,6 +613,7 @@ mod comparison_tests {
                 run: Uuid::new_v4(),
                 pipeline: "same pipeline".into(),
                 config: "same config".into(),
+                native_programs: None,
                 migration,
                 services,
             },

@@ -892,6 +892,7 @@ mod backend_observation_tests {
             run: Uuid::new_v4(),
             pipeline: id.clone(),
             config: id.clone(),
+            native_programs: None,
             migration: Migration::None,
             services: vec![
                 service("api", vec![], Some(backend)),

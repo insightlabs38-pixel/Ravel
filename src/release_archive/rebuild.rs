@@ -155,9 +155,9 @@ pub fn rebuild_static_generation_archive(
 ) -> io::Result<ArchiveRebuildReceipt> {
     platform()?;
     #[cfg(windows)]
-    if spec.docker || !spec.services.is_empty() {
+    if spec.docker {
         return invalid(
-            "Windows archive execution supports only trusted serial native tasks; inspect with --plan",
+            "Windows archive execution requires trusted native tasks; inspect with --plan",
         );
     }
     let CheckedBuild {
@@ -324,7 +324,13 @@ pub fn plan_static_generation_rebuild_profile(
             .collect::<BTreeSet<_>>()
     });
     let execution_supported_on_platform = cfg!(unix)
-        || (!checked.plan.definition.uses_oci() && checked.plan.definition.isolated_jobs.is_none());
+        || (!checked.plan.definition.uses_oci()
+            && !checked
+                .plan
+                .definition
+                .tasks
+                .iter()
+                .any(|task| task.deterministic_host_cache));
     let provider = if checked.plan.definition.uses_oci() {
         "pinned_oci"
     } else {
