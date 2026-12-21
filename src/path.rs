@@ -35,7 +35,7 @@ impl FromStr for RepoPath {
     }
 }
 
-fn valid_part(part: &str) -> bool {
+pub(crate) fn valid_part(part: &str) -> bool {
     safe_component_shape(part) && !windows_device_basename(part)
 }
 

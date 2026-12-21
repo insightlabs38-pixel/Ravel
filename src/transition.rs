@@ -3,6 +3,8 @@
 use crate::{format::Mode, object::ObjectId, path::RepoPath};
 use std::{cmp::Ordering, collections::BTreeMap, io};
 
+pub(crate) const WORKTREE_PATH_BYTES: usize = 64 << 20;
+
 pub type Files = BTreeMap<RepoPath, (Mode, ObjectId)>;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -140,13 +142,13 @@ fn between_inner(
                         return invalid("case-aliased worktree paths require explicit handling");
                     }
                     folded_bytes += entry.key().len() + 64;
-                    if folded_bytes > 64 << 20 {
+                    if folded_bytes > WORKTREE_PATH_BYTES {
                         return invalid("worktree plan exceeds its path budget");
                     }
                 }
                 std::collections::btree_map::Entry::Vacant(entry) => {
                     folded_bytes += entry.key().len() + 64;
-                    if folded_bytes > 64 << 20 {
+                    if folded_bytes > WORKTREE_PATH_BYTES {
                         return invalid("worktree plan exceeds its path budget");
                     }
                     entry.insert(spelling);

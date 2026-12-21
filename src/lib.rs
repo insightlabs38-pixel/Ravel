@@ -155,6 +155,7 @@ pub mod tags;
 mod task_cache;
 pub mod transition;
 mod tree_review;
+mod tree_transition;
 mod validation;
 pub mod verify;
 #[cfg(all(windows, feature = "windows-host"))]

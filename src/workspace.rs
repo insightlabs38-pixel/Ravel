@@ -110,7 +110,7 @@ impl SwitchPlan {
         {
             crate::transition::reversal_between
         } else if self.allows_topology() {
-            crate::transition::checkout_between
+            return repo.checked_checkout_between(self.old_tip, self.new_tip);
         } else {
             crate::transition::worktree_between
         };
@@ -144,7 +144,7 @@ impl Repository {
             io::Error::new(io::ErrorKind::NotFound, "target branch has no commit")
         })?;
         snapshot.commit().map_err(sql_error)?;
-        crate::transition::checkout_between(&self.tree_files(old)?, &self.tree_files(Some(new))?)
+        self.checked_checkout_between(old, new)
     }
 
     /// Check initial filesystem preconditions without creating, replacing, or
@@ -164,10 +164,7 @@ impl Repository {
             ));
         }
         read.commit().map_err(sql_error)?;
-        let changes = crate::transition::checkout_between(
-            &self.tree_files(old_tip)?,
-            &self.tree_files(Some(new_tip))?,
-        )?;
+        let changes = self.checked_checkout_between(old_tip, new_tip)?;
         self.preflight_changes(&changes, Some(new_tip))?;
         Ok(SwitchPlan {
             origin,

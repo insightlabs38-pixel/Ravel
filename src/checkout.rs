@@ -407,10 +407,7 @@ impl Repository {
             self.verify_removed_paths(new, &paths, true)?;
             paths
         } else {
-            crate::transition::checkout_between(
-                &self.tree_files(old)?,
-                &self.tree_files(Some(new))?,
-            )?
+            self.checked_checkout_between(old, new)?
         };
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         let expansions = topology::Groups::from_rows(&changes)?;
