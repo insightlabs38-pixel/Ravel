@@ -738,8 +738,35 @@ fn set_route<'d>(
 ) -> io::Result<()> {
     activate(route, target, || Ok(true)).map(|_| ())
 }
+fn docker_timeout(args: &[&str], limit: Duration) -> io::Error {
+    // Use a fixed operation label, not invocation arguments or environment.
+    let stage = match args {
+        ["image", "inspect", ..] => "image inspection",
+        ["container", "create", ..] => "container creation",
+        ["container", "start", ..] => "container startup",
+        ["container", "port", ..] => "published port lookup",
+        ["container", "inspect", ..] => "container state check",
+        ["container", "ls", ..] => "owned container inventory",
+        ["container", "rm", ..] => "owned container cleanup",
+        _ => "provider command",
+    };
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        format!(
+            "Docker backend {stage} exceeded its {}s deadline",
+            limit.as_secs()
+        ),
+    )
+}
+
 fn docker_run(docker: &Docker, args: &[&str], timeout: Duration) -> io::Result<String> {
-    let (result, out, err) = capture(docker.command().args(args), timeout)?;
+    let (result, out, err) = capture(docker.command().args(args), timeout).map_err(|error| {
+        if error.kind() == io::ErrorKind::TimedOut {
+            docker_timeout(args, timeout)
+        } else {
+            error
+        }
+    })?;
     if !result.success() {
         let detail: String = String::from_utf8_lossy(&err)
             .trim()
@@ -931,5 +958,27 @@ mod upstream_size_tests {
             up.join().unwrap();
             relay.join().unwrap();
         }
+    }
+}
+
+#[cfg(test)]
+mod timeout_tests {
+    use super::*;
+
+    #[test]
+    fn docker_timeout_names_the_phase_without_echoing_invocation_arguments() {
+        let error = docker_timeout(
+            &["container", "create", "--env=PRIVATE_CONFIGURATION=fixture"],
+            Duration::from_secs(10),
+        );
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(
+            error.to_string(),
+            "Docker backend container creation exceeded its 10s deadline"
+        );
+        assert_eq!(
+            docker_timeout(&["other", "private fixture"], Duration::from_secs(2)).to_string(),
+            "Docker backend provider command exceeded its 2s deadline",
+        );
     }
 }

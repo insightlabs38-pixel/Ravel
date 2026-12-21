@@ -35,3 +35,8 @@ Unknown-size bodies are still read only through the same byte limit;
 HEAD continues to return response metadata without a payload. A real
 loopback test holds the producer until after the response, and separate
 controls cover an ordinary length, HEAD, and an over-limit chunked body.
+
+A Docker timeout identifies the failed lifecycle phase and its original
+deadline, without logging command arguments or environment values. This
+does not extend startup or health budgets and does not automatically
+retry an unconfirmed provider mutation.
