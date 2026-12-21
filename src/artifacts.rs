@@ -32,7 +32,10 @@ pub(crate) use pin_archive::{
     PIN_BACKUP_MANIFEST, PIN_BACKUP_PAYLOAD, PinBatch, PinSelection, inspect_pin_backup_wire,
     open_verified_pin_backup_transport, select_pin_backup_manifest,
 };
-pub use pins::{ArtifactRetentionPage, ArtifactRetentionPin};
+pub use pins::{
+    ArtifactPinChange, ArtifactPinChangeReceipt, ArtifactPinSetReceipt, ArtifactRetentionPage,
+    ArtifactRetentionPin,
+};
 
 pub(crate) const ARTIFACT_MANIFEST_BYTES: usize = 1 << 20;
 pub(crate) const DEFAULT_ARTIFACT_BYTES: u64 = 512 << 20;

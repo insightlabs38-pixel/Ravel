@@ -1,0 +1,30 @@
+{
+  "base": "09a3fdad5a494af8a3c7ef10c5707e2ac297aaaf2f401e785d346c73be0291e1",
+  "contract": "Exact pin set publication is one Runtime transaction after all expected names and immutable target bytes are verified. It does not delete artifacts, start Runs, or change a deployment.",
+  "real_case": "Two native Runs captured distinct package generations sharing the verified 14.12 MB Ravel archive body. The complete new two-name set was exported as a backup and restored into an independent Project Runtime with the old store and archive offline.",
+  "controls": "Stale second pin, one-byte-short aggregate admission and duplicate names refused without a partial update. Two overlapping writers selected one generation. A real process exit after the first SQL mutation kept the old pair; a process exit after commit exposed the entire new pair.",
+  "qualification": "Native Linux pin, pin archive and pipeline tests with separately reported provider/large-output ignores; both strict lint profiles and 1 MiB CLI stack. MinGW x64 compilation passed.",
+  "reproduce": "python3 scripts/runtime-rotate-pins-holdout.py RAVEL VERIFIED_RAVEL_BINARY_PACKAGE",
+  "receipt": {
+    "archive": "6e6ddcc4fd27844e187a54ac119bd639314f5e8e9cb90faa8c05581e35b84ef8",
+    "archive_sample_bytes": 14122347,
+    "archive_sample_sha256": "4ce21c0aa1c61c19736056801caccaf02c47f62e57995aeba997d7f4e85538d4",
+    "distinct_backup_bytes": 14122399,
+    "distinct_payloads_verified": 3,
+    "inputs_retained_after_rotation": true,
+    "logical_bytes_admitted": 28244746,
+    "new_pins": {
+      "release/app": "9bb16a02e471596ccfdb1f1ee30d15bc51bb3ce121fc3e8766f504e73ea29748",
+      "release/codec": "95e27d49006cf5f5953e3d7943a0e13f7314dd36d281cffbbb0db73c35ac81fa"
+    },
+    "next_commit": "bad1e0d7d91bbc2475627726ca235df835d872a6ea1971ce02349bfa21dc0c71",
+    "next_run": "629ca8a3-9526-42aa-88c3-2ee5aa180f52",
+    "old_pins": {
+      "release/app": "f5e3b7f67ab889e278773b4a947537530655e32477850ddfa9d0607c3088ae3e",
+      "release/codec": "d1a2ccaafde3b0c8f9081925fc68eb6cc6680b909c0c2223c6d4f644388603d6"
+    },
+    "original_commit": "cd31c927db6515a17d7a5afa48b345b9445b05b4aa39901e83cc38eed78089cd",
+    "original_run": "913f2483-6ea0-4b5f-bc01-0f5d5218f1d9",
+    "sender_and_backup_offline": true
+  }
+}

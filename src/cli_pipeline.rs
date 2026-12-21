@@ -11,7 +11,7 @@ use ravel::{
 use serde_json::json;
 use std::{
     io::{self, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 use uuid::Uuid;
 
@@ -348,6 +348,70 @@ pub(super) struct ArtifactPinArgs {
 }
 
 #[derive(Args)]
+pub(super) struct ArtifactPinSetArgs {
+    /// TOML plan with exact expected and new artifact identities.
+    plan: PathBuf,
+    #[arg(long)]
+    project: bool,
+    /// Maximum aggregate logical payload bytes to verify. Defaults to 512 MiB.
+    #[arg(long)]
+    artifact_budget: Option<u64>,
+}
+
+fn load_artifact_pin_set(plan: &Path) -> io::Result<Vec<ravel::artifacts::ArtifactPinChange>> {
+    use std::io::Read;
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Entry {
+        name: String,
+        expected: Option<String>,
+        artifact: Option<String>,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Plan {
+        schema: u8,
+        pins: Vec<Entry>,
+    }
+    const LIMIT: u64 = 1 << 20;
+    let mut text = String::new();
+    std::fs::File::open(plan)?
+        .take(LIMIT + 1)
+        .read_to_string(&mut text)?;
+    if text.len() as u64 > LIMIT {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "artifact pin plan is larger than 1 MiB",
+        ));
+    }
+    let plan: Plan = toml::from_str(&text).map_err(io::Error::other)?;
+    if plan.schema != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "unsupported artifact pin plan schema",
+        ));
+    }
+    plan.pins
+        .into_iter()
+        .map(|change| {
+            Ok(ravel::artifacts::ArtifactPinChange {
+                name: change.name.parse().map_err(io::Error::other)?,
+                expected: change
+                    .expected
+                    .map(|id| id.parse())
+                    .transpose()
+                    .map_err(io::Error::other)?,
+                artifact: change
+                    .artifact
+                    .map(|id| id.parse())
+                    .transpose()
+                    .map_err(io::Error::other)?,
+            })
+        })
+        .collect()
+}
+
+#[derive(Args)]
 pub(super) struct StandaloneArtifactLineageArgs {
     id: ravel::object::ObjectId,
     #[arg(long, default_value_t = 20)]
@@ -499,6 +563,8 @@ pub(super) enum PipelineCommand {
     ArtifactCensus(ArtifactCensusArgs),
     /// Pin an exact verified artifact independently of its Run or deployment.
     ArtifactPin(ArtifactPinArgs),
+    /// Atomically create, retarget, or remove independently retained outputs.
+    ArtifactPinSet(ArtifactPinSetArgs),
     /// Observe a page of explicit artifact retention pins.
     ArtifactPins {
         #[arg(long)]
@@ -1717,6 +1783,27 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
                 )
             } else {
                 writeln!(out, "{} pins {}.", name.as_str(), id)
+            }
+        }
+        PipelineCommand::ArtifactPinSet(ArtifactPinSetArgs {
+            plan,
+            project,
+            artifact_budget,
+        }) => {
+            let plan = load_artifact_pin_set(plan)?;
+            let context = Source::context(cli, *project)?;
+            let receipt = RunStore::open(&context.metadata(), false)?
+                .with_artifact_byte_budget(*artifact_budget)
+                .apply_artifact_pin_set(&plan)?;
+            let mut out = io::stdout().lock();
+            if cli.json {
+                writeln!(out, "{}", json!({"schema":1,"artifact_pin_set":receipt}))
+            } else {
+                writeln!(
+                    out,
+                    "Published {} artifact pin entries.",
+                    receipt.changes.len()
+                )
             }
         }
         PipelineCommand::ArtifactPins {
