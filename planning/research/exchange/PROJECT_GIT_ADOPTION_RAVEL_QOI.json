@@ -1,0 +1,35 @@
+{
+    "adoption": {
+        "exact_native_commit_ids": 2,
+        "exact_reexport_with_initial_handoff_offline": true,
+        "fresh_native_project_and_snapshot": true,
+        "moved_bare_refs_ignored_and_left_unchanged": true,
+        "native_deep_verification": true,
+        "wall_seconds_single_run": 23.884
+    },
+    "components": [
+        {
+            "commits": 381,
+            "git_algorithm": "sha1",
+            "git_head": "ffb2d2cb74a1de60819b21b939f7209aa53e91c1",
+            "git_objects": 934,
+            "name": "codec",
+            "ordered_ancestry_sha256": "0aaaf7287b9fb39fad554d053e851595a50a096ee144a376475de8e5fe70247a"
+        },
+        {
+            "commits": 825,
+            "git_algorithm": "sha256",
+            "git_head": "1f3a32300b07119c59c81e682b13c66c4eeaef1448a0b2912f57324e43f22803",
+            "git_objects": 11682,
+            "name": "engine",
+            "ordered_ancestry_sha256": "661d474cedcd503081f8c12cc53f05d9c983b431001ded4fdb22db26a12875f6"
+        }
+    ],
+    "exact_heads_and_ancestry": true,
+    "native_snapshot": "ded26116bc690ba6f586b98ef6338187bf3448e20e8d6215f2a7f4d0a7e9fd74",
+    "newer_commit_and_dirty_bytes_excluded": true,
+    "source_owners_offline": true,
+    "stale_expected_snapshot_and_occupied_target_refused": true,
+    "strict_independent_git_fsck": true,
+    "wall_seconds_single_run": 34.992
+}

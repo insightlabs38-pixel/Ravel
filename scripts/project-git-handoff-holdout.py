@@ -11,6 +11,8 @@ import time
 binary, ravel_git, qoi_git = (Path(p).resolve(strict=True) for p in sys.argv[1:4])
 want_ravel = sys.argv[4]
 assert len(want_ravel) == 64
+assert sys.argv[5:] in ([], ["--adopt"])
+adopt = bool(sys.argv[5:])
 
 
 def git(repo, *args):
@@ -68,7 +70,8 @@ with tempfile.TemporaryDirectory(prefix="ravel-handoff-mixed-real-") as tmp:
     assert native(project, *args, "--expect", "0" * 64, "--into", into).returncode
     assert not into.exists()
     started = time.monotonic()
-    handoff = cli(project, *args, "--expect", snapshot, "--into", into)["git_handoff"]
+    handoff_result = cli(project, *args, "--expect", snapshot, "--into", into)
+    handoff = handoff_result["git_handoff"]
     elapsed = time.monotonic() - started
     assert handoff["complete_component_set"] and handoff["snapshot"] == snapshot
     assert json.loads((into / "handoff.json").read_text()) == handoff
@@ -88,10 +91,51 @@ with tempfile.TemporaryDirectory(prefix="ravel-handoff-mixed-real-") as tmp:
         assert absent.returncode
         validated.append({"name": row["name"], **wanted, "git_objects": row["git_objects"]})
     assert len(validated) == 2
-    print(json.dumps({
+    output = {
         "components": validated, "native_snapshot": snapshot, "source_owners_offline": True,
         "exact_heads_and_ancestry": True, "strict_independent_git_fsck": True,
         "newer_commit_and_dirty_bytes_excluded": True,
         "stale_expected_snapshot_and_occupied_target_refused": True,
         "wall_seconds_single_run": round(elapsed, 3),
-    }, sort_keys=True))
+    }
+    if adopt:
+        receipt = handoff_result["receipt_id"]
+        receiver = root / "receiver"
+        adoption = ("project", "git-adopt", into, "--name", "independent-history",
+                    "--into", receiver)
+        assert native(root, *adoption, "--expect-receipt", "0" * 64).returncode
+        assert not receiver.exists()
+        moved_heads = {}
+        for row in handoff["components"]:
+            donor = into / row["git_path"]
+            parent = git(donor, "rev-parse", "HEAD^").decode().strip()
+            git(donor, "update-ref", "refs/heads/main", parent, row["git_head"])
+            moved_heads[row["git_path"]] = parent
+        started = time.monotonic()
+        result = cli(root, *adoption, "--expect-receipt", receipt)["git_adoption"]
+        adopt_elapsed = time.monotonic() - started
+        assert result["source_receipt"] == receipt
+        assert result["source_project"] == handoff["project"]
+        assert result["new_project"] != handoff["project"]
+        assert result["source_snapshot"] == snapshot
+        assert result["new_snapshot"] != snapshot
+        assert json.loads((receiver / ".ravel-project/GIT_ADOPTION.json").read_text()) == result
+        for path, moved in moved_heads.items():
+            assert git(into / path, "rev-parse", "HEAD").decode().strip() == moved
+        into.rename(root / "handoff-offline")
+        cli(receiver, "project", "doctor", result["new_snapshot"], "--deep")
+        again = root / "handoff-after-adoption"
+        reexport = cli(receiver, "project", "git-handoff", result["new_snapshot"],
+                       "--component-format", "engine=sha256", "--into", again)["git_handoff"]
+        for row in reexport["components"]:
+            repo = again / row["git_path"]
+            assert capture(repo, "HEAD", row["git_algorithm"]) == expected[row["name"]]
+            git(repo, "fsck", "--full", "--strict")
+        output["adoption"] = {
+            "exact_reexport_with_initial_handoff_offline": True,
+            "moved_bare_refs_ignored_and_left_unchanged": True,
+            "fresh_native_project_and_snapshot": True, "native_deep_verification": True,
+            "wall_seconds_single_run": round(adopt_elapsed, 3),
+            "exact_native_commit_ids": sum(row["exact_native_commit"] for row in result["components"]),
+        }
+    print(json.dumps(output, sort_keys=True))

@@ -60,6 +60,32 @@ Reproduce the mixed-format Git verification with
 The QOI donor must have a SHA-1 HEAD; the Ravel donor uses the explicitly
 selected SHA-256 Commit.
 
+### Adopt a Git handoff as a new Project
+
+```sh
+ravel project git-adopt HANDOFF --expect-receipt RECEIPT_ID \
+  --name independent --into NEW_PROJECT
+ravel --at NEW_PROJECT project doctor main --deep
+```
+
+Save the receipt ID printed by the trusted export separately. Adoption
+takes that ID, not an assertion from the received directory. It imports
+only the exact Git Commits and their full ancestry, compares each native
+Tree to the receipt, restores the selected component names and mounts,
+and publishes a new Project with fresh owner IDs and one native Snapshot.
+Each adopted repository can be used and re-exported once the handoff is
+offline. Moved Git branch refs do not substitute for pinned Commits.
+[The mixed Ravel/QOI rehearsal](../../research/exchange/PROJECT_GIT_ADOPTION_RAVEL_QOI.json)
+kept both original native Commit IDs, deep-verified the new Project, and
+re-exported both exact Git histories while the original handoff was
+offline. Sources and existing destinations are not changed.
+
+This is history adoption, not recovery of the original Project.
+Original refs, dependency definitions, protection, builds, deployments,
+and release approval are not inherited. A selected handoff starts only
+with its selected components. Reproduce the offline re-export by adding
+`--adopt` to the mixed-format holdout command above.
+
 ## Local performance receipts
 
 Rust 1.85.1 optimized binary on the Linux x86-64 development runner, Git 2.56.1, three independent fresh destinations per corpus. All exports matched selected ref IDs and passed strict Git verification. These are small-corpus receipts, not platform-wide expectations.

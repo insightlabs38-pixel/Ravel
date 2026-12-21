@@ -19,6 +19,7 @@ ulimit -s 1024
 "$binary" project snapshot diff --help >/dev/null
 "$binary" project snapshot blame --help >/dev/null
 "$binary" project git-handoff --help >/dev/null
+"$binary" project git-adopt --help >/dev/null
 "$binary" project workspace materialize --help >/dev/null
 "$binary" pipeline run --help >/dev/null
 "$binary" pipeline backup-artifact-pins --help >/dev/null

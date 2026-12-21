@@ -16,7 +16,9 @@ the exact remote `develop`, one writer. Preserve CI attempts; do not promote
   Committed review shows exact Gitlink changes without a donor.
   One exact Snapshot can also export independently usable, packed Git
   repositories for selected owners in different object formats, without
-  moving source refs. [Git scope and evidence](subsystems/exchange/GIT_EXCHANGE.md).
+  moving source refs. An independently pinned receipt can adopt those
+  exact Git histories as a fresh native Project without source authority.
+  [Git scope and evidence](subsystems/exchange/GIT_EXCHANGE.md).
 - Native Project exchange recovered 328,390 objects (6.73 GB decoded) from
   real QEMU/QOI on RustFS, preserving both owner pins and 13 Gitlinks.
   Independent Garage verified whole and selected packed recovery.
@@ -73,12 +75,11 @@ the exact remote `develop`, one writer. Preserve CI attempts; do not promote
 
 ## Qualification
 
-- Exact `ec1968c`: 817 integrated Linux tests including both dedicated
-  reftable checks, no failures, 99 dedicated ignores, unchanged 1 MiB
+- Exact `fde2889`: 825 integrated Linux tests including both dedicated
+  reftable checks, no failures, 100 dedicated ignores, unchanged 1 MiB
   stack, and protected build/fetch/rollback and independent historical
-  artifact recovery. Exact `c71e212` also passed hosted default, native
-  Linux restricted policy, Windows trusted pipeline, Windows RustFS/seed,
-  Docker and S3. [Qualification map](qualification/QUALIFICATION_MAP.md).
+  artifact recovery. Hosted default, OCI and native Windows trusted
+  pipeline passed. [Qualification map](qualification/QUALIFICATION_MAP.md).
 - Exact `f873548` is an independently unpacked static Linux fallback.
   807 local tests, no failures; native Windows pipeline directly tested
   the large spooled static artifact and all four native portability

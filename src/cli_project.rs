@@ -422,6 +422,24 @@ pub(super) struct ProjectGitHandoffArgs {
     large_blob_budget: Option<u64>,
 }
 
+#[derive(clap::Args)]
+pub(super) struct ProjectGitAdoptArgs {
+    handoff: PathBuf,
+    /// Exact receipt ID printed by the trusted Git handoff exporter.
+    #[arg(long)]
+    expect_receipt: ObjectId,
+    #[arg(long)]
+    into: PathBuf,
+    #[arg(long)]
+    name: String,
+    /// Explicit typed graph admission for import and verification.
+    #[arg(long)]
+    object_budget: Option<usize>,
+    /// Explicit oversized-Blob streaming budget per component.
+    #[arg(long)]
+    large_blob_budget: Option<u64>,
+}
+
 #[derive(Subcommand)]
 pub(super) enum ProjectCommand {
     /// Initialize a Project without converting any repository.
@@ -434,6 +452,8 @@ pub(super) enum ProjectCommand {
     Manifest,
     /// Publish one exact packed Git repository per selected Project component.
     GitHandoff(ProjectGitHandoffArgs),
+    /// Adopt receipt-pinned Git repositories as an independent native Project.
+    GitAdopt(ProjectGitAdoptArgs),
     /// Apply an explicitly edited strict TOML manifest at an expected version.
     Apply {
         input: PathBuf,
@@ -1405,8 +1425,32 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
         }
         return Ok(());
     }
+    if let ProjectCommand::GitAdopt(args) = command {
+        let receipt = ravel::project_git_handoff::adopt_git_handoff(
+            &args.handoff,
+            args.expect_receipt,
+            &args.into,
+            &args.name,
+            &ravel::project_git_handoff::GitAdoptOptions {
+                object_budget: args.object_budget,
+                large_blob_budget: args.large_blob_budget,
+            },
+        )?;
+        return if cli.json {
+            writeln!(out, "{}", json!({"schema":1,"git_adoption":receipt}))
+        } else {
+            writeln!(
+                out,
+                "Adopted {} Git repositories in new Project {} at Snapshot {}.",
+                receipt.components.len(),
+                receipt.new_project,
+                receipt.new_snapshot
+            )
+        };
+    }
     let project = project_at(&at)?;
     match command {
+        ProjectCommand::GitAdopt(_) => Err(invalid("expected a Git handoff directory")),
         ProjectCommand::GitHandoff(args) => {
             let mut algorithms = std::collections::BTreeMap::new();
             for value in &args.algorithms {
@@ -1429,15 +1473,23 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
                     large_blob_budget: args.large_blob_budget,
                 },
             )?;
+            let receipt_id = receipt.receipt_id()?;
             if cli.json {
-                writeln!(out, "{}", json!({"schema":1,"git_handoff":receipt}))
+                writeln!(
+                    out,
+                    "{}",
+                    json!({
+                        "schema":1,"git_handoff":receipt,"receipt_id":receipt_id.to_string()
+                    })
+                )
             } else {
                 writeln!(
                     out,
                     "Exported {} Git repositories from exact Project Snapshot {}.",
                     receipt.components.len(),
                     receipt.snapshot
-                )
+                )?;
+                writeln!(out, "Receipt ID: {receipt_id}")
             }
         }
 

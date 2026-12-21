@@ -6,7 +6,7 @@ use crate::{
     selector::Revision,
     snapshots::{SnapshotSelector, bound_repository},
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs, io,
@@ -24,7 +24,8 @@ pub struct GitHandoffOptions {
     pub large_blob_budget: Option<u64>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProjectGitHandoff {
     pub schema: u8,
     pub project: Uuid,
@@ -33,7 +34,8 @@ pub struct ProjectGitHandoff {
     pub components: Vec<GitHandoffComponent>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GitHandoffComponent {
     pub name: String,
     pub component: Uuid,
@@ -43,8 +45,22 @@ pub struct GitHandoffComponent {
     pub native_tree: String,
     pub git_path: String,
     pub git_head: String,
-    pub git_algorithm: &'static str,
+    pub git_algorithm: String,
     pub git_objects: usize,
+}
+
+mod adopt;
+pub use adopt::{GitAdoptOptions, GitAdoption, adopt_git_handoff};
+
+impl ProjectGitHandoff {
+    fn encoded(&self) -> io::Result<Vec<u8>> {
+        serde_json::to_vec_pretty(self).map_err(io::Error::other)
+    }
+
+    /// ID of the exact receipt bytes, for verification by the receiver.
+    pub fn receipt_id(&self) -> io::Result<ObjectId> {
+        Ok(crate::object::blob_id(&self.encoded()?))
+    }
 }
 
 impl Project {
@@ -180,7 +196,7 @@ impl Project {
                         native_tree: pin.tree.to_string(),
                         git_path: format!("components/{name}"),
                         git_head,
-                        git_algorithm: exported.algorithm,
+                        git_algorithm: exported.algorithm.into(),
                         git_objects: exported.objects,
                     });
                 }
@@ -191,10 +207,7 @@ impl Project {
                     complete_component_set: all,
                     components: rows,
                 };
-                crate::io::publish_new(
-                    &staging.join("handoff.json"),
-                    &serde_json::to_vec_pretty(&receipt).map_err(io::Error::other)?,
-                )?;
+                crate::io::publish_new(&staging.join("handoff.json"), &receipt.encoded()?)?;
                 Ok(receipt)
             },
             || crate::bundle::restore_cut("before-project-git-handoff"),
@@ -202,7 +215,7 @@ impl Project {
     }
 }
 
-fn checked_target(into: &Path) -> io::Result<PathBuf> {
+pub(super) fn checked_target(into: &Path) -> io::Result<PathBuf> {
     let name = into
         .file_name()
         .ok_or_else(|| invalid("Git handoff needs a new named directory"))?;
@@ -213,7 +226,7 @@ fn checked_target(into: &Path) -> io::Result<PathBuf> {
     Ok(parent.canonicalize()?.join(name))
 }
 
-fn invalid(message: &'static str) -> io::Error {
+pub(super) fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }
 
@@ -276,6 +289,24 @@ mod tests {
             )
             .unwrap();
         panic!("Project Git handoff publication cut did not fire");
+    }
+
+    #[test]
+    fn project_git_adoption_cut_child() {
+        let Some(root) = std::env::var_os("RAVEL_TEST_GIT_ADOPTION") else {
+            return;
+        };
+        let root = PathBuf::from(root);
+        let id = crate::object::blob_id(&fs::read(root.join("handoff/handoff.json")).unwrap());
+        adopt_git_handoff(
+            &root.join("handoff"),
+            id,
+            &root.join("adoption-cut"),
+            "new-project",
+            &GitAdoptOptions::default(),
+        )
+        .unwrap();
+        panic!("Project Git adoption publication cut did not fire");
     }
 
     #[test]
@@ -370,8 +401,70 @@ mod tests {
 
         fs::rename(app.info().root.as_path(), root.join("app-offline")).unwrap();
         fs::rename(lib.info().root.as_path(), root.join("lib-offline")).unwrap();
+        let receipt_id = receipt.receipt_id().unwrap();
+        let adopted = root.join("adopted");
+        assert!(
+            adopt_git_handoff(
+                &into,
+                ObjectId([0; 32]),
+                &adopted,
+                "new-project",
+                &GitAdoptOptions::default(),
+            )
+            .is_err()
+        );
+        assert!(!adopted.exists());
+        let cut = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "project_git_handoff::tests::project_git_adoption_cut_child",
+            ])
+            .env("RAVEL_TEST_GIT_ADOPTION", root)
+            .env("RAVEL_TEST_BUNDLE_CUT", "before-project-git-adoption")
+            .output()
+            .unwrap();
+        assert_eq!(cut.status.code(), Some(81), "{cut:?}");
+        assert!(!root.join("adoption-cut").exists());
+        let admitted = adopt_git_handoff(
+            &into,
+            receipt_id,
+            &adopted,
+            "new-project",
+            &GitAdoptOptions::default(),
+        )
+        .unwrap();
+        assert_ne!(admitted.new_project, receipt.project);
+        assert_ne!(admitted.new_snapshot, receipt.snapshot);
+        assert_eq!(admitted.source_snapshot, receipt.snapshot);
+        assert_eq!(admitted.components.len(), 2);
+        let renamed = root.join("handoff-offline");
+        fs::rename(&into, &renamed).unwrap();
+        let reloaded = Project::open(&adopted).unwrap();
+        reloaded
+            .verify_snapshot(&"main".parse().unwrap(), true)
+            .unwrap();
+        let rerendered = reloaded
+            .export_git_handoff(
+                &"main".parse().unwrap(),
+                &root.join("rerendered"),
+                &GitHandoffOptions {
+                    algorithms: options.algorithms.clone(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        for (fresh, old) in rerendered.components.iter().zip(&receipt.components) {
+            assert_eq!(fresh.git_head, old.git_head);
+            assert_eq!(fresh.native_tree, old.native_tree);
+            assert_ne!(fresh.native_repository, old.native_repository);
+        }
+        let witness: serde_json::Value = serde_json::from_slice(
+            &fs::read(adopted.join(METADATA).join("GIT_ADOPTION.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(witness, serde_json::to_value(admitted).unwrap());
         for row in receipt.components {
-            let path = into.join(row.git_path);
+            let path = renamed.join(row.git_path);
             let algorithm = if row.name == "app" { "sha256" } else { "sha1" };
             assert_eq!(
                 git(&path, &["rev-parse", "--show-object-format"]),

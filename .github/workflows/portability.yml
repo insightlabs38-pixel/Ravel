@@ -19,6 +19,7 @@ on:
       - 'src/bundle/**'
       - 'src/git_exchange.rs'
       - 'src/project_git_handoff.rs'
+      - 'src/project_git_handoff/**'
       - 'src/git_exchange/**'
       - 'src/format.rs'
       - 'tests/git_exchange.rs'
