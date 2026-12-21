@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """Check an actual pinned Ravel rustdoc site through one immutable artifact."""
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
 import subprocess
 import socket
 import time
+import uuid
+from urllib.parse import urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
 import sys
 import tempfile
@@ -15,7 +18,14 @@ binary, source = (Path(value).resolve(strict=True) for value in sys.argv[1:3])
 rev = sys.argv[3]
 options = sys.argv[4:]
 spooled = "--spooled" in options
-previous_paths = [name for name in options if name != "--spooled"]
+rustfs = "--rustfs" in options
+reference = None
+if "--reference-binary" in options:
+    i = options.index("--reference-binary")
+    reference = Path(options[i + 1]).resolve(strict=True)
+    options = options[:i] + options[i + 2:]
+assert reference is None or rustfs
+previous_paths = [name for name in options if name not in {"--spooled", "--rustfs"}]
 assert len(previous_paths) <= 1
 previous = Path(previous_paths[0]).resolve(strict=True) if previous_paths else None
 cargo_home = Path(os.environ["CARGO_HOME"]).resolve(strict=True)
@@ -24,12 +34,16 @@ cargo = cargo_home / "bin" / "cargo"
 assert cargo.is_file()
 
 
-def cli(at, *args):
+def run_cli(executable, at, *args):
     process = subprocess.run(
-        [binary, "--json", "--at", at, *args], capture_output=True, timeout=480,
+        [executable, "--json", "--at", at, *args], capture_output=True, timeout=480,
     )
     assert process.returncode == 0, process.stderr.decode(errors="replace")
     return json.loads(process.stdout)
+
+
+def cli(at, *args):
+    return run_cli(binary, at, *args)
 
 
 with tempfile.TemporaryDirectory(prefix="ravel-real-rustdoc-output-") as tmp:
@@ -141,6 +155,65 @@ with tempfile.TemporaryDirectory(prefix="ravel-real-rustdoc-output-") as tmp:
         finally:
             if server.poll() is None:
                 server.terminate()
+    remote_transfer = None
+    if rustfs:
+        address = os.environ["RAVEL_S3_TEST_ENDPOINT"]
+        endpoint = urlsplit(address)
+        assert endpoint.scheme == "http" and ipaddress.ip_address(endpoint.hostname).is_loopback
+        assert not endpoint.username and not endpoint.password and not endpoint.query
+        trials = []
+
+        def send(executable, label):
+            args = [
+                "remote", "s3", "--endpoint", address, "--bucket",
+                os.environ["RAVEL_S3_TEST_BUCKET"], "--prefix", "rustdoc-" + uuid.uuid4().hex,
+            ]
+            run_cli(executable, root, *args, "init")
+            start = time.monotonic()
+            push = run_cli(executable, repo, *args, "artifact-push", artifact["id"])["artifact_transfer"]
+            seconds = time.monotonic() - start
+            trials.append({"binary": label, "seconds": round(seconds, 3), "transfer": push})
+            return args, push, seconds
+
+        if reference:
+            send(reference, "reference")
+            args, push, push_seconds = send(binary, "candidate")
+            args, push, push_seconds = send(binary, "candidate")
+            send(reference, "reference")
+            assert all(row["transfer"] == push for row in trials)
+        else:
+            args, push, push_seconds = send(binary, "candidate")
+        # Recover into a fresh output without an open source repository,
+        # local Runtime, or the earlier exported artifact directory.
+        repo.rename(root / "source-offline")
+        result.rename(root / "local-export-offline")
+        fetched = root / "from-s3"
+        start = time.monotonic()
+        receipt = cli(root, *args, "artifact-fetch", artifact["id"], "--into", fetched)
+        fetch_seconds = time.monotonic() - start
+        recovered = receipt["artifact"]
+        assert recovered["id"] == artifact["id"] and recovered["entries"] == artifact["entries"]
+        recovered_inventory = hashlib.sha256(
+            json.dumps(recovered["entries"], sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest()
+        assert not (root / ".ravel").exists()
+        selected = {str(p.relative_to(fetched)): hashlib.sha256(p.read_bytes()).hexdigest()
+                    for p in fetched.rglob("*") if p.is_file()}
+        assert set(selected) == observed_paths
+        reference = root / "local-export-offline"
+        assert all(hashlib.sha256((reference / p).read_bytes()).hexdigest() == digest
+                   for p,digest in selected.items())
+        remote_transfer = {
+            "exact_files": len(selected),
+            "published_artifact": artifact["id"],
+            "source_and_local_export_offline": True,
+            "no_runtime_received": True,
+            "push_seconds": round(push_seconds, 3),
+            "fetch_seconds": round(fetch_seconds, 3),
+            "push": push,
+            "restored_entries_sha256": recovered_inventory,
+            "cold_push_trials": trials,
+        }
     print(json.dumps({
         "ravel_git_source": rev,
         "artifact": artifact["id"],
@@ -152,5 +225,6 @@ with tempfile.TemporaryDirectory(prefix="ravel-real-rustdoc-output-") as tmp:
         "served_range_matches_verified_artifact": True,
         "standalone_spool_profile": spooled,
         "previous_reader_refused_spooled_runtime": refused_previous_runtime,
+        "rustfs": remote_transfer,
         "previous_reader_refused_tree_before_runtime": previous is not None,
     }, sort_keys=True))

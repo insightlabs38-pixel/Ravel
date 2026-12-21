@@ -471,7 +471,11 @@ payload bodies, but may read them to reconfirm. Fetch needs no local repository 
 manifest, each requested part, and reconstructed native Blob identities
 before publishing the new directory. Bodies and paths are bounded by the
 ordinary artifact limits, including a 512 MiB aggregate logical byte limit.
-An existing target is not replaced.
+An existing target is not replaced. Uploads confirm bounded batches
+before writing the descriptor. The descriptor envelope is four times the
+native manifest-byte budget because it also includes a separate Blob and
+part inventory. Older readers may refuse wider descriptors. See the
+[wide Rustdoc qualification](../../research/exchange/S3_WIDE_RUSTDOC_ARTIFACT.md).
 
 Only output content is exchanged. This does not import source history,
 a Run, a signature, cache authority, protected qualification, or a

@@ -16,7 +16,12 @@ use crate::{
 
 use std::collections::BTreeSet;
 
-const DESCRIPTOR_LIMIT: usize = 1 << 20;
+// An artifact's checked local manifest and its separate Blob/part
+// inventory share this envelope. The prior 1 MiB bound counted them
+// as though the local manifest were the entire remote descriptor.
+const DESCRIPTOR_LIMIT: usize = 4 * crate::artifacts::ARTIFACT_MANIFEST_BYTES;
+const TRANSFER_BATCH_PARTS: usize = 16;
+const TRANSFER_BATCH_BYTES: usize = 2 * PART;
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Descriptor {
@@ -144,21 +149,34 @@ impl S3Remote {
             self.transport.require_conditional_puts()?;
         }
         let mut uploaded = 0;
+        let mut queued = Vec::new();
+        let mut queued_bytes = 0;
         let mut confirmed = BTreeSet::new();
         for ((blob, bytes), body) in blobs.iter().zip(&mut descriptor.blobs) {
             let mut writer = PartWriter::new(|data: Vec<u8>| {
                 let part = blob_id(&data);
                 if confirmed.insert(part) {
-                    let (_, written) = self
-                        .transport
-                        .confirm_batch(vec![(self.part_key(part)?, data)], reconcile)?;
-                    uploaded += written;
+                    if queued.len() == TRANSFER_BATCH_PARTS
+                        || queued_bytes + data.len() > TRANSFER_BATCH_BYTES
+                    {
+                        let (_, written) = self
+                            .transport
+                            .confirm_batch(std::mem::take(&mut queued), reconcile)?;
+                        uploaded += written;
+                        queued_bytes = 0;
+                    }
+                    queued_bytes += data.len();
+                    queued.push((self.part_key(part)?, data));
                 }
                 body.parts.push(part.to_string());
                 Ok(())
             });
             pool.copy_blob_sized(*blob, *bytes, &mut writer)?;
             writer.finish()?;
+        }
+        if !queued.is_empty() {
+            let (_, written) = self.transport.confirm_batch(queued, reconcile)?;
+            uploaded += written;
         }
         let raw = encode(&descriptor)?;
         if raw.len() as u64 != planned {
@@ -387,6 +405,87 @@ mod tests {
         pool::LoosePool,
     };
     use object_store::memory::InMemory;
+
+    #[test]
+    fn many_output_files_roundtrip_across_multiple_verified_upload_batches() {
+        let remote = S3Remote::create(Transport {
+            store: Box::new(InMemory::new()),
+            runtime: tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap(),
+            prefix: Key::parse("wide-asset-proof").unwrap(),
+        })
+        .unwrap();
+        let local = tempfile::tempdir().unwrap();
+        let runtime = local.path().join("sender");
+        fs::create_dir(&runtime).unwrap();
+        let store = RunStore::open(&runtime, true).unwrap();
+        let pool_path = local.path().join("pool");
+        fs::create_dir(&pool_path).unwrap();
+        let pool = LoosePool::open(&pool_path).unwrap();
+        let mut entries = Vec::new();
+        const FILES: usize = 3800;
+        for n in 0..FILES {
+            let content = format!("realistic assets have distinct bytes: {n:04}");
+            let id = pool
+                .put_blob(content.as_bytes(), content.len() as u64)
+                .unwrap();
+            entries.push(ArtifactEntry {
+                path: format!("reference/api/deep/nested/portable-file-{n:04}.html"),
+                mode: 1,
+                bytes: content.len() as u64,
+                blob: id.to_string(),
+            });
+        }
+        let id = identity(&entries).unwrap();
+        let artifact = Artifact {
+            id: id.to_string(),
+            entries,
+        };
+        store
+            .import_cache_artifact_from_pool(&pool, &artifact)
+            .unwrap();
+        let key = remote.artifact_key(id).unwrap();
+        let last = remote
+            .part_key(artifact.entries.last().unwrap().blob.parse().unwrap())
+            .unwrap();
+        let first = remote
+            .push_artifact_with(&store, id, None, || {
+                assert!(
+                    remote
+                        .transport
+                        .get(&key, DESCRIPTOR_LIMIT)
+                        .unwrap()
+                        .is_none()
+                );
+                assert!(remote.transport.get(&last, PART).unwrap().is_some());
+            })
+            .unwrap();
+        assert_eq!(first.files, FILES);
+        assert_eq!(first.uploaded_body_bytes, first.logical_bytes);
+        let raw = remote
+            .transport
+            .get(&key, DESCRIPTOR_LIMIT)
+            .unwrap()
+            .unwrap();
+        assert!(raw.bytes.len() > 1 << 20);
+        let retry = remote.push_artifact(&store, id).unwrap();
+        assert!(!retry.descriptor_new);
+        assert_eq!(retry.uploaded_body_bytes, 0);
+        fs::rename(&runtime, local.path().join("offline")).unwrap();
+        let selected = artifact.entries.last().unwrap();
+        let into = local.path().join("fresh");
+        let receipt = remote
+            .fetch_artifact_paths(id, &into, &[selected.path.parse().unwrap()])
+            .unwrap();
+        assert_eq!(receipt.original_id, id.to_string());
+        assert_eq!(receipt.artifact.entries, [selected.clone()]);
+        assert_eq!(
+            fs::read(into.join(&selected.path)).unwrap(),
+            format!("realistic assets have distinct bytes: {:04}", FILES - 1).as_bytes()
+        );
+    }
 
     #[test]
     fn publication_refuses_bad_parts_and_never_exposes_a_partial_artifact() {
