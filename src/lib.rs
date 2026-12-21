@@ -28,6 +28,8 @@ pub mod history_query;
 mod host_parallel;
 #[cfg(unix)]
 pub mod host_run;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use host_run::{GitlinkRunOptions, run_native_gitlink_inputs};
 #[cfg(all(
     target_os = "linux",
     target_arch = "x86_64",

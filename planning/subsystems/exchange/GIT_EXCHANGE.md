@@ -1486,3 +1486,7 @@ preserved both literal config revisions and all exact pin changes in a
 1,436-object strict Git round trip with the donor offline. To check
 config and typed diffs together, run the holdout with
 `--with-config --check-diff`.
+
+Use [Gitlink development Runs](../ci/GITLINK_DEVELOPMENT.md) to compile
+against explicitly pinned donors without a working Git checkout. Their
+outputs are local development evidence, not release approval.

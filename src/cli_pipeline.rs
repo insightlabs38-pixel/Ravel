@@ -56,8 +56,37 @@ pub(super) struct RecoverArtifactPinArgs {
     artifact_budget: Option<u64>,
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Args)]
+pub(super) struct RunGitlinksArgs {
+    path: RepoPath,
+    /// Full exact native Commit, never the worktree or an implicit Git ref.
+    #[arg(long)]
+    from: ravel::object::ObjectId,
+    /// Supply the exact independent repository for each Gitlink as PATH=LOCAL_GIT_REPOSITORY.
+    #[arg(long = "bind", required = true)]
+    bindings: Vec<ravel::materialize::GitlinkBinding>,
+    /// Required authorization for code running on the host, not a sandbox.
+    #[arg(long)]
+    trusted_host: bool,
+    /// Independent scratch parent on the Runtime filesystem; defaults to the repo parent.
+    #[arg(long)]
+    scratch: Option<PathBuf>,
+    /// Maximum decoded approved donor bytes (default: 512 MiB).
+    #[arg(long)]
+    donor_byte_budget: Option<u64>,
+    /// Admit oversized Git donor Blobs under this separate byte budget.
+    #[arg(long)]
+    large_blob_budget: Option<u64>,
+    #[arg(long)]
+    output_byte_budget: Option<u64>,
+}
+
 #[derive(Subcommand)]
 pub(super) enum PipelineCommand {
+    /// Run explicitly trusted host tasks using a pinned native source with offline Gitlink donors.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    RunGitlinks(RunGitlinksArgs),
     /// Parse and validate a pinned pipeline without executing it.
     Validate(SourceArgs),
     /// Explain task impact from an exact immutable baseline, without running commands.
@@ -801,6 +830,40 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
             } else {
                 write_impact_tasks(&mut out, &decision)
             }
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        PipelineCommand::RunGitlinks(request) => {
+            if !request.trusted_host {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "Gitlink development Runs require explicit --trusted-host",
+                ));
+            }
+            let Source::Native(repo) = Source::context(cli, false)? else {
+                return Err(bad(
+                    "Gitlink development Runs require a standalone repository",
+                ));
+            };
+            let receipt = ravel::run_native_gitlink_inputs(
+                &repo,
+                ravel::GitlinkRunOptions {
+                    pipeline: &request.path,
+                    commit: request.from,
+                    bindings: &request.bindings,
+                    donor_bytes: request.donor_byte_budget.unwrap_or(512 << 20),
+                    large_bytes: request.large_blob_budget,
+                    scratch: request.scratch.as_deref(),
+                    output_bytes: request.output_byte_budget,
+                },
+            )?;
+            print(cli, &receipt)?;
+            if receipt.state != "succeeded" {
+                return Err(io::Error::other(format!(
+                    "Run {} finished {}",
+                    receipt.id, receipt.state
+                )));
+            }
+            Ok(())
         }
         PipelineCommand::Run {
             source,
@@ -1666,6 +1729,12 @@ fn print(cli: &crate::Cli, receipt: &RunReceipt) -> io::Result<()> {
             "verified cache replay"
         } else if receipt.projected_inputs.is_some() {
             "scoped input execution"
+        } else if receipt
+            .impact
+            .as_ref()
+            .is_some_and(|scope| scope.get("gitlink_inputs").is_some())
+        {
+            "Gitlink development only"
         } else if receipt.full_coverage {
             "full pipeline"
         } else if receipt

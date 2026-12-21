@@ -31,7 +31,7 @@ mod bound_gitlinks;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub use bound_gitlinks::{
     GitlinkBinding, GitlinkExportOptions, GitlinkLfsBinding, GitlinkLfsOptions,
-    MaterializedGitlinks,
+    MaterializedGitlink, MaterializedGitlinks,
 };
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]

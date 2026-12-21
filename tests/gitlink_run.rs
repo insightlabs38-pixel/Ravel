@@ -1,0 +1,222 @@
+#![cfg(any(target_os = "linux", target_os = "macos"))]
+
+use ravel::{format::Identity, repository::Repository};
+use serde_json::Value;
+use std::{
+    fs,
+    path::Path,
+    process::{Command, Output},
+};
+
+fn git(at: &Path, args: &[&str]) -> String {
+    let result = Command::new("git")
+        .current_dir(at)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", at.join("not-present"))
+        .env("GIT_AUTHOR_NAME", "Fixture")
+        .env("GIT_AUTHOR_EMAIL", "fixture@example.test")
+        .env("GIT_COMMITTER_NAME", "Fixture")
+        .env("GIT_COMMITTER_EMAIL", "fixture@example.test")
+        .args(["-c", "commit.gpgSign=false"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    String::from_utf8(result.stdout)
+        .unwrap()
+        .trim_end()
+        .to_owned()
+}
+
+fn cli(at: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_ravel"))
+        .arg("--json")
+        .arg("--at")
+        .arg(at)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn ok(output: Output) -> Value {
+    assert!(output.status.success(), "{output:?}");
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[test]
+fn trusted_gitlink_run_prepares_exact_donor_bytes_and_cannot_approve_deployment() {
+    if !Command::new("git")
+        .arg("--version")
+        .output()
+        .is_ok_and(|out| out.status.success())
+    {
+        eprintln!("Git executable unavailable: local Gitlink pipeline coverage not exercised.");
+        return;
+    }
+    for algorithm in ["sha1", "sha256"] {
+        exercise_bound_run(algorithm);
+    }
+}
+
+fn exercise_bound_run(algorithm: &str) {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let donor = home.join("donor");
+    let native = home.join("native");
+    fs::create_dir(&donor).unwrap();
+    fs::create_dir(&native).unwrap();
+    git(
+        &donor,
+        &[
+            "init",
+            &format!("--object-format={algorithm}"),
+            "--initial-branch=main",
+            "-q",
+        ],
+    );
+    fs::write(donor.join("page"), b"approved dependency bytes\n").unwrap();
+    git(&donor, &["add", "page"]);
+    git(&donor, &["commit", "-m", "exact dependency Commit"]);
+    let pin = git(&donor, &["rev-parse", "HEAD"]);
+    fs::write(
+        donor.join("page"),
+        b"dirty bytes which must not enter the Run",
+    )
+    .unwrap();
+    let repo = Repository::initialize(&native).unwrap();
+    fs::write(native.join("pipeline.toml"), "schema=1\nname='bound-input'\n[[tasks]]\nname='build'\nargv=['/bin/cp','deps/package/page','index.html']\noutputs=['index.html']\n").unwrap();
+    repo.stage_files(vec!["pipeline.toml".parse().unwrap()])
+        .unwrap();
+    let main = "main".parse().unwrap();
+    let base = repo
+        .commit_staged(
+            &main,
+            Identity {
+                name: b"Fixture".to_vec(),
+                email: b"fixture@example.test".to_vec(),
+                seconds: 1,
+                offset_minutes: 0,
+            },
+            b"host development pipeline".to_vec(),
+        )
+        .unwrap();
+    let review = "review".parse().unwrap();
+    repo.compare_and_set_branch(&review, None, base).unwrap();
+    let plan = home.join("recipe");
+    fs::write(
+        &plan,
+        serde_json::to_vec(&serde_json::json!({
+            "schema":1, "algorithm":algorithm,
+            "edits":[{"op":"add","path":"deps/package","new":pin,"donor":"donor"}],
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let response = ok(cli(
+        &native,
+        &[
+            "git",
+            "edit-gitlinks",
+            plan.to_str().unwrap(),
+            "--branch",
+            "review",
+            "--expect-native",
+            &base.to_string(),
+            "-m",
+            "pin",
+            "--author-name",
+            "Fixture",
+            "--author-email",
+            "fixture@example.test",
+        ],
+    ));
+    let commit = response["gitlink_batch"]["native_commit"].as_str().unwrap();
+    fs::write(native.join("pipeline.toml"), b"not the committed Pipeline").unwrap();
+    let bind = format!("deps/package={}", donor.display());
+    let run = |path: &str, extra: &[&str]| {
+        let mut args = vec![
+            "pipeline",
+            "run-gitlinks",
+            "pipeline.toml",
+            "--from",
+            commit,
+            "--bind",
+            path,
+        ];
+        args.extend(extra);
+        cli(&native, &args)
+    };
+    assert!(!run(&bind, &[]).status.success());
+    assert!(
+        !run(
+            &bind,
+            &["--trusted-host", "--scratch", native.to_str().unwrap()]
+        )
+        .status
+        .success()
+    );
+    assert!(
+        !run("deps/package=no-such-donor", &["--trusted-host"])
+            .status
+            .success()
+    );
+    assert!(
+        !run(&bind, &["--trusted-host", "--donor-byte-budget", "1"])
+            .status
+            .success()
+    );
+    let observed = ok(run(&bind, &["--trusted-host"]));
+    let receipt = &observed["run"];
+    assert_eq!(receipt["state"], "succeeded");
+    assert_eq!(receipt["history"], commit);
+    assert_eq!(receipt["full_coverage"], false);
+    assert!(receipt.get("cache_of").is_none());
+    let input = &receipt["impact"]["gitlink_inputs"];
+    assert_eq!(input["history"], commit);
+    assert_eq!(input["bindings"][0]["path"], "deps/package");
+    assert_eq!(input["bindings"][0]["git_commit"], pin);
+    assert!(
+        input["identity"]
+            .as_str()
+            .is_some_and(|hex| hex.len() == 64)
+    );
+    assert_eq!(repo.current_branch().unwrap(), main);
+    assert_eq!(repo.read_branch(&main).unwrap(), Some(base));
+    assert_eq!(
+        fs::read(native.join("pipeline.toml")).unwrap(),
+        b"not the committed Pipeline"
+    );
+
+    let id = receipt["id"].as_str().unwrap();
+    let draft = ravel::run_store::RunStore::open_read_only(&native.join(".ravel")).unwrap();
+    let artifact = draft.run_artifacts(id.parse().unwrap()).unwrap().remove(0);
+    let exported = home.join("verified-output");
+    ok(cli(
+        &native,
+        &[
+            "pipeline",
+            "export-artifact",
+            &artifact.1.id,
+            "--into",
+            exported.to_str().unwrap(),
+        ],
+    ));
+    assert_eq!(
+        fs::read(exported.join("index.html")).unwrap(),
+        b"approved dependency bytes\n"
+    );
+    ok(cli(
+        &native,
+        &["deploy", "init", "local", "--port", "19683"],
+    ));
+    let refusal = cli(
+        &native,
+        &["deploy", "promote", "local", "--run", id, "--task", "build"],
+    );
+    assert!(!refusal.status.success());
+    assert!(
+        String::from_utf8_lossy(&refusal.stdout).contains("successful full Run")
+            || String::from_utf8_lossy(&refusal.stderr).contains("successful full Run")
+    );
+    assert!(ok(cli(&native, &["deploy", "status", "local"]))["deployment"]["desired"].is_null());
+}
