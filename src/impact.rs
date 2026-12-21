@@ -163,7 +163,7 @@ impl Impact {
             let file = file.parse::<RepoPath>().map_err(io::Error::other)?;
             if !by_task
                 .get(task)
-                .is_some_and(|defined| defined.outputs.iter().any(|p| p == file.as_str()))
+                .is_some_and(|defined| defined.declares_output(file.as_str()))
                 || selections.insert(task, file).is_some()
             {
                 return Err(io::Error::new(

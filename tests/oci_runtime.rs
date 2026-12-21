@@ -592,6 +592,52 @@ fn deterministic_cache_reuses_verified_bytes_but_not_full_execution_evidence() {
 }
 
 #[test]
+#[ignore = "requires local Docker and a preloaded trusted digest"]
+fn oci_output_tree_replays_exact_bytes_without_full_coverage() {
+    let data = fixture(
+        "site",
+        r#"['/bin/sh','-ec','mkdir -p dist/assets; n=0; while test "$n" -lt 320; do printf "asset-%s" "$n" >"dist/assets/item-$n"; n=$((n+1)); done']"#,
+        "outputs=['dist/']\ndeterministic_cache=true\n",
+    );
+    let run = || {
+        let output = cli(data.path())
+            .args(["run", "pipeline.toml", "--docker", "--reuse"])
+            .output()
+            .unwrap();
+        let receipt = json(&output);
+        assert!(output.status.success(), "{receipt}");
+        receipt["run"].clone()
+    };
+    let first = run();
+    let replay = run();
+    assert!(first["full_coverage"].as_bool().unwrap());
+    assert!(!replay["full_coverage"].as_bool().unwrap());
+    assert_eq!(replay["cache_of"], first["id"]);
+    let store = ravel::run_store::RunStore::open_read_only(&data.path().join(".ravel")).unwrap();
+    let read = |run: &Value| {
+        store
+            .run_artifacts(run["id"].as_str().unwrap().parse().unwrap())
+            .unwrap()
+            .remove(0)
+            .1
+    };
+    let artifact = read(&first);
+    assert_eq!(artifact, read(&replay));
+    assert_eq!(artifact.entries.len(), 320);
+    let target = data.path().join("verified-wide-site");
+    store
+        .materialize_artifact(artifact.id.parse().unwrap(), &target)
+        .unwrap();
+    for n in 0..320 {
+        assert_eq!(
+            fs::read(target.join(format!("dist/assets/item-{n}"))).unwrap(),
+            format!("asset-{n}").as_bytes()
+        );
+    }
+    assert_removed(&name(&first));
+}
+
+#[test]
 fn deterministic_cache_declaration_refuses_host_and_multi_task_pipelines() {
     use ravel::pipeline::Pipeline;
     let declaration = "schema=1\nname='cache'\n[[tasks]]\nname='build'\nargv=['true']\noutputs=['file']\ndeterministic_cache=true\n";

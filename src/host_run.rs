@@ -739,15 +739,23 @@ fn execute_with_profile(
         return Ok((false, status.code(), Some("command failed".into())));
     }
     for expected in &task.outputs {
-        let _: RepoPath = expected.parse().map_err(io::Error::other)?;
-        let (parent, leaf) = expected.rsplit_once('/').unwrap_or(("", expected));
+        let directory_output = expected.ends_with('/');
+        let root = expected.strip_suffix('/').unwrap_or(expected);
+        let _: RepoPath = root.parse().map_err(io::Error::other)?;
+        let (parent, leaf) = root.rsplit_once('/').unwrap_or(("", root));
         let cap = Dir::open_ambient_dir(&directory, ambient_authority())?;
         let at = if parent.is_empty() {
             cap
         } else {
             open_parent(cap, parent)?
         };
-        if !at.symlink_metadata(leaf).is_ok_and(|m| m.is_file()) {
+        if !at.symlink_metadata(leaf).is_ok_and(|m| {
+            if directory_output {
+                m.is_dir()
+            } else {
+                m.is_file()
+            }
+        }) {
             return Ok((
                 false,
                 status.code(),

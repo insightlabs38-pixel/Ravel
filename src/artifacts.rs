@@ -17,6 +17,8 @@ use uuid::Uuid;
 mod census;
 mod pin_archive;
 mod pins;
+#[cfg(any(unix, all(windows, feature = "windows-host")))]
+mod tree_outputs;
 pub(crate) use census::CensusObservation;
 pub use census::{ArtifactCensus, ArtifactCensusIssue, ArtifactFootprint, ArtifactRoleCensus};
 #[cfg(feature = "s3")]
@@ -31,6 +33,7 @@ pub use pin_archive::{
 };
 pub use pins::{ArtifactRetentionPage, ArtifactRetentionPin};
 
+pub(crate) const ARTIFACT_MANIFEST_BYTES: usize = 1 << 20;
 pub(crate) const DEFAULT_ARTIFACT_BYTES: u64 = 512 << 20;
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -134,53 +137,14 @@ impl RunStore {
             Some(path) => crate::restore::open_parent(root, path)?,
             None => root,
         };
-        let mut opened = Vec::with_capacity(task.outputs.len());
-        let mut remaining = self.artifact_byte_budget;
-        let mut options = OpenOptions::new();
-        options.read(true).follow(FollowSymlinks::No);
-        for path in &task.outputs {
-            let (parent, leaf) = artifact_output_location(&base, path)?;
-            if !parent.symlink_metadata(leaf)?.is_file() {
-                return Err(invalid("artifact output must be an ordinary file"));
-            }
-            let file = parent.open_with(leaf, &options)?.into_std();
-            let before = file.metadata()?;
-            if !before.is_file() {
-                return Err(invalid("artifact output is not a file"));
-            }
-            remaining = remaining
-                .checked_sub(before.len())
-                .ok_or_else(|| invalid("artifact outputs exceed this Run's total byte budget"))?;
-            opened.push((path, file, before));
-        }
-        // Admit all bytes before publishing any. Preserve exact open file
-        // handles, not one directory descriptor per output. Rewalk parents
-        // from the captured task root for the final binding check.
-        let pool = self.writable_artifact_pool()?;
-        let mut entries = Vec::with_capacity(opened.len());
-        for (path, mut file, before) in opened {
-            let observed = same_file::Handle::from_file(file.try_clone()?)?;
-            let blob = pool.put_blob(&mut file, before.len())?;
-            let after = file.metadata()?;
-            let (parent, leaf) = artifact_output_location(&base, path)?;
-            if !parent.symlink_metadata(leaf)?.is_file() {
-                return Err(invalid("artifact output changed during capture"));
-            }
-            let current = parent.open_with(leaf, &options)?.into_std();
-            if same_file::Handle::from_file(current)? != observed
-                || before.len() != after.len()
-                || before.modified()? != after.modified()?
-                || crate::index::mode(&before) != crate::index::mode(&after)
-            {
-                return Err(invalid("artifact output changed during capture"));
-            }
-            entries.push(ArtifactEntry {
-                path: path.clone(),
-                bytes: before.len(),
-                mode: crate::index::mode(&after) as u8,
-                blob: blob.to_string(),
-            });
-        }
+        let mut entries = if task.outputs.iter().any(|name| name.ends_with('/')) {
+            let plan =
+                tree_outputs::Plan::inspect(&base, &task.outputs, self.artifact_byte_budget)?;
+            let pool = self.writable_artifact_pool()?;
+            plan.capture(&base, &pool, &task.outputs, self.artifact_byte_budget)?
+        } else {
+            self.capture_literal_outputs(&base, task)?
+        };
         entries.sort_by(|a, b| a.path.cmp(&b.path));
         let id = identity(&entries)?;
         let artifact = Artifact {
@@ -203,6 +167,62 @@ impl RunStore {
         }
         tx.commit().map_err(crate::repository::sql_error)?;
         Ok(Some(artifact))
+    }
+
+    #[cfg(any(unix, all(windows, feature = "windows-host")))]
+    fn capture_literal_outputs(
+        &self,
+        base: &Dir,
+        task: &crate::pipeline::Task,
+    ) -> io::Result<Vec<ArtifactEntry>> {
+        let mut opened = Vec::with_capacity(task.outputs.len());
+        let mut remaining = self.artifact_byte_budget;
+        let mut options = OpenOptions::new();
+        options.read(true).follow(FollowSymlinks::No);
+        for path in &task.outputs {
+            let (parent, leaf) = artifact_output_location(base, path)?;
+            if !parent.symlink_metadata(leaf)?.is_file() {
+                return Err(invalid("artifact output must be an ordinary file"));
+            }
+            let file = parent.open_with(leaf, &options)?.into_std();
+            let before = file.metadata()?;
+            if !before.is_file() {
+                return Err(invalid("artifact output is not a file"));
+            }
+            remaining = remaining
+                .checked_sub(before.len())
+                .ok_or_else(|| invalid("artifact outputs exceed this Run's total byte budget"))?;
+            opened.push((path, file, before));
+        }
+        // Admit all bytes before publishing any. Preserve exact open file
+        // handles, not one directory descriptor per output. Rewalk parents
+        // from the captured task root for the final binding check.
+        let pool = self.writable_artifact_pool()?;
+        let mut entries = Vec::with_capacity(opened.len());
+        for (path, mut file, before) in opened {
+            let observed = same_file::Handle::from_file(file.try_clone()?)?;
+            let blob = pool.put_blob(&mut file, before.len())?;
+            let after = file.metadata()?;
+            let (parent, leaf) = artifact_output_location(base, path)?;
+            if !parent.symlink_metadata(leaf)?.is_file() {
+                return Err(invalid("artifact output changed during capture"));
+            }
+            let current = parent.open_with(leaf, &options)?.into_std();
+            if same_file::Handle::from_file(current)? != observed
+                || before.len() != after.len()
+                || before.modified()? != after.modified()?
+                || crate::index::mode(&before) != crate::index::mode(&after)
+            {
+                return Err(invalid("artifact output changed during capture"));
+            }
+            entries.push(ArtifactEntry {
+                path: path.clone(),
+                bytes: before.len(),
+                mode: crate::index::mode(&after) as u8,
+                blob: blob.to_string(),
+            });
+        }
+        Ok(entries)
     }
 
     #[cfg(any(unix, all(windows, feature = "windows-host")))]
@@ -921,7 +941,7 @@ fn artifact_key(bytes: Vec<u8>) -> io::Result<ObjectId> {
 }
 
 pub(crate) fn decode_record(key: ObjectId, text: &str) -> io::Result<Artifact> {
-    if text.len() > 1 << 20 {
+    if text.len() > ARTIFACT_MANIFEST_BYTES {
         return Err(invalid("artifact manifest exceeds byte budget"));
     }
     let value: Artifact = serde_json::from_str(text).map_err(io::Error::other)?;
@@ -930,13 +950,27 @@ pub(crate) fn decode_record(key: ObjectId, text: &str) -> io::Result<Artifact> {
     }
     Ok(value)
 }
+fn charge_manifest_entry(remaining: &mut usize, path: &str) -> io::Result<()> {
+    // Portable paths contain no JSON-escaped control characters, quotes or
+    // backslashes. 128 bytes conservatively cover the remaining entry fields.
+    *remaining = remaining
+        .checked_sub(path.len() + 128)
+        .ok_or_else(|| invalid("artifact entries exceed the manifest byte budget"))?;
+    Ok(())
+}
+
 pub(crate) fn identity(entries: &[ArtifactEntry]) -> io::Result<ObjectId> {
-    if entries.is_empty() || entries.len() > 128 {
+    if entries.is_empty() {
         return Err(invalid("artifact entry count invalid"));
     }
     let mut h = blake3::Hasher::new();
     h.update(b"RAVEL\0ARTIFACT\0\x01");
     h.update(&(entries.len() as u32).to_le_bytes());
+    // Distinct portable paths, plus the independently bounded wire manifest.
+    let mut manifest_budget = ARTIFACT_MANIFEST_BYTES - 128;
+    for entry in entries {
+        charge_manifest_entry(&mut manifest_budget, &entry.path)?;
+    }
     let mut last = "";
     let mut total = 0u64;
     let folded: std::collections::BTreeSet<_> = entries

@@ -259,6 +259,42 @@ fn windows_serial_pipeline_captures_verified_outputs_and_leaves_source_untouched
 }
 
 #[test]
+fn windows_jobs_capture_a_real_output_tree_without_a_descriptor_per_file() {
+    let root = tempfile::tempdir().unwrap();
+    let repo = Repository::initialize(root.path()).unwrap();
+    let executable = fixture(root.path());
+    write_plan(
+        &repo,
+        root.path(),
+        &format!(
+            "schema=1\nname='output-tree'\n[[tasks]]\nname='write'\nargv=[{executable},'output-tree']\noutputs=['dist/','build-id']\n"
+        ),
+    );
+    let refusal = run_with_budget(root.path(), false, Some(32));
+    assert_eq!(refusal["state"], "failed");
+    assert!(!root.path().join(".ravel/runtime/artifact-pool").exists());
+    let receipt = run(root.path(), true);
+    assert_eq!(receipt["state"], "succeeded");
+    assert_eq!(receipt["full_coverage"], true);
+    assert!(!root.path().join("dist").exists());
+    let store = ravel::run_store::RunStore::open_read_only(&root.path().join(".ravel")).unwrap();
+    let id = receipt["id"].as_str().unwrap().parse().unwrap();
+    let artifacts = store.run_artifacts(id).unwrap();
+    assert_eq!(artifacts[0].1.entries.len(), 385);
+    let into = root.path().join("verified native artifact");
+    store
+        .materialize_artifact(artifacts[0].1.id.parse().unwrap(), &into)
+        .unwrap();
+    assert_eq!(fs::read(into.join("build-id")).unwrap(), b"native Windows");
+    for n in 0..384 {
+        assert_eq!(
+            fs::read(into.join(format!("dist/assets/asset-{n}.txt"))).unwrap(),
+            format!("asset-{n}").as_bytes()
+        );
+    }
+}
+
+#[test]
 fn windows_historical_probe_uses_exact_checkout_and_ignores_worker_launch_failure() {
     let temp = tempfile::tempdir().unwrap();
     fixture(temp.path());

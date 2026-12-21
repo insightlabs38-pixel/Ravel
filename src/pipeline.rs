@@ -51,6 +51,60 @@ pub struct Task {
     #[serde(default, skip_serializing_if = "is_false")]
     pub deterministic_host_cache: bool,
 }
+impl Task {
+    #[cfg(unix)]
+    pub(crate) fn declares_output(&self, path: &str) -> bool {
+        self.outputs.iter().any(|output| {
+            if output.ends_with('/') {
+                path.starts_with(output)
+            } else {
+                output == path
+            }
+        })
+    }
+}
+
+fn validate_output_declarations(outputs: &[String]) -> io::Result<()> {
+    let has_tree = outputs.iter().any(|path| path.ends_with('/'));
+    let mut roots = BTreeMap::new();
+    for path in outputs {
+        let root = path.strip_suffix('/').unwrap_or(path);
+        root.parse::<RepoPath>().map_err(io::Error::other)?;
+        if has_tree
+            && roots
+                .insert(crate::path::portable_spelling(root), root)
+                .is_some()
+        {
+            return Err(invalid("task declares aliased output roots"));
+        }
+    }
+    let mut previous: Option<(&str, &str)> = None;
+    for (key, &raw) in &roots {
+        if key
+            .match_indices('/')
+            .any(|(i, _)| roots.contains_key(&key[..i]))
+        {
+            return Err(invalid("task declares overlapping output roots"));
+        }
+        if let Some((previous_key, previous_raw)) = previous {
+            let parts = previous_key
+                .split('/')
+                .zip(key.split('/'))
+                .zip(previous_raw.split('/').zip(raw.split('/')));
+            for ((left, right), (left_raw, right_raw)) in parts {
+                if left != right {
+                    break;
+                }
+                if left_raw != right_raw {
+                    return Err(invalid("task spells a shared output directory in two ways"));
+                }
+            }
+        }
+        previous = Some((key, raw));
+    }
+    Ok(())
+}
+
 fn is_false(value: &bool) -> bool {
     !*value
 }
@@ -237,12 +291,7 @@ impl Pipeline {
             if !(1..=3600).contains(&task.timeout_seconds) {
                 return Err(invalid("task timeout must be 1–3600 seconds"));
             }
-            for path in task
-                .directory
-                .iter()
-                .chain(&task.outputs)
-                .chain(&task.inputs)
-            {
+            for path in task.directory.iter().chain(&task.inputs) {
                 path.parse::<RepoPath>()
                     .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
             }
@@ -255,6 +304,7 @@ impl Pipeline {
                     "task exceeds dependency, output or environment limits",
                 ));
             }
+            validate_output_declarations(&task.outputs)?;
             for (key, value) in &task.environment {
                 if key.is_empty()
                     || key.len() > 128

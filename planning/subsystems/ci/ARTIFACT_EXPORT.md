@@ -242,3 +242,35 @@ repository and Project Runtimes backed up two names as one manifest and
 two distinct bodies, refused a too-small budget without publication,
 and restored matching outputs byte-for-byte with the original Runtime
 directory moved offline.
+
+### Capture a static build directory as one declared output
+
+A literal trailing slash explicitly selects an output directory. This is
+not a glob. For example, a task can declare `outputs = ["index.html",
+"assets/"]` and produce a site with thousands of assets without listing
+individual filenames. The artifact retains paths relative to the task
+directory, including the directory name. An empty declared tree, an
+alias, an overlapping declaration, or a non-regular entry refuses
+capture. Symlinks are not followed.
+
+Directory capture admits logical output bytes and the existing manifest
+byte envelope before it writes Blob payloads. It does not retain an
+open descriptor per file, and it rechecks the admitted paths and file
+metadata before the manifest becomes visible. Empty directories are not
+artifact entries. The ordinary literal file path and existing artifact
+IDs remain unchanged. Older pipeline readers refuse trailing-slash
+declarations; older artifact readers may refuse manifests with more
+than 128 entries rather than dropping files.
+
+The [real Rustdoc holdout](../../research/ci/ARTIFACT_TREE_RUSTDOC.json)
+built Ravel's documentation from a pinned Git source with no dependency
+fetches. One artifact retained 1,150 generated site files (28,260,509
+bytes), a landing page and a separate checksum file. All site files in the independently
+materialized artifact matched the build's SHA-256 list. The real loopback
+release served an exact range of the Rustdoc page. A previously installed
+reader refused the directory declaration before creating a Runtime. A separate
+769-output regression passed with only 64 available file descriptors.
+
+Reproduce with `python3 scripts/artifact-tree-rustdoc-holdout.py RAVEL
+RAVEL_GIT_SOURCE FULL_GIT_COMMIT` after setting `CARGO_HOME` and
+`RUSTUP_HOME` to a cached Rust 1.85.1 toolchain.

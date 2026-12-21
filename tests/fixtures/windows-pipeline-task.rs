@@ -14,6 +14,14 @@ fn main() -> io::Result<()> {
             let bytes = fs::read("deps/package/page")?;
             fs::write("index.html", bytes)
         }
+        Some("output-tree") => {
+            fs::create_dir_all("dist/assets")?;
+            fs::write("build-id", b"native Windows")?;
+            for n in 0..384 {
+                fs::write(format!("dist/assets/asset-{n}.txt"), format!("asset-{n}"))?;
+            }
+            Ok(())
+        }
         Some("compose") => {
             let mut bytes = fs::read("app/input.txt")?;
             bytes.extend(fs::read("lib/input.txt")?);
