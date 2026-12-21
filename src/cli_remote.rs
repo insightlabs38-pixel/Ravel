@@ -815,6 +815,24 @@ struct S3PinBackupProjectArgs {
 
 #[cfg(feature = "s3")]
 #[derive(clap::Args)]
+struct S3PinBackupImportAllArgs {
+    /// Exact independently recorded backup identity.
+    id: ObjectId,
+    /// Optional local namespace for every imported pin.
+    #[arg(long)]
+    prefix: Option<BranchName>,
+    #[arg(long)]
+    project: bool,
+    /// Aggregate distinct decoded bytes across the complete pin set.
+    #[arg(long)]
+    artifact_budget: Option<u64>,
+    /// Complete encoded pack plus manifest budget, before any part request.
+    #[arg(long)]
+    transfer_byte_budget: Option<u64>,
+}
+
+#[cfg(feature = "s3")]
+#[derive(clap::Args)]
 struct S3PinBackupImportArgs {
     /// Exact independently recorded backup identity.
     id: ObjectId,
@@ -1019,6 +1037,8 @@ enum S3Command {
     PinBackupProject(S3PinBackupProjectArgs),
     /// Restore one offsite artifact into a local Runtime pin without importing a Run.
     PinBackupImport(S3PinBackupImportArgs),
+    /// Verify and restore a whole offsite pin set without staging an encoded pack.
+    PinBackupImportAll(S3PinBackupImportAllArgs),
     /// Prepare a new portable read-only resume seed without recovering the archive.
     PinBackupSeed(S3PinBackupSeedArgs),
     /// Inspect one exact backup manifest and budget requirements without requesting any parts.
@@ -1448,6 +1468,15 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
         S3Command::PinBackupProject(args) => {
             json!({"schema":1,"pin_backup_projection":remote.project_pin_backup(
                 args.id, &args.pin, args.expect_artifact, &args.files, &args.into,
+                (args.artifact_budget, args.transfer_byte_budget),
+            )?})
+        }
+        S3Command::PinBackupImportAll(args) => {
+            let context = crate::cli_pipeline::Source::context(cli, args.project)?;
+            json!({"schema":1,"pin_backup_import_all":remote.import_pin_backup_all(
+                args.id,
+                &context.metadata(),
+                args.prefix.as_ref(),
                 (args.artifact_budget, args.transfer_byte_budget),
             )?})
         }

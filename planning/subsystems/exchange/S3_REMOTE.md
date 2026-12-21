@@ -1065,6 +1065,35 @@ and no Run. The native RustFS test separately restores a pinned 9 MiB
 artifact into fresh Runtime metadata as well as qualifying the existing
 whole-archive and read-only resume paths.
 
+#### Stream a complete offsite pin set into a new Runtime
+
+`ravel remote s3 … pin-backup-import-all BACKUP [--prefix NAMESPACE]
+[--project]` verifies and atomically restores every captured pin. It
+admits the distinct decoded bodies and complete encoded pack plus
+manifest against the usual two budgets before fetching a part or
+creating a Runtime. It verifies each part, each logical Blob, the
+reconstructed index and footer, and the exact encoded pack in one
+forward payload traversal. No temporary complete pack is needed.
+
+Only after verification does the Runtime publish the entire pin set
+and its artifact manifests together. Missing parts or a conflicting
+pin refuse the batch. As with local pin import, an interruption can
+leave verified immutable bodies without an artifact or pin. Repeating
+an identical import creates no new pins. Nothing imports a Run, cache
+claim, generation, or approval. For an incomplete mirror, use selected
+projection or a single pin if only its parts are present.
+
+The [real RustFS trial](../../research/exchange/S3_PIN_SET_DIRECT_RAVEL.json)
+recovered three names, two artifacts, and an 88.72 MB set of distinct
+payloads with the sender and its archive offline. It downloaded the 11
+encoded parts once, needed no full encoded scratch archive, and restored
+no Runs. Both the decoded and transfer budgets refused one byte short
+before creating a Runtime.
+
+Reproduce with
+`python3 scripts/runtime-pin-batch-holdout.py RAVEL BUILT_RAVEL --rustfs`
+inside an isolated RustFS fixture.
+
 #### Prepare a portable read-only seed, including on Windows
 
 `ravel remote s3 … pin-backup-seed BACKUP --into NEW_DIR

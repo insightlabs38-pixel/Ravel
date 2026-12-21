@@ -1,13 +1,19 @@
 #!/usr/bin/env python3
 """Import a complete exact pin set into a fresh Project Runtime, offline."""
 import hashlib
+import ipaddress
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from urllib.parse import urlsplit
+import uuid
 
 ravel, sample = (Path(arg).resolve(strict=True) for arg in sys.argv[1:3])
+assert sys.argv[3:] in ([], ["--rustfs"])
+offsite = bool(sys.argv[3:])
 
 
 def call(at, *argv):
@@ -65,14 +71,47 @@ with tempfile.TemporaryDirectory(prefix="ravel-retention-batch-") as tmp:
     limit = sample.stat().st_size + 2
     assert exact["logical_payload_bytes"] == limit
     sender.rename(root / "sender-offline")
-    args = ("pipeline", "import-artifact-pins", archive, "--expect-backup", exact["backup"],
-            "--prefix", "independent", "--project", "--distinct-byte-budget")
-    denied = call(receiver, *args, str(limit - 1))
-    assert denied.returncode and not (receiver / ".ravel-project/runtime").exists()
-    received = done(receiver, *args, str(limit))["imported_artifact_pins"]
+    offsite_receipt = None
+    if offsite:
+        endpoint = os.environ["RAVEL_S3_TEST_ENDPOINT"]
+        address = urlsplit(endpoint)
+        assert address.scheme == "http" and ipaddress.ip_address(address.hostname).is_loopback
+        assert not address.username and not address.password and not address.query
+        remote = ("remote", "s3", "--endpoint", endpoint, "--bucket",
+                  os.environ["RAVEL_S3_TEST_BUCKET"], "--prefix", "direct-pin-set-" + uuid.uuid4().hex)
+        done(root, *remote, "init")
+        done(root, *remote, "pin-backup-push", archive, "--expect", exact["backup"])
+        manifest_bytes = (archive / "pins.json").stat().st_size
+        pack_bytes = (archive / "payload.pack").stat().st_size
+        archive.rename(root / "archive-offline")
+        admission = done(root, *remote, "pin-backup-inspect", exact["backup"])["pin_backup_admission"]
+        wire = admission["encoded_transfer_bytes"]
+        assert wire == manifest_bytes + pack_bytes
+        args = (*remote, "pin-backup-import-all", exact["backup"], "--prefix", "independent",
+                "--project")
+        for admitted_bytes, transfer in [(limit - 1, wire), (limit, wire - 1)]:
+            denied = call(receiver, *args, "--artifact-budget", str(admitted_bytes),
+                          "--transfer-byte-budget", str(transfer))
+            assert denied.returncode and not (receiver / ".ravel-project/runtime").exists()
+        offsite_receipt = done(receiver, *args, "--artifact-budget", str(limit),
+                               "--transfer-byte-budget", str(wire))["pin_backup_import_all"]
+        assert offsite_receipt["whole_pack_verified"]
+        assert offsite_receipt["part_bytes"] == pack_bytes
+        expected_parts = admission["part_requests_without_resume"]
+        assert expected_parts >= 8 and offsite_receipt["part_requests"] == expected_parts
+        assert not list((receiver / ".ravel-project/runtime").rglob("*.pack"))
+        received = offsite_receipt["imported"]
+        retry = done(receiver, *args)["pin_backup_import_all"]["imported"]
+    else:
+        args = ("pipeline", "import-artifact-pins", archive, "--expect-backup", exact["backup"],
+                "--prefix", "independent", "--project", "--distinct-byte-budget")
+        denied = call(receiver, *args, str(limit - 1))
+        assert denied.returncode and not (receiver / ".ravel-project/runtime").exists()
+        received = done(receiver, *args, str(limit))["imported_artifact_pins"]
+        retry = done(receiver, *args, str(limit))["imported_artifact_pins"]
+        archive.rename(root / "archive-offline")
     assert received["created"] == 3 and received["distinct_payload_bytes"] == limit
-    assert done(receiver, *args, str(limit))["imported_artifact_pins"]["created"] == 0
-    archive.rename(root / "archive-offline")
+    assert retry["created"] == 0
     expected_names = {f"independent/{name}": value for name,value in names.items()}
     pins = done(receiver, "pipeline", "artifact-pins", "--project")["artifact_pins"]["pins"]
     assert {row["name"]: row["artifact"] for row in pins} == expected_names
@@ -93,4 +132,5 @@ with tempfile.TemporaryDirectory(prefix="ravel-retention-batch-") as tmp:
         "shared_sample_sha256": digest(sample),
         "one_byte_short_refused_before_runtime_creation": True,
         "retry_created_no_new_pins": True,
+        "direct_rustfs": offsite_receipt,
     }, sort_keys=True))

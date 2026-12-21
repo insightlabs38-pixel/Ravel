@@ -1,0 +1,39 @@
+{
+    "all_names_recovered_after_sender_and_archive_offline": true,
+    "different_artifacts": 2,
+    "direct_rustfs": {
+        "descriptor_bytes": 1971,
+        "imported": {
+            "backup": "26595f5c5c85a77485796d78fd44c1d0d80d5a62b184b524cc51aa85a05fec53",
+            "created": 3,
+            "distinct_payload_bytes": 88717506,
+            "distinct_payloads": 3,
+            "manifests": 2,
+            "pins": [
+                {
+                    "artifact": "c4f5b6a2f29a65495bc0835f06570152495b561ed6ea370e8048cf0ff85c9fb2",
+                    "name": "independent/also-one"
+                },
+                {
+                    "artifact": "c4f5b6a2f29a65495bc0835f06570152495b561ed6ea370e8048cf0ff85c9fb2",
+                    "name": "independent/one"
+                },
+                {
+                    "artifact": "a19a1e931c364c554725fc831add8b3cb2c587bbad947762d9d98e4ddd9e0c8b",
+                    "name": "independent/two"
+                }
+            ]
+        },
+        "part_bytes": 88717825,
+        "part_requests": 11,
+        "whole_pack_verified": true
+    },
+    "distinct_bytes": 88717506,
+    "distinct_payloads": 3,
+    "observed_backup": "26595f5c5c85a77485796d78fd44c1d0d80d5a62b184b524cc51aa85a05fec53",
+    "one_byte_short_refused_before_runtime_creation": true,
+    "pin_names": 3,
+    "retry_created_no_new_pins": true,
+    "runs_imported": 0,
+    "shared_sample_sha256": "ec8cd48198ebe8c3cf9886f2f690b7dd9eda5ccc170a1fcdd68b3196260a3d77"
+}

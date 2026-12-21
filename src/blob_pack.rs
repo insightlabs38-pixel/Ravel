@@ -798,6 +798,70 @@ impl<R: Read + Seek> ProjectedBlobPack<R> {
     }
 }
 
+/// Admit the entire bounded physical pack in one forward pass. The
+/// verified manifest supplies every logical Blob identity and decoded length;
+/// physical offsets are witnessed by the consumed records and their footer.
+#[cfg(feature = "s3")]
+pub(crate) fn install_exact_pack_stream(
+    source: &mut impl Read,
+    len: u64,
+    expected_pack: ObjectId,
+    items: &std::collections::BTreeMap<ObjectId, u64>,
+    pool: &LoosePool,
+) -> io::Result<()> {
+    let mut input = DigestReader {
+        input: source,
+        hash: blake3::Hasher::new(),
+    };
+    let (encoding, count) = read_header(&mut input, items.len().min(MAX_ROWS))?;
+    if count != items.len() {
+        return invalid("streamed Blob pack count differs from its exact manifest");
+    }
+    let Some(data_end) = len
+        .checked_sub(count as u64 * ROW + 40)
+        .filter(|n| (PREFIX..=MAX_BYTES).contains(n))
+    else {
+        return invalid("streamed Blob pack has an invalid physical length");
+    };
+    let mut index_expected = index_hasher(encoding);
+    let mut offset = PREFIX;
+    let mut decoded_total = 0;
+    let mut decoder = Decoder::default();
+    for (&id, &size) in items {
+        let frame = Frame::read(&mut input, encoding)?;
+        let next = record_end(offset, frame.stored, encoding)?;
+        if frame.id != id || frame.decoded != size || next > data_end {
+            return invalid("streamed Blob record differs from its exact manifest");
+        }
+        add_decoded(&mut decoded_total, size)?;
+        index_expected.update(&id.0);
+        index_expected.update(&offset.to_le_bytes());
+        if frame.compressed {
+            pool.put_blob_expected(decoder.bytes(&mut input, frame)?, size, id)?;
+        } else {
+            pool.put_blob_expected((&mut input).take(size), size, id)?;
+        }
+        offset = next;
+    }
+    if offset != data_end {
+        return invalid("streamed Blob pack has undeclared record bytes");
+    }
+    let mut index_observed = index_hasher(encoding);
+    for _ in 0..count {
+        index_observed.update(&read::<{ ROW as usize }>(&mut input)?);
+    }
+    let index_expected = index_expected.finalize();
+    if index_observed.finalize() != index_expected
+        || read::<32>(&mut input)? != *index_expected.as_bytes()
+        || u64::from_le_bytes(read(&mut input)?) != data_end
+        || input.read(&mut [0])? != 0
+        || ObjectId(*input.hash.finalize().as_bytes()) != expected_pack
+    {
+        return invalid("streamed Blob pack does not match its exact physical identity");
+    }
+    Ok(())
+}
+
 struct DigestReader<R> {
     input: R,
     hash: blake3::Hasher,

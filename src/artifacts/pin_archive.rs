@@ -16,6 +16,8 @@ mod batch_import;
 #[cfg(all(test, any(unix, windows)))]
 mod import_tests;
 mod preview;
+#[cfg(feature = "s3")]
+pub(crate) use batch_import::PinBatch;
 pub use batch_import::{AdmittedPinBackupBatch, ImportedArtifactPins};
 pub use preview::{
     RolloutArtifactPreview, RolloutArtifactPreviewProof, preview_rollout_artifact_backup,
@@ -1151,6 +1153,52 @@ mod provider_tests {
         assert_eq!(reused.uploaded_bytes, 0);
         assert!(remote.branches().unwrap().is_empty());
         fs::rename(&archive, tmp.join("source-archive-offline")).unwrap();
+
+        let batch_metadata = tmp.join("batch-runtime-metadata");
+        fs::create_dir(&batch_metadata).unwrap();
+        for budgets in [
+            (Some(size as u64 - 1), Some(wire)),
+            (Some(size as u64), Some(wire - 1)),
+        ] {
+            let failure = remote
+                .import_pin_backup_all(expected, &batch_metadata, None, budgets)
+                .unwrap_err();
+            assert!(failure.to_string().contains("budget"), "{failure}");
+            assert!(!batch_metadata.join("runtime").exists());
+        }
+        let namespace = "independent".parse().unwrap();
+        let direct = remote
+            .import_pin_backup_all(
+                expected,
+                &batch_metadata,
+                Some(&namespace),
+                (Some(size as u64), Some(wire)),
+            )
+            .unwrap();
+        assert!(direct.whole_pack_verified);
+        assert_eq!(direct.part_requests, 2);
+        assert_eq!(
+            direct.part_bytes,
+            wire - fs::metadata(tmp.join("source-archive-offline/pins.json"))
+                .unwrap()
+                .len()
+        );
+        assert_eq!(direct.imported.created, 2);
+        assert_eq!(direct.imported.distinct_payloads, 1);
+        let destination = RunStore::open(&batch_metadata, false).unwrap();
+        let listed = destination.artifact_retention_pins(None, 10).unwrap().pins;
+        assert_eq!(listed[0].name, "independent/release/alias");
+        assert_eq!(listed[1].name, "independent/release/primary");
+        assert_eq!(listed[0].artifact, listed[1].artifact);
+        destination.verify_artifact(id).unwrap();
+        assert_eq!(
+            destination
+                .connection()
+                .unwrap()
+                .query_row("SELECT count(*) FROM runs", [], |row| row.get::<_, u64>(0))
+                .unwrap(),
+            0
+        );
         for err in [
             remote
                 .fetch_pin_backup(expected, &target, Some(size as u64 - 1), None)

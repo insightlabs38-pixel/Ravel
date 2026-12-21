@@ -2,8 +2,8 @@
 use super::{pin_backup::CheckedLayout, repository_segments::SegmentOwner, *};
 use crate::{
     artifacts::{
-        ArtifactProjection, ImportedArtifactPin, PinSelection, materialize_from_exact_bodies,
-        select_pin_backup_manifest,
+        ArtifactProjection, ImportedArtifactPin, ImportedArtifactPins, PinBatch, PinSelection,
+        materialize_from_exact_bodies, select_pin_backup_manifest,
     },
     blob_pack::ProjectedBlobPack,
     path::RepoPath,
@@ -27,6 +27,15 @@ pub struct RemotePinBackupProjection {
 #[derive(Debug, Serialize)]
 pub struct RemotePinBackupImport {
     pub pin: ImportedArtifactPin,
+    pub descriptor_bytes: usize,
+    pub part_bytes: u64,
+    pub part_requests: usize,
+    pub whole_pack_verified: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RemotePinBackupBatchImport {
+    pub imported: ImportedArtifactPins,
     pub descriptor_bytes: usize,
     pub part_bytes: u64,
     pub part_requests: usize,
@@ -124,6 +133,43 @@ impl S3Remote {
             part_bytes: reader.budget - reader.remaining,
             part_requests: reader.requests,
             whole_pack_verified: false,
+        })
+    }
+
+    /// Stream all checked encoded parts directly into the destination
+    /// content pool. The named pin set becomes visible only after the
+    /// decoded objects, physical pack, and reconstructed footer verify.
+    pub fn import_pin_backup_all(
+        &self,
+        expected: ObjectId,
+        metadata: &Path,
+        prefix: Option<&BranchName>,
+        budgets: (Option<u64>, Option<u64>),
+    ) -> io::Result<RemotePinBackupBatchImport> {
+        let (artifact_budget, transfer_budget) = budgets;
+        let CheckedLayout {
+            descriptor,
+            parts,
+            admission,
+        } = self.read_pin_backup_layout(expected, artifact_budget, transfer_budget)?;
+        if !admission.transfer_fits {
+            return Err(invalid(
+                "complete artifact backup exceeds its encoded transfer budget",
+            ));
+        }
+        let admitted =
+            PinBatch::from_wire(&descriptor.manifest, expected, prefix, artifact_budget)?;
+        let part_budget = admission.transfer_byte_budget - descriptor.manifest.len() as u64;
+        let mut reader = Parts::new(self, parts, descriptor.bytes, part_budget);
+        let store = RunStore::open(metadata, true)?;
+        let imported =
+            store.import_streamed_artifact_pins(admitted, &mut reader, descriptor.bytes)?;
+        Ok(RemotePinBackupBatchImport {
+            imported,
+            descriptor_bytes: admission.descriptor_bytes,
+            part_bytes: reader.budget - reader.remaining,
+            part_requests: reader.requests,
+            whole_pack_verified: true,
         })
     }
 

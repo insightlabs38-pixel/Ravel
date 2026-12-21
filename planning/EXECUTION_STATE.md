@@ -62,6 +62,9 @@ the exact remote `develop`, one writer. Preserve CI attempts; do not promote
   tracked inputs now mount read-only at a fixed path; restarts still used
   those bytes after both owners went offline in the
   [hosted Docker test](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50724088071/job/156522788248).
+  Explicitly approved larger per-service resources retain hard limits;
+  the [actual Docker job](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50726218308/job/156529538879)
+  reported the configured CPU, memory, swap and PID settings.
   [Scope](subsystems/development/DEV_ENVIRONMENT.md).
 - Exact content-only backup import restores an artifact into independent
   Runtimes, without a Run, cache claim or release approval. The same
@@ -71,7 +74,9 @@ the exact remote `develop`, one writer. Preserve CI attempts; do not promote
   read 15.58 MB of a 74.30 MB encoded archive without staging the rest.
   A [Garage read-only mirror](research/exchange/S3_PIN_PROJECTION_GARAGE.json)
   holding only the selected parts recovered exact output; complete fetch
-  correctly refused the same incomplete mirror.
+  correctly refused the same incomplete mirror. Whole pin sets can also
+  install directly into an independent Runtime in one transaction,
+  without exposing partial metadata or staging the full encoded pack.
 
 ## Qualification
 

@@ -29,7 +29,7 @@ pub use pin_archive::{
 };
 #[cfg(feature = "s3")]
 pub(crate) use pin_archive::{
-    PIN_BACKUP_MANIFEST, PIN_BACKUP_PAYLOAD, PinSelection, inspect_pin_backup_wire,
+    PIN_BACKUP_MANIFEST, PIN_BACKUP_PAYLOAD, PinBatch, PinSelection, inspect_pin_backup_wire,
     open_verified_pin_backup_transport, select_pin_backup_manifest,
 };
 pub use pins::{ArtifactRetentionPage, ArtifactRetentionPin};
