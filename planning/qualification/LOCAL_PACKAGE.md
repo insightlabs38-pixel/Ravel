@@ -1,5 +1,10 @@
 # Local Linux build candidate
 
+An installed native executable can run the portable branch, clone, and
+two-repository offline restore demonstration without rebuilding:
+`python scripts/portable_demo.py PATH_TO_RAVEL --json`. It creates only
+disposable local fixtures and does not require Docker or a remote provider.
+
 `bash scripts/package-local.sh REV NEW_ARCHIVE.tar.gz [core|full] [--static-musl]` builds the selected profile from the exact committed source, never from dirty checkout bytes. It records source revision, host target, compiler and per-file checksums, normalizes archive metadata, extracts the archive into scratch, rechecks those bytes and runs the protected two-repository Change Set, static rollout and restore dogfood using the extracted binary. Only after those checks does it publish the new local file without overwriting any destination.
 
 The default `core` profile does not enable optional features. `full` includes backend, S3, and signing, and includes the optional restricted static policy on eligible Linux x86-64 revisions that declare it. The extracted executable must expose the requested feature set and pass the core dogfood. Installed providers, kernel permissions, credentials, and trust inputs still belong to their individual workflows.

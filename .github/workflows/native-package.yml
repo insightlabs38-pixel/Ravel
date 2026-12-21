@@ -5,6 +5,7 @@ on:
     paths:
       - '.github/workflows/native-package.yml'
       - 'scripts/package-portable.py'
+      - 'scripts/portable_demo.py'
       - 'scripts/compare-native-zips.py'
       - 'src/lib.rs'
       - 'Cargo.toml'
