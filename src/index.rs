@@ -749,6 +749,52 @@ pub(crate) fn bump(txn: &Transaction<'_>) -> io::Result<()> {
     Ok(())
 }
 
+pub(crate) enum RestoreOverlay {
+    Unchanged,
+    Removed,
+    File(Mode, ObjectId),
+}
+
+/// Resolve an exact staged overlay row without reading its descendants.
+pub(crate) fn restore_overlay(
+    connection: &Connection,
+    path: &RepoPath,
+) -> io::Result<RestoreOverlay> {
+    use rusqlite::OptionalExtension as _;
+    let schema = version(connection)?;
+    if schema == 1 {
+        return Ok(RestoreOverlay::Unchanged);
+    }
+    if !(2..=crate::repository::MAX_REPOSITORY_SCHEMA).contains(&schema) {
+        return invalid("unknown index schema");
+    }
+    let row = connection
+        .query_row(
+            "SELECT mode,object_id FROM staged WHERE path=?1",
+            [path.as_str()],
+            |row| Ok((row.get::<_, u8>(0)?, row.get::<_, [u8; 32]>(1)?)),
+        )
+        .optional()
+        .map_err(sql_error)?;
+    let removed = schema >= 3
+        && connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM staged_removals WHERE path=?1)",
+                [path.as_str()],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(sql_error)?;
+    match (row, removed) {
+        (None, false) => Ok(RestoreOverlay::Unchanged),
+        (None, true) => Ok(RestoreOverlay::Removed),
+        (Some((mode, id)), false) => Ok(RestoreOverlay::File(
+            Mode::try_from(mode).map_err(io::Error::other)?,
+            ObjectId(id),
+        )),
+        (Some(_), true) => invalid("staged index records both a file and its removal"),
+    }
+}
+
 pub(crate) fn snapshot(c: &Connection) -> io::Result<(i64, Vec<StagedEntry>)> {
     match version(c)? {
         1 => return Ok((0, Vec::new())),

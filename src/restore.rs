@@ -2,8 +2,9 @@ use crate::{
     format::{Kind, MetadataObject, Mode, TreeEntry},
     object::ObjectId,
     path::RepoPath,
-    refs::BranchName,
-    repository::Repository,
+    refs::{BranchName, read_branch},
+    repository::{Repository, database, sql_error},
+    selector::Revision,
 };
 use cap_fs_ext::DirExt;
 use cap_std::{
@@ -13,17 +14,79 @@ use cap_std::{
 use std::{io, path::Path};
 use uuid::Uuid;
 
+/// An explicitly selected source for recreating one missing working file.
+#[derive(Clone, Copy)]
+pub enum RestoreFileSource<'a> {
+    Branch(&'a BranchName),
+    Revision(&'a Revision),
+    Index,
+}
+
 impl Repository {
     /// Restore a missing ordinary tracked file. Never overwrite a working entry.
-    /// The file is completely verified before the destination can become visible.
     pub fn restore_missing(&self, from: &BranchName, path: &RepoPath) -> io::Result<ObjectId> {
+        self.restore_missing_from(RestoreFileSource::Branch(from), path)
+    }
+
+    /// Authorize one exact source and verify the file before it can become
+    /// visible. Index restoring leaves the staging state untouched.
+    pub fn restore_missing_from(
+        &self,
+        source: RestoreFileSource<'_>,
+        path: &RepoPath,
+    ) -> io::Result<ObjectId> {
+        self.restore_missing_with(source, path, || {})
+    }
+
+    fn restore_missing_with(
+        &self,
+        source: RestoreFileSource<'_>,
+        path: &RepoPath,
+        before_publish: impl FnOnce(),
+    ) -> io::Result<ObjectId> {
         let _worktree = self.lock_worktree(true)?;
-        let db = crate::repository::database(&self.info().root.join(".ravel"), false)?;
-        crate::journal::ensure_idle(&db)?;
-        let tip = self.read_branch(from)?.ok_or_else(|| {
-            io::Error::new(io::ErrorKind::NotFound, "source branch has no commits")
-        })?;
-        let (mode, id) = locate_file(self, tip, path)?;
+        let mut db = database(&self.info().root.join(".ravel"), false)?;
+        let initial = db.transaction().map_err(sql_error)?;
+        crate::journal::ensure_idle(&initial)?;
+        let (mode, id, index_guard) = match source {
+            RestoreFileSource::Branch(from) => {
+                let tip = read_branch(&initial, from)?.ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::NotFound, "source branch has no commits")
+                })?;
+                let (mode, id) = locate_file(self, tip, path)?;
+                (mode, id, None)
+            }
+            RestoreFileSource::Revision(revision) => {
+                let tip = self.inspect_revision(revision)?.id;
+                let (mode, id) = locate_file(self, tip, path)?;
+                (mode, id, None)
+            }
+            RestoreFileSource::Index => {
+                let active = crate::workspace::active_branch(&initial)?;
+                let tip = read_branch(&initial, &active)?;
+                let generation = crate::index::existing_generation(&initial)?;
+                let (mode, id) = match crate::index::restore_overlay(&initial, path)? {
+                    crate::index::RestoreOverlay::File(mode, id) => (mode, id),
+                    crate::index::RestoreOverlay::Removed => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::NotFound,
+                            "path is explicitly removed from the staged index",
+                        ));
+                    }
+                    crate::index::RestoreOverlay::Unchanged => {
+                        let commit = tip.ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::NotFound,
+                                "path has no staged or committed file",
+                            )
+                        })?;
+                        locate_file(self, commit, path)?
+                    }
+                };
+                (mode, id, Some((active, tip, generation)))
+            }
+        };
+        initial.commit().map_err(sql_error)?;
         ensure_supported(mode)?;
         let root = Dir::open_ambient_dir(&self.info().root, ambient_authority())?;
         let mut parts = path.as_str().rsplitn(2, '/');
@@ -53,7 +116,30 @@ impl Repository {
             apply_mode(&staging, mode)?;
             staging.sync_all()?;
             drop(staging);
+            before_publish();
+            let index_authority = if let Some((active, tip, generation)) = index_guard {
+                // This is held only across no-clobber publication, not
+                // across slow verified file preparation.
+                let tx = db
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                    .map_err(sql_error)?;
+                crate::journal::ensure_idle(&tx)?;
+                if crate::workspace::active_branch(&tx)? != active
+                    || read_branch(&tx, &active)? != tip
+                    || crate::index::existing_generation(&tx)? != generation
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "staged index changed before restore; no file was published",
+                    ));
+                }
+                Some(tx)
+            } else {
+                None
+            };
             dir.hard_link(&temporary, &dir, file)?;
+            // No database rows are changed by restoring a working file.
+            drop(index_authority);
             dir.remove_file(&temporary)?;
             #[cfg(unix)]
             dir.open(".")?.into_std().sync_all()?;
@@ -71,7 +157,7 @@ fn locate_file(repo: &Repository, tip: ObjectId, path: &RepoPath) -> io::Result<
     tree_entry(repo, commit.root, path)?.ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
-            "path is not tracked by the source branch",
+            "path is not tracked by the selected revision",
         )
     })
 }
@@ -284,5 +370,141 @@ mod batched_tree_tests {
             ]
         );
         assert_eq!(loads, BTreeMap::from([(root, 1), (child, 1), (deeper, 1)]));
+    }
+}
+
+#[cfg(test)]
+mod exact_restore_tests {
+    use super::*;
+    use crate::{format::Identity, index::StagedEntry, selector::Revision};
+    use std::fs;
+
+    fn commit(repository: &Repository, branch: &BranchName, message: &[u8]) -> ObjectId {
+        repository
+            .commit_staged(
+                branch,
+                Identity {
+                    name: b"Fixture".to_vec(),
+                    email: b"fixture@example.test".to_vec(),
+                    seconds: 1,
+                    offset_minutes: 0,
+                },
+                message.to_vec(),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn restore_exact_staged_and_historical_bytes_without_touching_index_or_later_edits() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path();
+        let repo = Repository::initialize(root).unwrap();
+        let main: BranchName = "main".parse().unwrap();
+        let name: RepoPath = "file".parse().unwrap();
+        let working = root.join("file");
+
+        fs::write(&working, b"first committed bytes").unwrap();
+        repo.stage_files(vec![name.clone()]).unwrap();
+        let first = commit(&repo, &main, b"base");
+        fs::write(&working, b"second committed bytes").unwrap();
+        repo.stage_files(vec![name.clone()]).unwrap();
+        let second = commit(&repo, &main, b"updated base");
+        assert_ne!(first, second);
+        fs::write(&working, b"exact distinct staged bytes").unwrap();
+        let expected: Vec<StagedEntry> = repo.stage_files(vec![name.clone()]).unwrap();
+        fs::write(&working, b"later dirty bytes").unwrap();
+        let refusal = repo
+            .restore_missing_from(RestoreFileSource::Index, &name)
+            .unwrap_err();
+        assert_eq!(refusal.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&working).unwrap(), b"later dirty bytes");
+
+        fs::remove_file(&working).unwrap();
+        assert_eq!(
+            repo.restore_missing_from(RestoreFileSource::Index, &name)
+                .unwrap(),
+            expected[0].id
+        );
+        assert_eq!(fs::read(&working).unwrap(), b"exact distinct staged bytes");
+        assert_eq!(repo.staged_entries().unwrap(), expected);
+        fs::remove_file(&working).unwrap();
+        repo.restore_missing_from(RestoreFileSource::Revision(&Revision::Commit(first)), &name)
+            .unwrap();
+        assert_eq!(fs::read(&working).unwrap(), b"first committed bytes");
+        assert_eq!(repo.staged_entries().unwrap(), expected);
+        assert_eq!(repo.read_branch(&main).unwrap(), Some(second));
+
+        repo.stage_removals(&main, vec![name.clone()]).unwrap();
+        fs::remove_file(&working).unwrap();
+        assert!(
+            repo.restore_missing_from(RestoreFileSource::Index, &name)
+                .unwrap_err()
+                .to_string()
+                .contains("explicitly removed")
+        );
+        assert!(!working.exists());
+        repo.unstage(vec![name.clone()]).unwrap();
+        repo.restore_missing_from(RestoreFileSource::Index, &name)
+            .unwrap();
+        assert_eq!(fs::read(&working).unwrap(), b"second committed bytes");
+        assert!(repo.staged_entries().unwrap().is_empty());
+    }
+
+    #[test]
+    fn staged_index_change_during_prepare_leaves_no_restored_path() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path();
+        let repo = Repository::initialize(root).unwrap();
+        let name: RepoPath = "new".parse().unwrap();
+        fs::write(root.join("new"), b"not yet committed").unwrap();
+        repo.stage_files(vec![name.clone()]).unwrap();
+        fs::remove_file(root.join("new")).unwrap();
+
+        let rejected = repo
+            .restore_missing_with(RestoreFileSource::Index, &name, || {
+                let mut connection = database(&root.join(".ravel"), false).unwrap();
+                let tx = connection.transaction().unwrap();
+                tx.execute("DELETE FROM staged WHERE path='new'", [])
+                    .unwrap();
+                crate::index::bump(&tx).unwrap();
+                tx.commit().unwrap();
+            })
+            .unwrap_err();
+        assert_eq!(rejected.kind(), io::ErrorKind::WouldBlock);
+        assert!(!root.join("new").exists());
+        assert!(repo.staged_entries().unwrap().is_empty());
+        assert_eq!(fs::read_dir(root).unwrap().count(), 1);
+
+        let staged = root.join("another");
+        let another = "another".parse().unwrap();
+        fs::write(&staged, b"ready staged bytes").unwrap();
+        repo.stage_files(vec![another]).unwrap();
+        assert!(
+            repo.restore_missing_from(RestoreFileSource::Index, &name)
+                .is_err()
+        );
+    }
+    #[test]
+    fn index_restore_does_not_replace_a_competing_new_worktree_entry() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path();
+        let repo = Repository::initialize(root).unwrap();
+        let name: RepoPath = "new".parse().unwrap();
+        fs::write(root.join("new"), b"known staged bytes").unwrap();
+        let staged = repo.stage_files(vec![name.clone()]).unwrap();
+        fs::remove_file(root.join("new")).unwrap();
+
+        let refused = repo
+            .restore_missing_with(RestoreFileSource::Index, &name, || {
+                fs::write(root.join("new"), b"other writer now owns that name").unwrap();
+            })
+            .unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            fs::read(root.join("new")).unwrap(),
+            b"other writer now owns that name"
+        );
+        assert_eq!(repo.staged_entries().unwrap(), staged);
+        assert_eq!(fs::read_dir(root).unwrap().count(), 2);
     }
 }

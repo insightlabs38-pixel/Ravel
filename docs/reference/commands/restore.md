@@ -13,9 +13,11 @@ Arguments:
   <PATH>  
 
 Options:
-      --at <AT>      Directory from which to resolve repository and project context
-      --from <FROM>  Take the committed file from this branch instead of the active one
-      --json         Emit versioned JSON instead of human-readable output
-  -h, --help         Print help
+      --at <AT>              Directory from which to resolve repository and project context
+      --from <FROM>          Take the committed file from this branch instead of the active one
+      --json                 Emit versioned JSON instead of human-readable output
+      --revision <REVISION>  Take the file from this exact Commit, tag or typed revision
+      --from-index           Recreate the exact staged view instead of taking only committed bytes
+  -h, --help                 Print help
 ```
 

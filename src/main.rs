@@ -269,6 +269,12 @@ enum LocalCommand {
         /// Take the committed file from this branch instead of the active one.
         #[arg(long)]
         from: Option<ravel::refs::BranchName>,
+        /// Take the file from this exact Commit, tag or typed revision.
+        #[arg(long, conflicts_with_all = ["from", "from_index"])]
+        revision: Option<ravel::selector::Revision>,
+        /// Recreate the exact staged view instead of taking only committed bytes.
+        #[arg(long, conflicts_with = "from")]
+        from_index: bool,
     },
     /// Attribute exact committed lines along this path's first-parent history.
     Blame {
@@ -1333,7 +1339,12 @@ fn main() -> ExitCode {
             rename_branch(&cli, old, new, *expect)
         }
         Command::Local(LocalCommand::Switch(args)) => switch(&cli, args),
-        Command::Local(LocalCommand::Restore { path, from }) => restore(&cli, path, from.as_ref()),
+        Command::Local(LocalCommand::Restore {
+            path,
+            from,
+            revision,
+            from_index,
+        }) => restore(&cli, path, from.as_ref(), revision.as_ref(), *from_index),
         Command::Local(LocalCommand::Status {
             tracked_only,
             ignored,
@@ -4334,10 +4345,20 @@ fn restore(
     cli: &Cli,
     path: &ravel::path::RepoPath,
     from: Option<&ravel::refs::BranchName>,
+    revision: Option<&ravel::selector::Revision>,
+    from_index: bool,
 ) -> io::Result<()> {
+    use ravel::restore::RestoreFileSource;
     let repo = repository_at(cli)?;
-    let default = repo.current_branch()?;
-    let id = repo.restore_missing(from.unwrap_or(&default), path)?;
+    let id = if from_index {
+        repo.restore_missing_from(RestoreFileSource::Index, path)?
+    } else if let Some(revision) = revision {
+        repo.restore_missing_from(RestoreFileSource::Revision(revision), path)?
+    } else if let Some(branch) = from {
+        repo.restore_missing(branch, path)?
+    } else {
+        repo.restore_missing(&repo.current_branch()?, path)?
+    };
     let mut out = io::stdout().lock();
     if cli.json {
         writeln!(

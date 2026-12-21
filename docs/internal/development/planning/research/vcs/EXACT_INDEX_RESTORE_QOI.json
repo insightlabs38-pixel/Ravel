@@ -1,0 +1,14 @@
+{
+  "deep_native_verification": "pass",
+  "dirty_entry_not_overwritten": true,
+  "driver": "scripts/native-exact-index-restore-holdout.py",
+  "exact_historic_recovery_left_index_unchanged": true,
+  "exact_staged_bytes_sha256": "90c9c16ad07524943a2faa6f2514159e6b96c26c1aaddd25225359cae96a7d32",
+  "independent_git_base": "ffb2d2cb74a1de60819b21b939f7209aa53e91c1",
+  "independent_git_bytes_sha256": "7de6fca1a285b1c20d38f2723dec8b774eb9f144edb9710800a95feeea09375a",
+  "later_commit_used_staged_bytes_not_worktree": true,
+  "restored_staged_object": "a70b137da7879a7d3530b743d984f936a3a62dd655d7e68df84a22abbeb1b455",
+  "returned_native_commit": "624d35a4b3bada7925f264157d909067effc1819415cec28b2c3de7fb688ed1f",
+  "source": "Pinned independent QOI Git history; native stage and worktree remain distinct.",
+  "tracked_path": "qoi.h"
+}
