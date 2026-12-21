@@ -50,12 +50,24 @@ jobs:
   docker:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    env:
+      # Native failure traces keep source lines without full debug data.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+      CARGO_INCREMENTAL: '0'
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
           persist-credentials: false
       - run: rustup toolchain install 1.85.1 --profile minimal
+      - uses: actions/cache@v4
+        id: dependency-cache
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: ravel-oci-deps-v1-${{ runner.os }}-${{ runner.arch }}-1.85.1-${{ hashFiles('Cargo.lock') }}
       - run: docker pull "$RAVEL_OCI_TEST_IMAGE"
       - run: cargo +1.85.1 test --locked --features signing --test oci_runtime -- --ignored
       - run: cargo +1.85.1 test --locked --test project_bisect_composition -- --ignored
@@ -67,3 +79,8 @@ jobs:
           cargo +1.85.1 test --locked --features backend --test snapshot
           project_release_plan_binds_all_services_to_one_successful_exact_snapshot -- --exact
       - run: cargo +1.85.1 test --locked --features backend --test backend_service -- --ignored
+      - name: Save only the reused dependency outputs
+        if: steps.dependency-cache.outputs.cache-hit != 'true'
+        run: |
+          cargo +1.85.1 clean -p ravel
+          du -sh target ~/.cargo/registry
