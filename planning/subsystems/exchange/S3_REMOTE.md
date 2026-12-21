@@ -1031,3 +1031,12 @@ one byte less than the observed transfer charge refused before publication.
 This is a loopback byte-count comparison, not a production latency claim.
 Reproduce under an isolated local provider with
 `python3 scripts/runtime-pin-import-holdout.py RAVEL BUILT_RAVEL --project --rustfs`.
+
+A [real Garage read-only mirror](../../research/exchange/S3_PIN_PROJECTION_GARAGE.json)
+contained only the remote marker, backup descriptor, and the two checked
+parts needed by its selected file. The sender and local archive were
+offline. Ravel recovered the exact file, but whole-backup fetch refused
+the missing parts and published nothing. This does not qualify Garage
+for conditional publication. Reproduce with
+`bash scripts/s3-pin-projection-mirror-holdout.sh RAVEL BUILT_RAVEL GARAGE GARAGE_FIXTURE_COMMAND`
+inside a disposable loopback RustFS fixture.

@@ -52,22 +52,38 @@ the exact remote `develop`, one writer. Preserve CI attempts; do not promote
   archive format nor default changed.
   [Held experiment](research/exchange/PROJECT_ARCHIVE_SEEKABLE_GEOMETRY.md).
 
+- Exact committed development definitions ignore dirty worktrees and
+  pin one repository Commit or Project Snapshot. Real Docker refused
+  live retargeting and accepted a new pin after shutdown.
+  [Scope](subsystems/development/DEV_ENVIRONMENT.md).
+- Exact content-only backup import restores an artifact into independent
+  Runtimes, without a Run, cache claim or release approval. The same
+  12-byte file projects from local storage and portable or offsite
+  backups. [Local proof](research/ci/ARTIFACT_PROJECTION_RAVEL.json);
+  [direct RustFS projection](research/exchange/S3_PIN_BACKUP_PROJECTION_RAVEL.json)
+  read 15.58 MB of a 74.30 MB encoded archive without staging the rest.
+  A [Garage read-only mirror](research/exchange/S3_PIN_PROJECTION_GARAGE.json)
+  holding only the selected parts recovered exact output; complete fetch
+  correctly refused the same incomplete mirror.
+
 ## Qualification
 
-- Exact `3de2803`: 804 combined Linux tests passed, zero failures, 97
-  dedicated ignores, both targeted reftable cases, the unchanged 1 MiB
-  stack, and the protected build/fetch/rollback dogfoods. The same source
-  passed [native Windows trusted Gitlink execution](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50713351143/job/156488668594)
-  and [real Docker standalone artifact lineage](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50713351185/job/156488669159).
-  Older failing Windows startup attempts are retained; the fix split
-  parser frames without changing flags or increasing the native stack.
-- Exact `e3ade72`: 798 combined local tests passed, 0 failures, 97 dedicated
-  ignores, both targeted reftable cases, unchanged 1 MiB stack and integrated
-  dogfoods. Hosted default, Signing, S3 and Windows trusted pipeline passed.
-  The first hosted OCI attempt timed out during two initial Docker startups;
-  both [the failed attempt](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50706439613/job/156466902320)
-  and [passing exact retry](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50706439613/job/156469901592)
-  are retained. No deadline or coverage was changed.
+- Exact `c71e212`: 816 integrated Linux tests including both dedicated
+  reftable checks, no failures, 99 dedicated ignores, unchanged 1 MiB
+  stack, and protected build/fetch/rollback and independent historical
+  artifact recovery. Hosted default, native Linux restricted policy,
+  Windows trusted pipeline, Windows RustFS/seed, Docker and S3 passed.
+  [Qualification map](qualification/QUALIFICATION_MAP.md).
+- Exact `f873548` is an independently unpacked static Linux fallback.
+  807 local tests, no failures; native Windows pipeline directly tested
+  the large spooled static artifact and all four native portability
+  jobs succeeded. Its private archive and separate checksum were sent
+  to the owner; no public package or change to the older video pin.
+- Exact `c7e955f` passed all four native portability jobs, including
+  [Windows exact development definition](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50718069602/job/156503718178).
+  [Real Docker](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50718069618/job/156503718332)
+  ran the exact pinned lifecycle tests. Windows validation does not
+  qualify Docker Compose operation on Windows.
 - Exact `e5a74dc` completed all four native portability jobs, covering linked
   reftable and the Windows-safe exchange boundary. Windows also has real
   RustFS coverage for 513 MiB Blobs and read-only retry seed. In-place
