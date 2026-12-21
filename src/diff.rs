@@ -55,6 +55,20 @@ pub struct DiffRow {
     pub old_mode: Option<u8>,
     pub new_mode: Option<u8>,
     pub text: Option<TextDiff>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gitlink: Option<GitlinkDiff>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct GitlinkVersion {
+    pub algorithm: &'static str,
+    pub commit: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct GitlinkDiff {
+    pub before: Option<GitlinkVersion>,
+    pub after: Option<GitlinkVersion>,
 }
 
 impl Repository {
@@ -356,11 +370,24 @@ where
                     continue;
                 }
                 // A rename is byte-and-mode exact, never inferred from a partial ID.
-                verify(Side::Before, prior, node.1)?;
-                if separate_sources {
-                    verify(Side::After, path, node.1)?;
-                }
                 let mut entry = row(path, Some(node), Some(node), DiffKind::Rename, None);
+                if node.0 == Mode::Gitlink {
+                    let before = gitlink_version(content(Side::Before, prior, node.1)?)?;
+                    let after = if separate_sources {
+                        gitlink_version(content(Side::After, path, node.1)?)?
+                    } else {
+                        before.clone()
+                    };
+                    entry.gitlink = Some(GitlinkDiff {
+                        before: Some(before),
+                        after: Some(after),
+                    });
+                } else {
+                    verify(Side::Before, prior, node.1)?;
+                    if separate_sources {
+                        verify(Side::After, path, node.1)?;
+                    }
+                }
                 entry.prior_path = Some(prior.as_str().to_owned());
                 report.push(entry)?;
                 continue;
@@ -374,6 +401,31 @@ where
             (Some(_), None) => DiffKind::Delete,
             _ => DiffKind::Modify,
         };
+        if [before, after]
+            .into_iter()
+            .flatten()
+            .any(|node| node.0 == Mode::Gitlink)
+        {
+            let pin = |side, node: Option<Node>| -> io::Result<Option<GitlinkVersion>> {
+                match node {
+                    Some((Mode::Gitlink, id)) => {
+                        gitlink_version(content(side, path, id)?).map(Some)
+                    }
+                    Some((_, id)) => {
+                        verify(side, path, id)?;
+                        Ok(None)
+                    }
+                    None => Ok(None),
+                }
+            };
+            let mut entry = row(path, before, after, kind, None);
+            entry.gitlink = Some(GitlinkDiff {
+                before: pin(Side::Before, before)?,
+                after: pin(Side::After, after)?,
+            });
+            report.push(entry)?;
+            continue;
+        }
         let text = if let (Some(old), Some(new)) = (before, after) {
             if old.1 == new.1 {
                 verify(Side::Before, path, old.1)?;
@@ -401,6 +453,21 @@ where
     }
     Ok(())
 }
+fn gitlink_version(body: Option<Vec<u8>>) -> io::Result<GitlinkVersion> {
+    let body = body.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Gitlink pointer exceeds decoded limit",
+        )
+    })?;
+    let id = crate::git_exchange::decode_gitlink_bytes(&body)?;
+    let algorithm = crate::git_exchange::GitAlgorithm::from_hash(id.kind())?.name();
+    Ok(GitlinkVersion {
+        algorithm,
+        commit: id.to_string(),
+    })
+}
+
 fn unique<'a>(
     map: &mut BTreeMap<(u8, ObjectId), Option<&'a RepoPath>>,
     key: Node,
@@ -427,6 +494,7 @@ fn row(
         old_mode: old.map(|node| node.0 as u8),
         new_mode: new.map(|node| node.0 as u8),
         text,
+        gitlink: None,
     }
 }
 
@@ -441,6 +509,7 @@ impl Report {
         self.bytes += 256
             + row.path.len()
             + row.prior_path.as_ref().map_or(0, String::len)
+            + if row.gitlink.is_some() { 240 } else { 0 }
             + row
                 .text
                 .as_ref()

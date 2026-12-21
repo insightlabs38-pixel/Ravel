@@ -156,7 +156,7 @@ pub enum GitAlgorithm {
     Sha256,
 }
 impl GitAlgorithm {
-    fn from_hash(kind: gix::hash::Kind) -> io::Result<Self> {
+    pub(crate) fn from_hash(kind: gix::hash::Kind) -> io::Result<Self> {
         match kind {
             gix::hash::Kind::Sha1 => Ok(Self::Sha1),
             gix::hash::Kind::Sha256 => Ok(Self::Sha256),
@@ -174,7 +174,7 @@ impl GitAlgorithm {
         }
     }
 
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Sha1 => "sha1",
             Self::Sha256 => "sha256",

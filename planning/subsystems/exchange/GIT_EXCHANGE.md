@@ -1456,3 +1456,11 @@ same independently verified review history. The original ripgrep tip and
 old Gitlinks were retained, dirty donor bytes were ignored, and Git
 strictly verified the 1,434-object export with the donor offline.
 Reproduce with `scripts/gitlink-batch-real-holdout.py`.
+
+
+Committed `ravel diff --from BEFORE --to AFTER` reports a Gitlink's exact
+old and new Git object algorithm and Commit ID instead of presenting its
+pointer bytes as text or an opaque binary change. The same applies to
+composed file comparisons, and exact moves keep both path endpoints.
+The no-body `--name-only` command is unchanged. No donor is contacted.
+Re-run the real holdout with `--check-diff` to compare all three changes.

@@ -3757,6 +3757,31 @@ pub(crate) fn print_diff_rows(
             DiffKind::Rename => "R",
             DiffKind::Incompatible => "T",
         };
+        if let Some(links) = row.gitlink {
+            let version = |pin: Option<ravel::diff::GitlinkVersion>| {
+                pin.map_or_else(
+                    || String::from("(none)"),
+                    |pin| format!("{}:{}", pin.algorithm, pin.commit),
+                )
+            };
+            if let Some(prior) = row.prior_path {
+                write!(
+                    out,
+                    "{label} {} -> {}",
+                    prior.escape_debug(),
+                    row.path.escape_debug()
+                )?;
+            } else {
+                write!(out, "{label} {}", row.path.escape_debug())?;
+            }
+            writeln!(
+                out,
+                "  (Gitlink {} -> {})",
+                version(links.before),
+                version(links.after)
+            )?;
+            continue;
+        }
         if let Some(prior) = row.prior_path {
             writeln!(
                 out,
