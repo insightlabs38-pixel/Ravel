@@ -50,7 +50,8 @@ def select():
     if os.environ["GITHUB_EVENT_NAME"] == "push":
         req = json.loads(Path(".github/ravel-release-request.json").read_text())
         require(set(req) == {"version", "revision"}, "release request fields do not match schema")
-        version, revision = checked_identity(req["version"], req["revision"])
+        selected = os.environ["GITHUB_SHA"] if req["revision"] == "event" else req["revision"]
+        version, revision = checked_identity(req["version"], selected)
     else:
         version, revision = checked_identity(os.environ["REQUEST_VERSION"], os.environ["REQUEST_REVISION"])
     command("git", "merge-base", "--is-ancestor", revision, os.environ["GITHUB_SHA"])
@@ -105,13 +106,22 @@ def inspect(directory):
                                                    encoding="utf-8")
 
 
-def validate_assets(repo, version, expected):
-    raw = json.loads(command("gh", "api", f"repos/{repo}/releases/tags/{version}"))
-    require(raw["tag_name"] == version, "GitHub returned the wrong release")
-    uploaded = {x["name"]: x for x in raw["assets"] if x["state"] == "uploaded"}
-    require(set(uploaded) == set(expected), "the release asset inventory differs")
-    for name, proof in expected.items():
-        user_asset = uploaded[name]
+def find_release(repo, version):
+    # The authenticated list includes drafts; the public tag lookup is not
+    # reliable until publication. Keep a draft separate while uploading.
+    pages = json.loads(command("gh", "api", "--paginate", "--slurp",
+                               f"repos/{repo}/releases?per_page=100"))
+    matches = [item for page in pages for item in page if item["tag_name"] == version]
+    require(len(matches) <= 1, "GitHub returned competing releases for one version")
+    return matches[0] if matches else None
+
+
+def validate_assets(repo, release, expected, allow_missing=False):
+    uploaded = {x["name"]: x for x in release["assets"] if x["state"] == "uploaded"}
+    require(set(uploaded) <= set(expected) and (allow_missing or set(uploaded) == set(expected)),
+            "the release asset inventory differs")
+    for name, user_asset in uploaded.items():
+        proof = expected[name]
         require(user_asset["size"] == proof["bytes"], f"GitHub reports the wrong size for {name}")
         digest = user_asset.get("digest")
         if digest is not None:
@@ -125,7 +135,7 @@ def validate_assets(repo, version, expected):
                 fetched = hashlib.file_digest(child.stdout, "sha256").hexdigest()
                 require(child.wait(timeout=90) == 0 and fetched == proof["sha256"],
                         f"download verification failed for {name}")
-    return raw
+    return sorted(set(expected) - set(uploaded))
 
 
 def publish(directory):
@@ -160,6 +170,12 @@ def publish(directory):
     probe = subprocess.run(["gh", "api", refs_path], capture_output=True, text=True, timeout=30)
     if probe.returncode:
         require("HTTP 404" in probe.stderr, "cannot establish whether GitHub already has the release tag")
+        # The native Actions token cannot create a tag at arbitrary older
+        # workflow history. Require the actual public main tip before using
+        # it to create a new tag; preserve an already existing exact tag.
+        main = json.loads(command("gh", "api", f"repos/{repo}/git/ref/heads/main"))
+        require(main["object"]["type"] == "commit" and main["object"]["sha"] == revision,
+                "an untagged release must use the exact verified main tip; main has advanced")
         command("gh", "api", "--method", "POST", f"repos/{repo}/git/refs", "-f", f"ref=refs/tags/{version}",
                 "-f", f"sha={revision}")
     tag = json.loads(command("gh", "api", refs_path))
@@ -176,16 +192,30 @@ def publish(directory):
         "Docker, S3 credentials and host permissions are separate requirements. "
         "See the project README for the runnable examples and supported scope.\n", encoding="utf-8")
     before_cutoff()
-    links = [str(directory / name) for name in sorted(assets)]
-    command("gh", "release", "create", version, "--repo", repo, "--verify-tag", "--draft",
-            "--title", f"Ravel {version}", "--notes-file", str(notes), *links)
-    draft = validate_assets(repo, version, assets)
-    require(draft["draft"], "refusing to alter an existing public release")
+    current = find_release(repo, version)
+    if current is None:
+        command("gh", "release", "create", version, "--repo", repo, "--verify-tag", "--draft",
+                "--title", f"Ravel {version}", "--notes-file", str(notes))
+        current = find_release(repo, version)
+        require(current is not None and current["draft"], "GitHub did not retain the release draft")
+    if not current["draft"]:
+        validate_assets(repo, current, assets)
+        print(current["html_url"])
+        return
+    missing = validate_assets(repo, current, assets, allow_missing=True)
+    if missing:
+        command("gh", "release", "upload", version, "--repo", repo,
+                *(str(directory / name) for name in missing))
+    draft = find_release(repo, version)
+    require(draft is not None and draft["draft"], "refusing to alter an existing public release")
+    validate_assets(repo, draft, assets)
     before_cutoff()
     command("gh", "release", "edit", version, "--repo", repo, "--draft=false", "--latest")
-    published = validate_assets(repo, version, assets)
-    require(not published["draft"], "the verified release is still not public")
+    published = find_release(repo, version)
+    require(published is not None and not published["draft"], "the verified release is still not public")
+    validate_assets(repo, published, assets)
     print(published["html_url"])
+
 
 
 if __name__ == "__main__":

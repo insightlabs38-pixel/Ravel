@@ -24,6 +24,8 @@ jobs:
           import json, os, re, pathlib, subprocess
           data = json.loads(pathlib.Path(".github/ravel-milestone-request.json").read_text())
           assert set(data) == {"revision", "label"}
+          if data["revision"] == "event":
+              data["revision"] = os.environ["GITHUB_SHA"]
           assert re.fullmatch("[0-9a-f]{64}", data["revision"])
           assert re.fullmatch("[a-z0-9-]{1,40}", data["label"])
           ref = os.environ["GITHUB_REF_NAME"]
