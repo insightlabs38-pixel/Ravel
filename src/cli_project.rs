@@ -4,7 +4,9 @@ use ravel::{
     object::ObjectId,
     project::{ComponentSpec, ComponentStatus, Project},
     project_manifest::Manifest,
+    refs::BranchName,
     repository::Repository,
+    snapshots::SnapshotSelector,
 };
 use serde_json::json;
 use std::{
@@ -487,8 +489,42 @@ pub(super) struct ProjectGitAdoptArgs {
     large_blob_budget: Option<u64>,
 }
 
+#[derive(clap::Args)]
+pub(super) struct ProjectDeliveryArgs {
+    component: String,
+    /// Exact independent native Commit to find.
+    #[arg(long)]
+    commit: ObjectId,
+    /// Published Snapshot ref to report, repeat for more than one.
+    #[arg(long = "ref", default_value = "main")]
+    references: Vec<BranchName>,
+    /// Published Snapshot that identifies the component. Defaults to the first ref.
+    #[arg(long)]
+    anchor: Option<SnapshotSelector>,
+    /// Also classify exact patch copies, reverts and ambiguous evidence.
+    #[arg(long)]
+    carries: bool,
+    /// Also scan inactive rollout generations.
+    #[arg(long)]
+    retained: bool,
+    /// Continue pending Change Sets before this cursor.
+    #[arg(long)]
+    pending_before: Option<uuid::Uuid>,
+    /// Continue rollouts after this cursor.
+    #[arg(long)]
+    rollout_after: Option<uuid::Uuid>,
+    /// Maximum records to inspect in each pending or rollout page.
+    #[arg(long, default_value_t = 128)]
+    scan: usize,
+    /// Maximum results in each evidence category, up to 256.
+    #[arg(long, default_value_t = 20)]
+    limit: usize,
+}
+
 #[derive(Subcommand)]
 pub(super) enum ProjectCommand {
+    /// Trace an independent Commit through publication, Runs and recorded rollouts.
+    Delivery(ProjectDeliveryArgs),
     /// Initialize a Project without converting any repository.
     Init { name: String },
     /// Show identity, manifest version, and component bindings.
@@ -867,6 +903,9 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
         .map(Ok)
         .unwrap_or_else(std::env::current_dir)?;
     let mut out = io::stdout().lock();
+    if let ProjectCommand::Delivery(args) = command {
+        return show_delivery(cli, &at, args, &mut out);
+    }
     if let ProjectCommand::Init { name } = command {
         let project = Project::initialize(&at, name)?;
         if cli.json {
@@ -1754,6 +1793,7 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
             Err(invalid("expected an offline release archive"))
         }
         ProjectCommand::Init { .. }
+        | ProjectCommand::Delivery(_)
         | ProjectCommand::Archive(ArchiveCommand::Restore { .. })
         | ProjectCommand::Archive(ArchiveCommand::BundleDelta { .. })
         | ProjectCommand::Archive(ArchiveCommand::ExpandBundle { .. })
@@ -2373,6 +2413,117 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
             }
         }
     }
+}
+
+fn show_delivery(
+    cli: &crate::Cli,
+    at: &Path,
+    args: &ProjectDeliveryArgs,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    let root = Roots::discover_project(at)?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no enclosing Ravel Project"))?;
+    let project = Project::open_read_only(&root)?;
+    let anchor = match &args.anchor {
+        Some(anchor) => anchor.clone(),
+        None => SnapshotSelector::Ref(
+            args.references
+                .first()
+                .cloned()
+                .ok_or_else(|| invalid("delivery needs a published reference"))?,
+        ),
+    };
+    let proof = project.delivery_evidence(&ravel::project_history::DeliveryQuery {
+        component: &args.component,
+        commit: args.commit,
+        anchor: &anchor,
+        references: &args.references,
+        carries: args.carries,
+        retained: args.retained,
+        pending_before: args.pending_before,
+        rollout_after: args.rollout_after,
+        scan: args.scan,
+        limit: args.limit,
+    })?;
+    if cli.json {
+        return writeln!(out, "{}", json!({"schema":1,"delivery":proof}));
+    }
+    writeln!(
+        out,
+        "Commit {} in {} (repository {}).",
+        proof.commit, args.component, proof.repository
+    )?;
+    for row in &proof.published_refs {
+        writeln!(
+            out,
+            "  {}: Snapshot {}, {}",
+            row.reference.as_str(),
+            row.snapshot,
+            row.relation.replace('_', " ")
+        )?;
+        if let Some(change) = &row.change {
+            writeln!(out, "    Exact change presence: {:?}.", change.presence)?;
+        }
+    }
+    for row in &proof.exact_snapshot_evidence {
+        for run in &row.runs {
+            writeln!(
+                out,
+                "  Snapshot {}: Run {} ({}; full coverage: {}).",
+                row.snapshot, run.id, run.state, run.full_coverage
+            )?;
+        }
+        if row.more_runs {
+            writeln!(
+                out,
+                "    Additional Runs exist; inspect this exact Snapshot separately."
+            )?;
+        }
+    }
+    for row in &proof.pending.matches {
+        writeln!(
+            out,
+            "  Change Set {} ({:?}): not evidence of publication.",
+            row.name, row.phase
+        )?;
+    }
+    for row in &proof.rollouts.matches {
+        let role = if row.generation.recorded_serving {
+            "recorded serving"
+        } else if row.generation.desired {
+            "desired"
+        } else {
+            "retained"
+        };
+        writeln!(
+            out,
+            "  Rollout {} {}: {} of Snapshot {}.",
+            row.generation.rollout, row.generation.id, role, row.snapshot
+        )?;
+    }
+    for row in &proof.observed_rollouts {
+        writeln!(
+            out,
+            "    {}: local supervisor {:?}; matching recorded serving: {}.",
+            row.rollout, row.presence, row.matching_recorded_serving
+        )?;
+    }
+    if let Some(next) = proof.pending.next_before {
+        writeln!(out, "More Change Sets: --pending-before {next}.")?;
+    }
+    if let Some(next) = proof.rollouts.next {
+        writeln!(out, "More rollout history: --rollout-after {next}.")?;
+    }
+    if !args.carries {
+        writeln!(
+            out,
+            "Ancestry is not proof the change still applies; use --carries to check exact copies and reverts."
+        )?;
+    }
+    writeln!(
+        out,
+        "Run and rollout records are not a live HTTP health check."
+    )
 }
 
 pub(super) fn project_at(at: &Path) -> io::Result<Project> {

@@ -2,6 +2,44 @@
 
 [All `project` reference sections](project.md)
 
+## `ravel project verify-bundle-refs`
+
+```text
+Deep-check a multi-ref Project archive or thin increment in disposable scratch
+
+Usage: ravel project verify-bundle-refs [OPTIONS] <INPUT>
+
+Arguments:
+  <INPUT>  
+
+Options:
+      --at <AT>
+          Directory from which to resolve repository and project context
+      --base <BASE>
+          When INPUT is a thin increment, supply its exact base backup
+      --json
+          Emit versioned JSON instead of human-readable output
+      --scratch <SCRATCH>
+          
+      --byte-budget <BYTE_BUDGET>
+          Independently admit this many decoded native object bytes
+      --object-budget <OBJECT_BUDGET>
+          Maximum typed objects across the full archive (default: one million)
+      --packed
+          Use independent verified Blob packs instead of loose restores
+      --base-byte-budget <BASE_BYTE_BUDGET>
+          Independently admit this many decoded object bytes from the base archive
+      --target-byte-budget <TARGET_BYTE_BUDGET>
+          Independently admit this many decoded object bytes from the exact target
+      --base-object-budget <BASE_OBJECT_BUDGET>
+          Independently bound typed objects in the exact input backup
+      --target-object-budget <TARGET_OBJECT_BUDGET>
+          Independently bound typed objects in the reconstructed target archive
+  -h, --help
+          Print help
+```
+
+
 ## `ravel project restore-refs`
 
 ```text

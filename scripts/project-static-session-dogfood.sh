@@ -129,6 +129,13 @@ second_run="$(await_run "$second" succeeded)"
 await_promotion "$second_run"
 test "$(get)" = second
 healthy="$(r project project rollout status local | j rollout.serving)"
+second_native="$(r app show @ | j id)"
+delivery="$(r project project delivery app --commit "$second_native")"
+test "$(j delivery.exact_snapshot_evidence.0.runs.0.id <<<"$delivery")" = "$second_run"
+test "$(j delivery.observed_rollouts.0.recorded_serving <<<"$delivery")" = "$healthy"
+test "$(j delivery.observed_rollouts.0.presence <<<"$delivery")" = observed
+test "$(j delivery.observed_rollouts.0.matching_recorded_serving <<<"$delivery")" = True
+test "$(j delivery.http_health_checked <<<"$delivery")" = False
 
 if [[ "${RAVEL_RELEASE_COMPARISON_PROOF:-0}" == 1 ]]; then
     cat "$d/release.toml" >"$d/comparison.toml"
@@ -194,6 +201,12 @@ bad_proof="$(r project project snapshot evidence "$third")"
 test "$(j snapshot_evidence.runs.0.id <<<"$bad_proof")" = "$bad_run"
 test "$(j snapshot_evidence.runs.0.state <<<"$bad_proof")" = failed
 test "$(j snapshot_evidence.generations <<<"$bad_proof")" = '[]'
+after_stop="$(r project project delivery app --commit "$second_native")"
+test "$(j delivery.published_refs.0.snapshot <<<"$after_stop")" = "$third"
+test "$(j delivery.exact_snapshot_evidence.0.runs.0.id <<<"$after_stop")" = "$bad_run"
+test "$(j delivery.exact_snapshot_evidence.0.runs.0.state <<<"$after_stop")" = failed
+test "$(j delivery.rollouts.matches.0.id <<<"$after_stop")" = "$healthy"
+test "$(j delivery.observed_rollouts.0.presence <<<"$after_stop")" = not_observed
 old_proof="$(r project project snapshot evidence "$first" --retained)"
 test "$(j snapshot_evidence.generations.0.run <<<"$old_proof")" = "$first_run"
 test "$(j snapshot_evidence.generations.0.recorded_serving <<<"$old_proof")" = False

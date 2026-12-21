@@ -288,6 +288,56 @@ fn archive_fixture(use_s3: bool, wide: bool, body_bank: bool) {
     assert!(recent.generations[0].desired);
     assert!(!recent.generations[0].recorded_serving);
     assert_ne!(recent.runs[0].id, first_run);
+    if !use_s3 && !wide {
+        let delivered = call(&root)
+            .args([
+                "project",
+                "delivery",
+                "app",
+                "--commit",
+                &first_pin.commit.to_string(),
+                "--anchor",
+                &initial.to_string(),
+                "--ref",
+                "main",
+                "--ref",
+                "main",
+                "--retained",
+            ])
+            .output()
+            .unwrap();
+        assert!(delivered.status.success(), "{delivered:?}");
+        let value: serde_json::Value = serde_json::from_slice(&delivered.stdout).unwrap();
+        let delivery = &value["delivery"];
+        assert_eq!(delivery["anchor"], initial.to_string());
+        assert_eq!(delivery["component"], first_pin.component.to_string());
+        assert_eq!(delivery["published_refs"][0]["relation"], "contains_commit");
+        assert_eq!(delivery["published_refs"][0]["snapshot"], tip.to_string());
+        assert_eq!(delivery["published_refs"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            delivery["exact_snapshot_evidence"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            delivery["exact_snapshot_evidence"][0]["runs"][0]["full_coverage"],
+            true
+        );
+        assert_eq!(delivery["rollouts"]["matches"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            delivery["observed_rollouts"][0]["desired"],
+            latest.id.to_string()
+        );
+        assert_ne!(delivery["observed_rollouts"][0]["presence"], "observed");
+        assert_eq!(
+            delivery["observed_rollouts"][0]["matching_recorded_serving"],
+            false
+        );
+        assert_eq!(delivery["http_health_checked"], false);
+        assert_eq!(project.snapshot_ref(&branch).unwrap(), Some(tip));
+    }
     let contains = call(&root)
         .args([
             "project",

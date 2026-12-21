@@ -2,6 +2,44 @@
 
 [All `project` reference sections](project.md)
 
+## `ravel project delivery`
+
+```text
+Trace an independent Commit through publication, Runs and recorded rollouts
+
+Usage: ravel project delivery [OPTIONS] --commit <COMMIT> <COMPONENT>
+
+Arguments:
+  <COMPONENT>  
+
+Options:
+      --at <AT>
+          Directory from which to resolve repository and project context
+      --commit <COMMIT>
+          Exact independent native Commit to find
+      --json
+          Emit versioned JSON instead of human-readable output
+      --ref <REFERENCES>
+          Published Snapshot ref to report, repeat for more than one [default: main]
+      --anchor <ANCHOR>
+          Published Snapshot that identifies the component. Defaults to the first ref
+      --carries
+          Also classify exact patch copies, reverts and ambiguous evidence
+      --retained
+          Also scan inactive rollout generations
+      --pending-before <PENDING_BEFORE>
+          Continue pending Change Sets before this cursor
+      --rollout-after <ROLLOUT_AFTER>
+          Continue rollouts after this cursor
+      --scan <SCAN>
+          Maximum records to inspect in each pending or rollout page [default: 128]
+      --limit <LIMIT>
+          Maximum results in each evidence category, up to 256 [default: 20]
+  -h, --help
+          Print help
+```
+
+
 ## `ravel project init`
 
 ```text
@@ -827,62 +865,5 @@ Options:
       --json               Emit versioned JSON instead of human-readable output
       --scratch <SCRATCH>  
   -h, --help               Print help
-```
-
-
-## `ravel project change-set review-delta`
-
-```text
-Reuse byte-identical sections of an exact prior offline review
-
-Usage: ravel project change-set review-delta [OPTIONS] --into <INTO> <BASE> <TARGET>
-
-Arguments:
-  <BASE>    
-  <TARGET>  
-
-Options:
-      --at <AT>      Directory from which to resolve repository and project context
-      --into <INTO>  
-      --json         Emit versioned JSON instead of human-readable output
-  -h, --help         Print help
-```
-
-
-## `ravel project change-set expand-review`
-
-```text
-Reconstruct a complete offline review from its exact base and delta
-
-Usage: ravel project change-set expand-review [OPTIONS] --into <INTO> <BASE> <DELTA>
-
-Arguments:
-  <BASE>   
-  <DELTA>  
-
-Options:
-      --at <AT>      Directory from which to resolve repository and project context
-      --into <INTO>  
-      --json         Emit versioned JSON instead of human-readable output
-  -h, --help         Print help
-```
-
-
-## `ravel project change-set impact`
-
-```text
-Explain task impact from the frozen Change Set without preparing it or running CI
-
-Usage: ravel project change-set impact [OPTIONS] --component <COMPONENT> <CHANGE_SET> <PIPELINE>
-
-Arguments:
-  <CHANGE_SET>  
-  <PIPELINE>    
-
-Options:
-      --at <AT>                Directory from which to resolve repository and project context
-      --component <COMPONENT>  
-      --json                   Emit versioned JSON instead of human-readable output
-  -h, --help                   Print help
 ```
 

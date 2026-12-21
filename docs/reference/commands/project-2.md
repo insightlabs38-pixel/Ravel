@@ -2,6 +2,63 @@
 
 [All `project` reference sections](project.md)
 
+## `ravel project change-set review-delta`
+
+```text
+Reuse byte-identical sections of an exact prior offline review
+
+Usage: ravel project change-set review-delta [OPTIONS] --into <INTO> <BASE> <TARGET>
+
+Arguments:
+  <BASE>    
+  <TARGET>  
+
+Options:
+      --at <AT>      Directory from which to resolve repository and project context
+      --into <INTO>  
+      --json         Emit versioned JSON instead of human-readable output
+  -h, --help         Print help
+```
+
+
+## `ravel project change-set expand-review`
+
+```text
+Reconstruct a complete offline review from its exact base and delta
+
+Usage: ravel project change-set expand-review [OPTIONS] --into <INTO> <BASE> <DELTA>
+
+Arguments:
+  <BASE>   
+  <DELTA>  
+
+Options:
+      --at <AT>      Directory from which to resolve repository and project context
+      --into <INTO>  
+      --json         Emit versioned JSON instead of human-readable output
+  -h, --help         Print help
+```
+
+
+## `ravel project change-set impact`
+
+```text
+Explain task impact from the frozen Change Set without preparing it or running CI
+
+Usage: ravel project change-set impact [OPTIONS] --component <COMPONENT> <CHANGE_SET> <PIPELINE>
+
+Arguments:
+  <CHANGE_SET>  
+  <PIPELINE>    
+
+Options:
+      --at <AT>                Directory from which to resolve repository and project context
+      --component <COMPONENT>  
+      --json                   Emit versioned JSON instead of human-readable output
+  -h, --help                   Print help
+```
+
+
 ## `ravel project change-set restack-plan`
 
 ```text
@@ -831,66 +888,6 @@ Options:
           Admit this many encoded sealed source archive bytes (default: 3 GiB)
       --source-object-budget <SOURCE_OBJECT_BUDGET>
           Independently admit typed source objects across all pinned repositories
-  -h, --help
-          Print help
-```
-
-
-## `ravel project export-release-outputs`
-
-```text
-Restore exact selected output files from a release content bank, without a Runtime
-
-Usage: ravel project export-release-outputs [OPTIONS] --expect <EXPECT> --artifact <ARTIFACT> --into <INTO> <ARCHIVE>
-
-Arguments:
-  <ARCHIVE>  
-
-Options:
-      --at <AT>
-          Directory from which to resolve repository and project context
-      --expect <EXPECT>
-          
-      --artifact <ARTIFACT>
-          
-      --json
-          Emit versioned JSON instead of human-readable output
-      --into <INTO>
-          
-      --select <PATHS>
-          Select exact output paths; omit to restore all files of the artifact
-      --artifact-budget <ARTIFACT_BUDGET>
-          Explicit logical byte budget for the selected files
-  -h, --help
-          Print help
-```
-
-
-## `ravel project preview-release-archive`
-
-```text
-Serve verified outputs from an exact offline release, without loading its source
-
-Usage: ravel project preview-release-archive [OPTIONS] --expect <EXPECT> <ARCHIVE>
-
-Arguments:
-  <ARCHIVE>  
-
-Options:
-      --at <AT>
-          Directory from which to resolve repository and project context
-      --expect <EXPECT>
-          
-      --json
-          Emit versioned JSON instead of human-readable output
-      --service <SERVICES>
-          
-      --port <PORT>
-          [default: 0]
-      --requests <REQUESTS>
-          Stop serving after this many requests
-      --artifact-budget <ARTIFACT_BUDGET>
-          
   -h, --help
           Print help
 ```

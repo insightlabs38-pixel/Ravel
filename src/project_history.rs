@@ -1,4 +1,6 @@
 //! Typed history filters in the Project Snapshot domain, never the repository DAG.
+mod delivery;
+pub use delivery::{DeliveryObservation, DeliveryQuery, DeliveryRef, DeliveryReport};
 mod evidence;
 mod release_pins;
 pub use evidence::{
