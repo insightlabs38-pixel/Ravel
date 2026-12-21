@@ -420,7 +420,8 @@ pub use gitlinks::{
     repin_gitlink,
 };
 pub(crate) use gitlinks::{
-    read_gitlink, read_pool_gitlink, translate_bound_tree, verify_gitlink_blob,
+    decode_gitlink_bytes, read_gitlink, read_pool_gitlink, translate_bound_tree,
+    verify_gitlink_blob,
 };
 mod linked;
 mod partial;

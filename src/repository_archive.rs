@@ -893,6 +893,69 @@ fn validate_roots(db: &Connection, expected: &[NamedRef]) -> io::Result<()> {
     Ok(())
 }
 
+#[derive(Debug, Serialize)]
+pub struct RepositoryArchiveStreamCheck {
+    pub archive: RepositoryArchive,
+    pub retained_metadata_bytes: u64,
+    pub restore_rehearsed: bool,
+}
+
+/// Check checksum, recorded roles, exact typed closure and every payload
+/// without creating a recovery repository. Not a restore rehearsal.
+pub fn check_refs_streamed(
+    input: &Path,
+    budget: RepositoryArchiveBudget,
+    metadata_budget: Option<u64>,
+) -> io::Result<RepositoryArchiveStreamCheck> {
+    use crate::bundle::stream_verify::{DEFAULT_METADATA_BUDGET, StreamVerifiedRecords};
+    let refs = budget.ref_limit()?;
+    let objects = budget.object_limit()?;
+    let header_limit = budget.header_limit(refs);
+    let mut reader = HashReader::new(compact::Input::open(
+        crate::io::open_regular_nofollow(input)?,
+        budget.compact_limits(header_limit, objects)?,
+    )?);
+    let (header, count) = read_archive_prefix(&mut reader, refs, header_limit)?;
+    if !(1..=objects).contains(&count) {
+        return Err(invalid(
+            "named-ref archive exceeds its admitted object count",
+        ));
+    }
+    let mut bytes = 0;
+    let recorded = StreamVerifiedRecords::read(
+        &mut reader,
+        count,
+        &mut bytes,
+        budget.payload_bytes,
+        metadata_budget.unwrap_or(DEFAULT_METADATA_BUDGET),
+    )?;
+    let footer = read::<32>(&mut reader.source)?;
+    if reader.hash.finalize().as_bytes() != &footer || reader.source.read(&mut [0])? != 0 {
+        return Err(invalid(
+            "repository archive checksum mismatch or trailing bytes",
+        ));
+    }
+    let roots = header.roots()?;
+    for (reference, &(kind, id)) in header.refs.iter().zip(&roots) {
+        if kind == Kind::Tag {
+            let MetadataObject::Tag(tag) = recorded.metadata(id, kind)? else {
+                return Err(invalid(
+                    "named archive ref does not contain its annotated tag",
+                ));
+            };
+            if tag.name != reference.name.as_bytes() {
+                return Err(invalid("archive tag name disagrees with its ref"));
+            }
+        }
+    }
+    recorded.check_closure(roots, objects, |_, _| Ok(()))?;
+    Ok(RepositoryArchiveStreamCheck {
+        archive: header.receipt(count, bytes),
+        retained_metadata_bytes: recorded.retained_metadata_bytes,
+        restore_rehearsed: false,
+    })
+}
+
 pub fn verify_refs(input: &Path, scratch: Option<&Path>) -> io::Result<RepositoryArchive> {
     verify_refs_with_budget(input, scratch, None)
 }

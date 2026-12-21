@@ -56,6 +56,19 @@ fn native_archive_probes_observe_headers_without_claiming_or_restoring_objects()
         );
     }
     called(&left, &["branch", "review"]);
+    called(
+        &left,
+        &[
+            "tag",
+            "frozen",
+            "-m",
+            "An exact named annotation",
+            "--author-name",
+            "Fixture",
+            "--author-email",
+            "fixture@example.test",
+        ],
+    );
     fs::create_dir(&project).unwrap();
     called(&project, &["project", "init", "archive-inspection"]);
     for (name, path) in [("left", &left), ("right", &right)] {
@@ -99,16 +112,41 @@ fn native_archive_probes_observe_headers_without_claiming_or_restoring_objects()
         }
         called(&left, &args);
         let repo = inspect_repo(&empty, &repo_file);
-        assert_eq!(repo["refs"].as_array().unwrap().len(), 2);
+        assert_eq!(repo["refs"].as_array().unwrap().len(), 3);
         assert_eq!(repo["default_branch"], "main");
         assert_eq!(repo["active_branch"], "main");
-        assert_eq!(repo["declared_objects"], 3);
+        assert_eq!(repo["declared_objects"], 4);
         assert_eq!(repo["compact"], compact);
         assert_eq!(repo["payload_verified"], false);
         assert_eq!(
             repo["encoded_archive_bytes"],
             fs::metadata(&repo_file).unwrap().len()
         );
+        let checked = called(
+            &empty,
+            &["bundle", "check-refs", repo_file.to_str().unwrap()],
+        );
+        let checked = &checked["repository_archive_stream_check"];
+        assert_eq!(checked["archive"]["refs"], repo["refs"]);
+        assert_eq!(checked["archive"]["objects"], repo["declared_objects"]);
+        assert_eq!(checked["restore_rehearsed"], false);
+        assert!(checked["retained_metadata_bytes"].as_u64().unwrap() > 0);
+        for budget in ["--byte-budget", "--object-budget", "--metadata-budget"] {
+            assert!(
+                !invoke(
+                    &empty,
+                    &[
+                        "bundle",
+                        "check-refs",
+                        repo_file.to_str().unwrap(),
+                        budget,
+                        "1"
+                    ]
+                )
+                .status
+                .success()
+            );
+        }
         if !compact {
             let cutoff = at.join("repository-header-only");
             fs::write(
@@ -117,6 +155,11 @@ fn native_archive_probes_observe_headers_without_claiming_or_restoring_objects()
             )
             .unwrap();
             assert_eq!(inspect_repo(&empty, &cutoff)["payload_verified"], false);
+            assert!(
+                !invoke(&empty, &["bundle", "check-refs", cutoff.to_str().unwrap()])
+                    .status
+                    .success()
+            );
             assert!(
                 !invoke(&empty, &["bundle", "verify-refs", cutoff.to_str().unwrap()])
                     .status
@@ -146,10 +189,49 @@ fn native_archive_probes_observe_headers_without_claiming_or_restoring_objects()
         assert_eq!(proof["refs"]["main"], snap);
         assert_eq!(proof["primary_ref"], "main");
         assert_eq!(proof["payload_verified"], false);
+        let checked = called(
+            &empty,
+            &["project", "check-bundle", bundle.to_str().unwrap()],
+        );
+        let checked = &checked["project_archive_stream_check"];
+        assert_eq!(checked["archive"]["snapshot"], snap);
+        assert_eq!(checked["archive"]["repositories"], 2);
+        assert_eq!(checked["archive"]["objects"], 6);
+        assert_eq!(checked["restore_rehearsed"], false);
+        assert!(
+            checked["peak_retained_record_metadata_bytes"]
+                .as_u64()
+                .unwrap()
+                > 0
+        );
+        for budget in ["--byte-budget", "--object-budget", "--metadata-budget"] {
+            assert!(
+                !invoke(
+                    &empty,
+                    &[
+                        "project",
+                        "check-bundle",
+                        bundle.to_str().unwrap(),
+                        budget,
+                        "1"
+                    ]
+                )
+                .status
+                .success()
+            );
+        }
         if !compact {
             let cutoff = at.join("project-header-only");
             fs::write(&cutoff, prefix(&bundle, b"RAVEL-PROJECT-BUNDLE\x02", false)).unwrap();
             assert_eq!(inspect_project(&empty, &cutoff)["payload_verified"], false);
+            assert!(
+                !invoke(
+                    &empty,
+                    &["project", "check-bundle", cutoff.to_str().unwrap()]
+                )
+                .status
+                .success()
+            );
             assert!(
                 !invoke(
                     &empty,
@@ -175,5 +257,13 @@ fn native_archive_probes_observe_headers_without_claiming_or_restoring_objects()
     assert_eq!(proof["named_ref_archive"], false);
     assert_eq!(proof["snapshot"], snap);
     assert_eq!(proof["payload_verified"], false);
+    let checked = called(
+        &empty,
+        &["project", "check-bundle", legacy.to_str().unwrap()],
+    );
+    assert_eq!(
+        checked["project_archive_stream_check"]["archive"]["snapshot"],
+        snap
+    );
     assert_eq!(fs::read_dir(&empty).unwrap().count(), 0);
 }

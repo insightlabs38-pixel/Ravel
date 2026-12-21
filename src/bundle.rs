@@ -22,6 +22,7 @@ use std::fs::File;
 
 pub(crate) mod compact;
 mod packed_restore;
+pub(crate) mod stream_verify;
 pub(crate) use packed_restore::{
     ArchivePackedRecords, PACKED_RESTORE_SCHEMA, PackedArchiveRead,
     copy_and_publish_private_packed_clone, copy_and_publish_private_packed_clone_with_budget,

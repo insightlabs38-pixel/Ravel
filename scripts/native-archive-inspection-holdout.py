@@ -8,6 +8,8 @@ import sys
 import tempfile
 import time
 
+if len(sys.argv) not in (4, 5):
+    raise SystemExit("Usage: native-archive-inspection-holdout.py RAVEL FIRST_BINARY SECOND_BINARY [REAL_GIT_DONOR]")
 tool, first, second = [Path(x).resolve(strict=True) for x in sys.argv[1:4]]
 assert first.stat().st_size + second.stat().st_size > 64 << 20
 
@@ -55,6 +57,12 @@ with tempfile.TemporaryDirectory(prefix="ravel-inspect-archive-") as scratch:
     assert not repo["compact"] and layout["compact"]
     assert layout["repositories"] == 2 and layout["snapshot"] == snap_id
     assert not list(observer.iterdir())
+    checked_repo_row, repo_stream_ms = ravel(observer, "bundle", "check-refs", repo_pack)
+    checked_project_row, project_stream_ms = ravel(observer, "project", "check-bundle", project_pack)
+    checked_repo = checked_repo_row["repository_archive_stream_check"]
+    checked_project = checked_project_row["project_archive_stream_check"]
+    assert not checked_repo["restore_rehearsed"] and not checked_project["restore_rehearsed"]
+    assert not list(observer.iterdir())
     verified_repo, repo_verify = ravel(observer, "bundle", "verify-refs", repo_pack, "--packed")
     verified_project, project_verify = ravel(observer, "project", "verify-bundle-refs", project_pack, "--packed")
     # Compare independently checked identities rather than trusting the prefix
@@ -66,14 +74,53 @@ with tempfile.TemporaryDirectory(prefix="ravel-inspect-archive-") as scratch:
     assert verified_project["snapshots"] == layout["snapshots"]
     assert verified_project["repositories"] == layout["repositories"]
     assert verified_project["snapshot"] == snap_id
+    assert checked_repo["archive"] == verified_repo
+    assert all(checked_project["archive"][field] == verified_project[field]
+               for field in ("project", "snapshot", "snapshots", "repositories", "objects",
+                             "object_bytes", "primary_ref", "refs"))
     print(json.dumps({
         "source_logical_bytes": first.stat().st_size + second.stat().st_size,
         "repository_prefix_ms": repo_inspect,
         "repository_full_verify_ms": repo_verify,
         "project_prefix_ms": project_inspect,
         "project_full_verify_ms": project_verify,
+        "repository_stream_check_ms": repo_stream_ms,
+        "project_stream_check_ms": project_stream_ms,
+        "repository_stream_retained_metadata_bytes": checked_repo["retained_metadata_bytes"],
+        "project_peak_stream_retained_metadata_bytes": checked_project["peak_retained_record_metadata_bytes"],
+        "record_checks_equal_to_independent_restores": True,
         "repository": repo,
         "project": layout,
         "full_checked_project_objects": verified_project["objects"],
         "original_sources_offline": True,
     }, sort_keys=True))
+
+if len(sys.argv) == 5:
+    donor = Path(sys.argv[4]).resolve(strict=True)
+    branch = subprocess.check_output(
+        ["git", "-C", donor, "symbolic-ref", "--short", "HEAD"], text=True
+    ).strip()
+    tip = subprocess.check_output(["git", "-C", donor, "rev-parse", "HEAD"], text=True).strip()
+    with tempfile.TemporaryDirectory(prefix="ravel-stream-real-history-") as tmp:
+        root = Path(tmp)
+        native, archive = root / "history", root / "history.rva"
+        ravel(root, "git", "import", donor, "--branch", branch, "--preserve-signed",
+              "--preserve-gitlinks", "--preserve-encoding", "--compact-blobs",
+              "--group-metadata", "--into", native)
+        ravel(native, "bundle", "write-refs", "--compact", "--into", archive)
+        native.rename(root / "history-offline")
+        one, elapsed = ravel(root, "bundle", "check-refs", archive)
+        one = one["repository_archive_stream_check"]
+        bounded, _ = ravel(root, "bundle", "check-refs", archive,
+                           "--metadata-budget", str(one["retained_metadata_bytes"]))
+        assert one == bounded["repository_archive_stream_check"]
+        checked, verify = ravel(root, "bundle", "verify-refs", archive, "--packed")
+        assert checked["archive"] == one["archive"] and not one["restore_rehearsed"]
+        assert subprocess.check_output(
+            ["git", "-C", donor, "rev-parse", "HEAD"], text=True
+        ).strip() == tip
+        print(json.dumps({"real_git_source": tip, "checked_history_objects": one["archive"]["objects"],
+                          "retained_record_metadata_bytes": one["retained_metadata_bytes"],
+                          "archive_bytes": archive.stat().st_size, "stream_check_ms": elapsed,
+                          "independent_packed_rehearsal_ms": verify,
+                          "archive_matches_independent_packed_rehearsal": True}, sort_keys=True))

@@ -6521,6 +6521,26 @@ fn bridge_fast_forwards_exact_gitlink_pins_with_donors_offline() {
             format!("160000 commit {pin}\tlibrary")
         );
         git(&fresh, &["fsck", "--strict", "--no-dangling"]);
+        let archive = temp.path().join("gitlink-history.rva");
+        cli(
+            &target,
+            &[
+                "bundle",
+                "write-refs",
+                "--compact",
+                "--branch",
+                "incoming",
+                "--into",
+                archive.to_str().unwrap(),
+            ],
+        );
+        let streamed = cli(
+            temp.path(),
+            &["bundle", "check-refs", archive.to_str().unwrap()],
+        );
+        let streamed = &streamed["repository_archive_stream_check"];
+        assert_eq!(streamed["archive"]["refs"][0]["id"], tip.to_string());
+        assert_eq!(streamed["restore_rehearsed"], false);
         assert!(!donor.exists());
     }
 }

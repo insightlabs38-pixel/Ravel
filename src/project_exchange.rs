@@ -2326,6 +2326,76 @@ pub fn inspect_project_archive(input: &Path) -> io::Result<ProjectArchiveInspect
     })
 }
 
+#[derive(Debug, Serialize)]
+pub struct ProjectArchiveStreamCheck {
+    pub archive: ProjectExchangeReceipt,
+    pub peak_retained_record_metadata_bytes: u64,
+    pub restore_rehearsed: bool,
+}
+
+/// Check every archived repository independently, including each Snapshot's
+/// exact Commit-to-Tree pin. No recovery repositories or scratch are written.
+pub fn check_project_archive_streamed(
+    input: &Path,
+    budget: ProjectArchiveBudget,
+    metadata_budget: Option<u64>,
+) -> io::Result<ProjectArchiveStreamCheck> {
+    use crate::bundle::stream_verify::{DEFAULT_METADATA_BUDGET, StreamVerifiedRecords};
+    let object_limit = budget.objects()?;
+    let mut reader = HashReader::new(bundle::compact::Input::open(
+        crate::io::open_regular_nofollow(input)?,
+        budget.compact_limits(object_limit)?,
+    )?);
+    let (selection, _) = parse_archive_prefix(&mut reader, None)?;
+    let groups = selection.roots()?;
+    let repositories = groups.len();
+    let mut objects = 0usize;
+    let mut payload_bytes = 0u64;
+    let mut peak = 0u64;
+    for (repository, group) in groups {
+        if Uuid::from_bytes(read(&mut reader)?) != repository {
+            return Err(invalid(
+                "Project bundle repository records are missing or unordered",
+            ));
+        }
+        let count = u32::from_le_bytes(read(&mut reader)?) as usize;
+        objects = admit_objects(objects, count, object_limit)?;
+        let records = StreamVerifiedRecords::read(
+            &mut reader,
+            count,
+            &mut payload_bytes,
+            budget.payload_bytes,
+            metadata_budget.unwrap_or(DEFAULT_METADATA_BUDGET),
+        )?;
+        let roots = group.trees.keys().map(|&id| (Kind::Commit, id)).collect();
+        records.check_closure(roots, object_limit, |commit, tree| {
+            if group
+                .trees
+                .get(&commit)
+                .is_some_and(|&pinned| pinned != tree)
+            {
+                return Err(invalid(
+                    "Project Snapshot pin does not match its native Commit tree",
+                ));
+            }
+            Ok(())
+        })?;
+        peak = peak.max(records.retained_metadata_bytes);
+    }
+    let digest = reader.hash.finalize();
+    let footer = read::<32>(&mut reader.source)?;
+    if digest.as_bytes() != &footer || reader.source.read(&mut [0])? != 0 {
+        return Err(invalid(
+            "Project bundle checksum mismatch or trailing bytes",
+        ));
+    }
+    Ok(ProjectArchiveStreamCheck {
+        archive: selection.receipt(repositories, objects, payload_bytes)?,
+        peak_retained_record_metadata_bytes: peak,
+        restore_rehearsed: false,
+    })
+}
+
 fn restore_from(
     source: impl Read,
     into: &Path,

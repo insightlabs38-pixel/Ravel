@@ -64,7 +64,11 @@ pub(crate) fn read_pool_gitlink(pool: &crate::pool::LoosePool, id: ObjectId) -> 
         }
         Ok(())
     })?;
-    let pin = GitId::try_from(bytes.as_slice()).map_err(git_err)?;
+    decode_gitlink_bytes(&bytes)
+}
+
+pub(crate) fn decode_gitlink_bytes(bytes: &[u8]) -> io::Result<GitId> {
+    let pin = GitId::try_from(bytes).map_err(git_err)?;
     if pin.is_null() {
         return Err(invalid("Git submodule pointer is null"));
     }

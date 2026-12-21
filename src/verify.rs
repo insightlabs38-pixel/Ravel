@@ -662,6 +662,30 @@ pub(crate) fn walk_from_metadata(
     )
 }
 
+/// Walk an archive's already independently hashed object stream. The caller
+/// still supplies exact presence, Gitlink shape, and Project pin checks.
+pub(crate) fn walk_streamed_archive(
+    roots: Vec<(Kind, ObjectId)>,
+    budget: usize,
+    visit: impl FnMut(Kind, ObjectId) -> io::Result<()>,
+    metadata: impl FnMut(ObjectId, Kind) -> io::Result<MetadataObject>,
+    gitlink: impl FnMut(ObjectId) -> io::Result<()>,
+    commit_tree: impl FnMut(ObjectId, ObjectId) -> io::Result<()>,
+) -> io::Result<VerifiedObjects> {
+    walk_from_metadata_typed(
+        roots,
+        budget,
+        visit,
+        |_| Ok(()),
+        metadata,
+        WalkChecks {
+            commit_tree,
+            gitlink,
+        },
+        WalkEvidence::Complete,
+    )
+}
+
 struct WalkChecks<C, G> {
     commit_tree: C,
     gitlink: G,

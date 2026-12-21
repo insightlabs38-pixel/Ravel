@@ -75,6 +75,22 @@ pub(super) enum BundleCommand {
         #[arg(long, value_parser = clap::value_parser!(u32).range(1..=131_072))]
         ref_budget: Option<u32>,
     },
+    /// Check a full named-ref archive's bytes and graph without materializing a repository.
+    CheckRefs {
+        input: PathBuf,
+        /// Bound decoded record bytes (default 2 GiB).
+        #[arg(long)]
+        byte_budget: Option<u64>,
+        /// Bound canonical ref rows (default 8,192).
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=131_072))]
+        ref_budget: Option<u32>,
+        /// Bound available typed records and graph work.
+        #[arg(long)]
+        object_budget: Option<usize>,
+        /// Bound retained record metadata, excluding the header and typed index.
+        #[arg(long)]
+        metadata_budget: Option<u64>,
+    },
     /// Restore an archive's repository identity, branch names and tags.
     RestoreRefs {
         input: PathBuf,
@@ -159,6 +175,36 @@ pub(super) fn run(cli: &crate::Cli, command: &BundleCommand) -> io::Result<()> {
                 out,
                 "Default: {}; active: {}.",
                 proof.default_branch, proof.active_branch
+            )
+        };
+    }
+    if let BundleCommand::CheckRefs {
+        input,
+        byte_budget,
+        ref_budget,
+        object_budget,
+        metadata_budget,
+    } = command
+    {
+        let proof = ravel::repository_archive::check_refs_streamed(
+            input,
+            archive_budget(*byte_budget, *ref_budget, *object_budget),
+            *metadata_budget,
+        )?;
+        let mut out = io::stdout().lock();
+        return if cli.json {
+            writeln!(
+                out,
+                "{}",
+                json!({"schema":1,"repository_archive_stream_check":proof})
+            )
+        } else {
+            writeln!(
+                out,
+                "{}: streamed {} verified objects across {} named refs. No restore rehearsed.",
+                proof.archive.repository,
+                proof.archive.objects,
+                proof.archive.refs.len()
             )
         };
     }
@@ -416,6 +462,7 @@ pub(super) fn run(cli: &crate::Cli, command: &BundleCommand) -> io::Result<()> {
         BundleCommand::WriteRefs { .. }
         | BundleCommand::RestoreRefs { .. }
         | BundleCommand::InspectRefs { .. }
+        | BundleCommand::CheckRefs { .. }
         | BundleCommand::VerifyRefs { .. } => unreachable!(),
         BundleCommand::Restore { input, into, .. } => ravel::bundle::restore(input, into)?,
         BundleCommand::Verify { input, scratch, .. } => {

@@ -38,6 +38,10 @@ paused. H12 and H33 supplement v2.2.
 
 ## Qualification and handoff
 
+- **Exact native archive preflight checkpoint `3ef9995`:** 795 passed,
+  zero failures, 97 dedicated ignores, both targeted reftable cases and
+  the unchanged 1 MiB stack. Full integrated proof included two offline
+  preview routes with an exact byte range.
 - **Exact resume checkpoint `7d249b4`:** 793 passed, zero failures,
   97 dedicated ignores, both targeted reftable tests, unchanged 1 MiB
   stack and integrated dogfoods. An initial observation timeout passed

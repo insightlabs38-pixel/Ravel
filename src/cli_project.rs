@@ -339,6 +339,17 @@ pub(super) enum ProjectCommand {
     },
     /// Inspect declared Project bundle refs, Snapshots and scope without a restore.
     InspectBundle { archive: PathBuf },
+    /// Check every object and exact Snapshot pin without creating recovery repositories.
+    CheckBundle {
+        archive: PathBuf,
+        #[arg(long)]
+        byte_budget: Option<u64>,
+        #[arg(long)]
+        object_budget: Option<usize>,
+        /// Bound retained record metadata per independent repository, excluding the header and typed index.
+        #[arg(long)]
+        metadata_budget: Option<u64>,
+    },
     /// Read an offline release manifest and estimate required budgets without opening its payloads.
     InspectReleaseArchive {
         archive: PathBuf,
@@ -816,6 +827,32 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
         drop(out);
         return crate::cli_rollout::run(cli, &at, command);
     }
+    if let ProjectCommand::CheckBundle {
+        archive,
+        byte_budget,
+        object_budget,
+        metadata_budget,
+    } = command
+    {
+        let proof = ravel::project_exchange::check_project_archive_streamed(
+            archive,
+            project_archive_admission(*byte_budget, *object_budget),
+            *metadata_budget,
+        )?;
+        return if cli.json {
+            writeln!(
+                out,
+                "{}",
+                json!({"schema":1,"project_archive_stream_check":proof})
+            )
+        } else {
+            writeln!(
+                out,
+                "{}: streamed {} verified objects across {} repositories. No restore rehearsed.",
+                proof.archive.project, proof.archive.objects, proof.archive.repositories
+            )
+        };
+    }
     if let ProjectCommand::InspectBundle { archive } = command {
         let proof = ravel::project_exchange::inspect_project_archive(archive)?;
         let mut out = io::stdout().lock();
@@ -1222,6 +1259,7 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
         | ProjectCommand::VerifyReleaseArchive { .. }
         | ProjectCommand::InspectReleaseArchive { .. }
         | ProjectCommand::InspectBundle { .. }
+        | ProjectCommand::CheckBundle { .. }
         | ProjectCommand::RestoreReleaseSource { .. }
         | ProjectCommand::ExportReleaseOutputs(ProjectExportReleaseOutputsArgs { .. })
         | ProjectCommand::PreviewReleaseArchive(ProjectPreviewReleaseArchiveArgs { .. })

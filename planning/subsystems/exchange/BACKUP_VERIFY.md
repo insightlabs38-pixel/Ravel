@@ -262,3 +262,35 @@ two independently packaged Ravel executables supplied 69.85 MB of source
 data. With both original repositories offline, both prefix reports
 matched the roots later verified in independent packed restores. This
 is an admission and discovery path, not a substitute for verification.
+
+## Check archive integrity without scratch storage
+
+`ravel bundle check-refs BACKUP` and `ravel project check-bundle BACKUP`
+check the full archive byte stream, exact typed object closure, named
+roots and, for Projects, every declared Commit-to-Tree pin. They use
+the ordinary object verifier and archive framing. Blob data is hashed
+as it arrives instead of being written to a provisional object pool.
+Project repository groups are checked one at a time.
+
+`--byte-budget` and `--object-budget` retain the ordinary archive
+admission. `--metadata-budget` bounds retained canonical record
+metadata and the small Gitlink shape index (default 256 MiB per
+repository), separately from the bounded header and typed object
+index. It is not a claim about total resident memory.
+
+A streamed check does not rehearse creation of a working repository
+or authenticate the sender. The receipt explicitly reports
+`restore_rehearsed: false`. For a final recovery drill use the
+existing `verify-refs`, `verify-bundle`, or `verify-bundle-refs`
+and the relevant packed or ordinary restore path. `inspect-refs`
+and `inspect-bundle` are faster metadata-only observations, not
+checks of the payload.
+
+The [paired checks](../../research/exchange/NATIVE_ARCHIVE_STREAM_CHECK.jsonl)
+matched independent packed rehearsals for 69.85 MB of executable inputs
+and a real Ravel history containing 11,601 objects. The binary fixture
+retained 248 bytes of record metadata per owner, excluding the header
+and typed indexes. The real history retained 13.32 MB of metadata.
+One local history run took 1.15 seconds streamed versus 9.95 seconds
+for the packed restore rehearsal; these are different operations,
+not interchangeable guarantees.
