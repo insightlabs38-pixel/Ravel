@@ -145,3 +145,14 @@ and the explanation for not shipping them. Treat an optional
 experimental profile as distinct from production support until it has
 appropriate correctness, interruption, memory, and interoperability
 evidence.
+
+Bounded parallel deep proofs retain no more than 2,048 pending Blob IDs
+in a wave, with a maximum of eight byte-verification workers. They still
+check every distinct body and return an error for the first failing body
+in traversal order. Three interleaved debug trials per arm gave median
+full-revision verification of 1,543 to 1,008 ms for packed Ravel and
+487 to 357 ms for loose ripgrep; whole-verification receipts were
+identical on both arms. The [record](../internal/development/planning/research/storage/BOUNDED_DEEP_PROOF.json)
+and [fixture](../../scripts/bounded-deep-proof-holdout.py) identify the
+exact histories and build hashes. These warm local results do not
+measure cold disks, network storage, or reduced verification coverage.

@@ -135,8 +135,9 @@ impl Repository {
         deep: bool,
         explicit: Option<usize>,
     ) -> io::Result<Verification> {
-        self.verify_marked(deep, graph_budget(explicit)?, None, |id| {
-            self.check_verified_blob(deep, id)
+        let budget = graph_budget(explicit)?;
+        verify_in_batches(self, deep, |check| {
+            self.verify_marked(deep, budget, None, check)
         })
     }
 
@@ -499,13 +500,81 @@ pub(crate) fn walk_with_object_budget(
     budget: usize,
     deep: bool,
 ) -> io::Result<VerifiedObjects> {
-    walk_with_blob_check_and_budget(
-        repo,
-        roots,
-        budget,
-        |_, _| Ok(()),
-        |id| repo.check_verified_blob(deep, id),
-    )
+    verify_in_batches(repo, deep, |check_blob| {
+        walk_with_blob_check_and_budget(repo, roots, budget, |_, _| Ok(()), check_blob)
+    })
+}
+
+fn verify_in_batches<T>(
+    repo: &Repository,
+    deep: bool,
+    verify: impl FnOnce(&mut dyn FnMut(ObjectId) -> io::Result<()>) -> io::Result<T>,
+) -> io::Result<T> {
+    const MAX_PENDING: usize = 2048;
+    if !deep || std::thread::available_parallelism().map_or(1, usize::from) <= 1 {
+        return verify(&mut |id| repo.check_verified_blob(deep, id));
+    }
+    // Retain at most one 64 KiB batch of distinct Blob identifiers.
+    // The walker remains authoritative for type, count, and budget.
+    let mut pending = Vec::new();
+    let result = verify(&mut |id| {
+        pending.push(id);
+        if pending.len() == MAX_PENDING {
+            let result = verify_blobs_parallel(repo.pool(), &pending);
+            pending.clear();
+            result?;
+        }
+        Ok(())
+    });
+    verify_blobs_parallel(repo.pool(), &pending)?;
+    result
+}
+
+/// Fully verify each listed Blob. The reported error is the one for the
+/// earliest listed Blob that fails, independent of thread scheduling.
+pub(crate) fn verify_blobs_parallel(
+    pool: &crate::pool::LoosePool,
+    blobs: &[ObjectId],
+) -> io::Result<()> {
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+    const SEQUENTIAL_BELOW: usize = 256;
+    let workers = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(8)
+        .min(blobs.len().div_ceil(SEQUENTIAL_BELOW).max(1));
+    if workers <= 1 {
+        return blobs.iter().try_for_each(|&id| pool.verify_blob(id));
+    }
+    let next = AtomicUsize::new(0);
+    let failed: Mutex<Option<(usize, io::Error)>> = Mutex::new(None);
+    let first_failure = AtomicUsize::new(usize::MAX);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    // Indices past a known failure cannot change the result.
+                    if index >= blobs.len() || index > first_failure.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if let Err(error) = pool.verify_blob(blobs[index]) {
+                        let mut slot = failed.lock().unwrap_or_else(|e| e.into_inner());
+                        if slot.as_ref().is_none_or(|(at, _)| index < *at) {
+                            *slot = Some((index, error));
+                            first_failure.fetch_min(index, Ordering::Relaxed);
+                        }
+                    }
+                }
+            });
+        }
+    });
+    match failed.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        Some((_, error)) => Err(error),
+        None => Ok(()),
+    }
 }
 
 pub(crate) fn walk_with_blob_check_and_budget(
@@ -1708,5 +1777,69 @@ mod pair_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod parallel_blob_tests {
+    use super::*;
+
+    fn object_file(root: &std::path::Path, id: ObjectId) -> std::path::PathBuf {
+        let hex = id.to_string();
+        let mut found = Vec::new();
+        let mut pending = vec![root.to_path_buf()];
+        while let Some(dir) = pending.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else if path.file_name().and_then(|n| n.to_str()) == Some(&hex[2..]) {
+                    found.push(path);
+                }
+            }
+        }
+        assert_eq!(found.len(), 1, "{hex}");
+        found.pop().unwrap()
+    }
+
+    #[test]
+    fn parallel_blob_proofs_report_the_earliest_listed_failure() {
+        let temp = tempfile::tempdir().unwrap();
+        let pool = crate::pool::LoosePool::open(temp.path()).unwrap();
+        let blobs: Vec<_> = (0..1200u32)
+            .map(|n| {
+                let body = format!("blob number {n}\n").repeat(1 + n as usize % 7);
+                pool.put_blob(body.as_bytes(), body.len() as u64).unwrap()
+            })
+            .collect();
+        verify_blobs_parallel(&pool, &blobs).unwrap();
+        // Same length, different bytes: only a full rehash can notice.
+        for &index in &[1100usize, 300] {
+            let path = object_file(temp.path(), blobs[index]);
+            let mut bytes = std::fs::read(&path).unwrap();
+            let last = bytes.len() - 2;
+            bytes[last] ^= 0x55;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            std::fs::write(&path, bytes).unwrap();
+        }
+        for _ in 0..8 {
+            let sequential = blobs
+                .iter()
+                .try_for_each(|&id| pool.verify_blob(id))
+                .unwrap_err()
+                .to_string();
+            let parallel = verify_blobs_parallel(&pool, &blobs)
+                .unwrap_err()
+                .to_string();
+            assert_eq!(parallel, sequential);
+        }
+        let mut reversed = blobs.clone();
+        reversed.reverse();
+        assert!(verify_blobs_parallel(&pool, &reversed).is_err());
+        verify_blobs_parallel(&pool, &blobs[..300]).unwrap();
     }
 }
