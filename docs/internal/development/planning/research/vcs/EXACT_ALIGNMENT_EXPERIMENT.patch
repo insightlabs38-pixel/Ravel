@@ -1,0 +1,238 @@
+diff --git a/src/merge.rs b/src/merge.rs
+--- a/src/merge.rs
++++ b/src/merge.rs
+@@ -2086,3 +2086,7 @@
+         );
+     }
+ }
++
++#[cfg(test)]
++#[path = "merge_alignment_study.rs"]
++mod alignment_study;
+diff --git a/src/merge_alignment_study.rs b/src/merge_alignment_study.rs
+new file mode 100644
+--- /dev/null
++++ b/src/merge_alignment_study.rs
+@@ -0,0 +1,222 @@
++//! Candidate only: recover disagreements caused by exactly interchangeable
++//! alignment of repeated lines. No existing clean result is replaced.
++use super::{Hunk, base_lines, merge_hunks, regions};
++use std::collections::BTreeSet;
++
++const STATES: usize = 24;
++const PAIRS: usize = 48;
++const STEP_BUDGET: usize = 512;
++
++pub(super) fn compare(base: &[u8], ours: &[u8], theirs: &[u8]) -> Option<Vec<u8>> {
++    if base.len().max(ours.len()).max(theirs.len()) > 256 << 10 {
++        return None;
++    }
++    let left = merge_hunks(base, ours)?;
++    let right = merge_hunks(base, theirs)?;
++    let lines = base_lines(base)?;
++    let mut step = STEP_BUDGET;
++    let left = valid_forms(&lines, &left, ours, &mut step)?;
++    let right = valid_forms(&lines, &right, theirs, &mut step)?;
++    if left.len().checked_mul(right.len())? > PAIRS {
++        return None;
++    }
++    let mut result: Option<Vec<u8>> = None;
++    let mut successful_forms = 0;
++    for a in &left {
++        for b in &right {
++            if let Some(test) = merge_with(&lines, a.clone(), b.clone()) {
++                if merge_with(&lines, b.clone(), a.clone()).as_ref() != Some(&test)
++                    || result.as_ref().is_some_and(|other| other != &test)
++                {
++                    return None;
++                }
++                result = Some(test);
++                successful_forms += 1;
++            }
++        }
++    }
++    (successful_forms > 0).then_some(result).flatten()
++}
++
++fn valid_forms(
++    base: &[&str],
++    steps: &[Hunk],
++    target: &[u8],
++    work: &mut usize,
++) -> Option<Vec<Vec<Hunk>>> {
++    let mut alternatives = vec![Vec::<Hunk>::new()];
++    for (i, primary) in steps.iter().enumerate() {
++        let before = i.checked_sub(1).map(|j| steps[j].end).unwrap_or(0);
++        let after = steps.get(i + 1).map(|h| h.start).unwrap_or(base.len());
++        let mut choices = vec![primary.clone()];
++        let mut h = primary.clone();
++        while h.start > before {
++            let next = rotate_left(base, &h)?;
++            let Some(next) = next else { break };
++            *work = work.checked_sub(1)?;
++            choices.push(next.clone());
++            h = next;
++            if choices.len() > STATES {
++                return None;
++            }
++        }
++        h = primary.clone();
++        while h.end < after {
++            let next = rotate_right(base, &h)?;
++            let Some(next) = next else { break };
++            *work = work.checked_sub(1)?;
++            choices.push(next.clone());
++            h = next;
++            if choices.len() > STATES {
++                return None;
++            }
++        }
++        let mut selected = Vec::new();
++        for prev in alternatives {
++            for step in &choices {
++                if prev.last().is_some_and(|prior| prior.end >= step.start) {
++                    continue;
++                }
++                let mut path = prev.clone();
++                path.push(step.clone());
++                selected.push(path);
++                if selected.len() > STATES {
++                    return None;
++                }
++            }
++        }
++        alternatives = selected;
++    }
++    let mut seen = BTreeSet::new();
++    alternatives.retain(|a| {
++        seen.insert(
++            a.iter()
++                .map(|h| (h.start, h.end, h.replacement.clone()))
++                .collect::<Vec<_>>(),
++        ) && apply(base, a).as_deref() == Some(target)
++    });
++    (!alternatives.is_empty()).then_some(alternatives)
++}
++
++// Left shift: the byte sequence before this base span must match the
++// last line the shifted replacement would no longer emit in that position.
++fn rotate_left(lines: &[&str], h: &Hunk) -> Option<Option<Hunk>> {
++    let old_left = *lines.get(h.start.checked_sub(1)?)?;
++    let old_right = *lines.get(h.end.checked_sub(1)?)?;
++    let replaced_right = h.replacement.last().map(String::as_str).unwrap_or(old_left);
++    if replaced_right != old_right {
++        return Some(None);
++    }
++    let mut replacement = h.replacement.clone();
++    if !replacement.is_empty() {
++        replacement.pop();
++        replacement.insert(0, old_left.to_owned());
++    }
++    Some(Some(Hunk {
++        start: h.start - 1,
++        end: h.end - 1,
++        replacement,
++    }))
++}
++
++// Right shift: symmetric exact translation of the same single-side bytes.
++fn rotate_right(lines: &[&str], h: &Hunk) -> Option<Option<Hunk>> {
++    let old_left = *lines.get(h.start)?;
++    let old_right = *lines.get(h.end)?;
++    let replaced_left = h
++        .replacement
++        .first()
++        .map(String::as_str)
++        .unwrap_or(old_right);
++    if replaced_left != old_left {
++        return Some(None);
++    }
++    let mut replacement = h.replacement.clone();
++    if !replacement.is_empty() {
++        replacement.remove(0);
++        replacement.push(old_right.to_owned());
++    }
++    Some(Some(Hunk {
++        start: h.start + 1,
++        end: h.end + 1,
++        replacement,
++    }))
++}
++
++fn apply(base: &[&str], side: &[Hunk]) -> Option<Vec<u8>> {
++    let mut bytes = Vec::new();
++    let mut at = 0;
++    for h in side {
++        for line in base.get(at..h.start)? {
++            bytes.extend_from_slice(line.as_bytes());
++        }
++        for line in &h.replacement {
++            bytes.extend_from_slice(line.as_bytes());
++        }
++        at = h.end;
++    }
++    for line in base.get(at..)? {
++        bytes.extend_from_slice(line.as_bytes());
++    }
++    Some(bytes)
++}
++
++fn merge_with(base: &[&str], left: Vec<Hunk>, right: Vec<Hunk>) -> Option<Vec<u8>> {
++    let mut bytes = Vec::new();
++    let mut at = 0;
++    for region in regions(base, left, right)? {
++        let combined = match (region.ours, region.theirs) {
++            (Some(a), Some(b)) if a != b => return None,
++            (Some(a), _) | (None, Some(a)) => a,
++            (None, None) => return None,
++        };
++        for line in base.get(at..region.start)? {
++            bytes.extend_from_slice(line.as_bytes());
++        }
++        for line in combined {
++            bytes.extend_from_slice(line.as_bytes());
++        }
++        at = region.end;
++    }
++    for line in base.get(at..)? {
++        bytes.extend_from_slice(line.as_bytes());
++    }
++    Some(bytes)
++}
++
++#[test]
++#[ignore = "requires independently acquired offline file triple corpus"]
++fn read_only_merge_alignment_census() {
++    let root = std::path::PathBuf::from(std::env::var_os("RAVEL_MERGE_TRIPLES").unwrap());
++    let output = std::path::PathBuf::from(std::env::var_os("RAVEL_MERGE_OUTPUT").unwrap());
++    std::fs::create_dir(&output).unwrap();
++    let index: serde_json::Value =
++        serde_json::from_slice(&std::fs::read(root.join("census.json")).unwrap()).unwrap();
++    let mut report = Vec::new();
++    for row in index["cases"].as_array().unwrap() {
++        let id = row["case"].as_str().unwrap();
++        let read = |name| std::fs::read(root.join(id).join(name)).unwrap();
++        let (base, ours, theirs) = (read("base"), read("ours"), read("theirs"));
++        let incumbent = super::combine_text(&base, &ours, &theirs);
++        let improved = incumbent
++            .is_none()
++            .then(|| compare(&base, &ours, &theirs))
++            .flatten();
++        if let Some(ref output_bytes) = incumbent {
++            std::fs::write(output.join(format!("{id}-baseline")), output_bytes).unwrap();
++        }
++        if let Some(ref output_bytes) = improved {
++            assert_eq!(
++                compare(&base, &theirs, &ours).as_deref(),
++                Some(output_bytes.as_slice())
++            );
++            std::fs::write(output.join(format!("{id}-candidate")), output_bytes).unwrap();
++        }
++        report.push(serde_json::json!({"case": id, "baseline_clean": incumbent.is_some(), "candidate_gained": improved.is_some()}));
++    }
++    std::fs::write(
++        output.join("outcomes.json"),
++        serde_json::to_vec(&report).unwrap(),
++    )
++    .unwrap();
++}

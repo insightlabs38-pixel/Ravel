@@ -6,6 +6,12 @@ Keep storage representation research separate from logical identity. Compare imm
 
 ## Deferred engineering decisions
 
+- **Alternate exact text alignment (held).** On 320 independent real
+  file triples, seven newly clean candidates matched neither Git alignment
+  exactly. A smaller conflict count is not a correctness claim. Test
+  separately proven structural anchors instead of enabling transport-
+  independent text heuristics. [Replayable result](../research/vcs/EXACT_ALIGNMENT_HOLD.md).
+
 - **Offsite family-framed archive projection.** The local explicit profile
   reconstructs exact native bytes and verifies selected files by typed ID.
   Preserve the ordinary compact format. A remote version must validate
