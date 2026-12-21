@@ -135,6 +135,9 @@ enum LocalCommand {
         /// Also stage missing tracked files within the named directory scopes.
         #[arg(long, requires = "recursive")]
         include_deletions: bool,
+        /// Stage named portable symbolic links without following their targets (Linux and macOS).
+        #[arg(long, conflicts_with = "recursive")]
+        safe_links: bool,
         /// Maximum directory entries visited by recursive staging (default: 262144).
         #[arg(long, requires = "recursive")]
         discovery_entries: Option<u64>,
@@ -1190,6 +1193,7 @@ fn main() -> ExitCode {
             paths,
             recursive,
             include_deletions,
+            safe_links,
             discovery_entries,
             discovery_path_bytes,
         }) => {
@@ -1200,7 +1204,14 @@ fn main() -> ExitCode {
             if let Some(limit) = discovery_path_bytes {
                 budget.max_path_bytes = *limit;
             }
-            add(&cli, paths, *recursive, *include_deletions, budget)
+            add(
+                &cli,
+                paths,
+                *recursive,
+                *include_deletions,
+                *safe_links,
+                budget,
+            )
         }
         Command::Local(LocalCommand::Rm { cached, paths }) => rm(&cli, *cached, paths.clone()),
         Command::Local(LocalCommand::Unstage { paths }) => unstage(&cli, paths.clone()),
@@ -1799,6 +1810,7 @@ fn add(
     paths: &[String],
     recursive: bool,
     include_deletions: bool,
+    safe_links: bool,
     budget: ravel::index::RecursiveBudget,
 ) -> io::Result<()> {
     use ravel::index::RecursiveAdd;
@@ -1817,6 +1829,8 @@ fn add(
         };
         let result = repository.stage_recursive_budgeted(scope, include_deletions, budget)?;
         (result.entries, result.removed)
+    } else if safe_links {
+        (repository.stage_files_and_links(parse()?)?, Vec::new())
     } else {
         (repository.stage_files(parse()?)?, Vec::new())
     };

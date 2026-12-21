@@ -261,3 +261,149 @@ fn native_links_are_exact_commits_without_touching_the_active_index_or_checkout(
         }
     }
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn explicit_link_index_validates_only_frozen_native_targets_and_migrates_once() {
+    use std::os::unix::fs::symlink;
+    let tmp = tempfile::tempdir().unwrap();
+    let at = tmp.path();
+    accepted(ravel(at, &["init"]));
+    let state = at.join(".ravel/state.sqlite");
+    let version = || {
+        let db = rusqlite::Connection::open(&state).unwrap();
+        db.query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))
+            .unwrap()
+    };
+    fs::create_dir_all(at.join("docs/examples")).unwrap();
+    fs::write(at.join("docs/examples/guide"), "ordinary pinned content").unwrap();
+    fs::write(at.join("before"), "preexisting staged entry").unwrap();
+    accepted(ravel(at, &["add", "before"]));
+    let prior = version();
+    assert!(prior < 20);
+
+    symlink("examples", at.join("docs/current")).unwrap();
+    symlink("docs/examples", at.join("alias-parent")).unwrap();
+    symlink("../escape", at.join("outside")).unwrap();
+    fs::write(at.join("not-staged"), "do not publish this entry").unwrap();
+    assert!(!ravel(at, &["add", "docs/current"]).status.success());
+    assert!(
+        !ravel(at, &["add", "--safe-links", "alias-parent/guide"])
+            .status
+            .success()
+    );
+    assert!(
+        !ravel(at, &["add", "--safe-links", "--recursive", "."])
+            .status
+            .success()
+    );
+    assert!(
+        !ravel(at, &["add", "--safe-links", "not-staged", "outside"])
+            .status
+            .success()
+    );
+    assert_eq!(version(), prior);
+
+    let database = rusqlite::Connection::open(&state).unwrap();
+    database
+        .execute_batch(
+            "CREATE TRIGGER reject_index_advance BEFORE UPDATE ON index_clock
+         BEGIN SELECT RAISE(ABORT, 'test rollback after staging'); END;",
+        )
+        .unwrap();
+    assert!(
+        !ravel(at, &["add", "--safe-links", "docs/current"])
+            .status
+            .success()
+    );
+    assert_eq!(version(), prior);
+    database
+        .execute_batch("DROP TRIGGER reject_index_advance;")
+        .unwrap();
+    drop(database);
+
+    let links = accepted(ravel(
+        at,
+        &["add", "--safe-links", "docs/examples/guide", "docs/current"],
+    ));
+    assert_eq!(links["staged"].as_array().unwrap().len(), 2);
+    assert_eq!(version(), 20);
+    let native = Repository::open(at).unwrap();
+    let before = native.staged_entries().unwrap();
+    assert_eq!(before.len(), 3);
+    assert_eq!(before[1].path.as_str(), "docs/current");
+    assert_eq!(before[1].mode, ravel::format::Mode::Symlink);
+    assert_eq!(before[1].id, ravel::object::blob_id(b"examples"));
+
+    let commit = |message| {
+        ravel(
+            at,
+            &[
+                "commit",
+                "-m",
+                message,
+                "--author-name",
+                "Fixture",
+                "--author-email",
+                "fixture@example.test",
+            ],
+        )
+    };
+    // A changed working target and untracked descendant are not part of the
+    // prospective Tree. Commit exactly the staged link and regular target.
+    fs::remove_file(at.join("docs/current")).unwrap();
+    symlink("missing", at.join("docs/current")).unwrap();
+    accepted(commit("Commit the staged directory target"));
+    assert!(native.staged_entries().unwrap().is_empty());
+    let branch = "main".parse().unwrap();
+    let tip = native.read_branch(&branch).unwrap();
+    assert!(tip.is_some());
+    let fresh = tmp.path().join("fresh");
+    accepted(ravel(
+        at,
+        &[
+            "materialize",
+            "main",
+            "--safe-links",
+            "--into",
+            fresh.to_str().unwrap(),
+        ],
+    ));
+    assert_eq!(
+        fs::read_link(fresh.join("docs/current")).unwrap(),
+        Path::new("examples")
+    );
+    assert_eq!(
+        fs::read(fresh.join("docs/current/guide")).unwrap(),
+        b"ordinary pinned content"
+    );
+    assert!(!fresh.join("not-staged").exists());
+    assert_eq!(
+        fs::read_link(at.join("docs/current")).unwrap(),
+        Path::new("missing")
+    );
+
+    accepted(ravel(at, &["add", "--safe-links", "docs/current"]));
+    let failed = commit("Refuse a dangling staged link");
+    assert!(!failed.status.success());
+    assert!(
+        String::from_utf8_lossy(&failed.stderr).contains("does not exist in the destination tree")
+    );
+    assert_eq!(native.read_branch(&branch).unwrap(), tip);
+    assert_eq!(native.staged_entries().unwrap().len(), 1);
+    accepted(ravel(at, &["unstage", "docs/current"]));
+    assert!(native.staged_entries().unwrap().is_empty());
+    assert_eq!(version(), 20);
+
+    fs::remove_file(at.join("docs/current")).unwrap();
+    symlink("../before", at.join("docs/current")).unwrap();
+    accepted(ravel(at, &["add", "--safe-links", "docs/current"]));
+    accepted(commit(
+        "Retarget to an ordinary file in the parent directory",
+    ));
+    accepted(ravel(at, &["verify", "--deep"]));
+    assert_eq!(
+        fs::read(at.join("docs/current")).unwrap(),
+        b"preexisting staged entry"
+    );
+}

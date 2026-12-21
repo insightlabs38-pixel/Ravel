@@ -1,0 +1,16 @@
+{
+  "exact_git_fsck": "pass",
+  "git_parent_tip": "3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f",
+  "git_source": "ripgrep",
+  "native_commit_receipt": {
+    "commit": "a5a95ccce5fd95aded73e377b7c05c3153e83b0cf2e024c5ca603ca4aeb4be93",
+    "schema": 1
+  },
+  "new_link_git_mode": "120000",
+  "older_binary_refused_before_index_access": true,
+  "ordinary_existing_link_unchanged": true,
+  "original_grouped_catalog_preserved": true,
+  "prior_native_schema": 18,
+  "removed_required_catalog_did_not_admit_loose_fallback": true,
+  "typed_index_schema": 20
+}

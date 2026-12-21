@@ -13,7 +13,8 @@ use uuid::Uuid;
 const READY: &[u8] = b"RAVEL-REPOSITORY 1\n";
 pub(crate) const GROUPED_METADATA_SCHEMA: u32 = 18;
 pub(crate) const GROUPED_METADATA_CATALOG_SCHEMA: u32 = 19;
-pub(crate) const MAX_REPOSITORY_SCHEMA: u32 = GROUPED_METADATA_CATALOG_SCHEMA;
+pub(crate) const TYPED_INDEX_SCHEMA: u32 = 20;
+pub(crate) const MAX_REPOSITORY_SCHEMA: u32 = TYPED_INDEX_SCHEMA;
 const DB: &str = "state.sqlite";
 const LOCK: &str = "init.lock";
 const DEFAULT_BRANCH: &str = "main";
@@ -361,7 +362,30 @@ impl Repository {
         if !matches!(version, 1..=MAX_REPOSITORY_SCHEMA) {
             return invalid("unknown SQLite repository schema version");
         }
-        if version == GROUPED_METADATA_SCHEMA {
+        // The index feature floor must not erase the physical metadata
+        // decoder required by earlier repositories. Record it explicitly so
+        // loss of a catalog can never turn a packed repo into a loose one.
+        let (single_group, grouped_catalog) = if version == TYPED_INDEX_SCHEMA {
+            let layout: u8 = connection
+                .query_row(
+                    "SELECT metadata_layout FROM typed_index_storage WHERE singleton=1",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(sql_error)?;
+            match layout {
+                0 => (false, false),
+                1 => (true, false),
+                2 => (false, true),
+                _ => return invalid("unknown metadata layout for typed index"),
+            }
+        } else {
+            (
+                version == GROUPED_METADATA_SCHEMA,
+                version == GROUPED_METADATA_CATALOG_SCHEMA,
+            )
+        };
+        if single_group {
             if shared.is_some() {
                 return invalid("grouped metadata requires a private repository pool");
             }
@@ -379,7 +403,7 @@ impl Repository {
                 .map_err(sql_error)?;
             pool.attach_declared_metadata_group(storage)?;
         }
-        if version == GROUPED_METADATA_CATALOG_SCHEMA {
+        if grouped_catalog {
             if shared.is_some() {
                 return invalid("grouped metadata requires a private repository pool");
             }

@@ -122,7 +122,23 @@ impl Repository {
             .map(|id| load_commit(self, id))
             .transpose()?
             .map(|c| c.root);
+        let linked: Vec<_> = entries
+            .iter()
+            .filter(|entry| entry.mode == Mode::Symlink)
+            .map(|entry| (entry.path.clone(), entry.id))
+            .collect();
         let root = self.edit_tree(base, entries, removed)?;
+        if !linked.is_empty() {
+            let mut path_budget = crate::status::MAX_PATHS;
+            let destination = self.tree_files_from_root(root, &mut path_budget)?;
+            for (path, id) in linked {
+                if destination.get(&path) != Some(&(Mode::Symlink, id)) {
+                    return invalid("staged symbolic link lost its exact Tree entry");
+                }
+                let target = crate::checkout::links::link_target(self, id)?;
+                crate::checkout::links::validate(path.as_str(), &target, &destination)?;
+            }
+        }
         if Some(root) == base {
             return invalid("the staged tree matches the current commit");
         }

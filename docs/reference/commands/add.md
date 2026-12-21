@@ -21,6 +21,8 @@ Options:
           Also stage missing tracked files within the named directory scopes
       --json
           Emit versioned JSON instead of human-readable output
+      --safe-links
+          Stage named portable symbolic links without following their targets (Linux and macOS)
       --discovery-entries <DISCOVERY_ENTRIES>
           Maximum directory entries visited by recursive staging (default: 262144)
       --discovery-path-bytes <DISCOVERY_PATH_BYTES>

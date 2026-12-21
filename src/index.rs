@@ -238,6 +238,38 @@ impl Repository {
         self.publish_stage(entries, &[], &active, None)
     }
 
+    /// Stage named ordinary files and bounded literal symlinks as one index
+    /// update. Publication checks each new link against the exact planned Tree.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn stage_files_and_links(&self, paths: Vec<RepoPath>) -> io::Result<Vec<StagedEntry>> {
+        let _worktree = self.lock_worktree(false)?;
+        let mut db = database(&self.info().root.join(".ravel"), false)?;
+        let old = db.transaction().map_err(sql_error)?;
+        crate::journal::ensure_idle(&old)?;
+        let active = active_branch(&old)?;
+        let base = read_branch(&old, &active)?;
+        let generation = existing_generation(&old)?;
+        old.commit().map_err(sql_error)?;
+        let root = Dir::open_ambient_dir(&self.info().root, ambient_authority())?;
+        let paths: BTreeSet<_> = paths.into_iter().collect();
+        if paths.is_empty() {
+            return invalid("at least one explicit file or link is required");
+        }
+        let entries = paths
+            .into_iter()
+            .map(|path| capture_file_or_link(&root, self.pool(), path))
+            .collect::<io::Result<Vec<_>>>()?;
+        self.publish_stage(entries, &[], &active, Some((base, generation)))
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    pub fn stage_files_and_links(&self, _paths: Vec<RepoPath>) -> io::Result<Vec<StagedEntry>> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "staging working symbolic links requires Linux or macOS",
+        ))
+    }
+
     /// Discover ordinary files under explicit roots without implicitly staging
     /// deletions or consuming an ignored untracked path.
     pub fn stage_recursive(&self, scope: RecursiveAdd) -> io::Result<Vec<StagedEntry>> {
@@ -430,6 +462,9 @@ impl Repository {
         }
         crate::journal::ensure_idle(&txn)?;
         migrate(&txn)?;
+        if entries.iter().any(|entry| entry.mode == Mode::Symlink) {
+            migrate_typed_links(&txn)?;
+        }
         #[cfg(windows)]
         let entries = self.windows_index_projection(&txn, active, entries)?;
         let mut changed = 0;
@@ -635,6 +670,38 @@ pub(crate) fn migrate(txn: &Transaction<'_>) -> io::Result<()> {
     Ok(())
 }
 
+fn migrate_typed_links(tx: &Transaction<'_>) -> io::Result<()> {
+    let schema = version(tx)?;
+    if schema < crate::repository::TYPED_INDEX_SCHEMA {
+        // Older repositories initialize these features lazily. Advancing
+        // the format floor must not skip any of the prerequisite tables.
+        crate::rebase::ensure_schema(tx)?;
+        tx.execute_batch(
+            "CREATE TABLE typed_index_storage(
+                singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                metadata_layout INTEGER NOT NULL CHECK(metadata_layout IN (0,1,2))
+             ) STRICT;
+             ALTER TABLE staged RENAME TO staged_before_links;
+             CREATE TABLE staged (
+                path TEXT PRIMARY KEY, mode INTEGER NOT NULL CHECK(mode IN (1,2,4)),
+                object_id BLOB NOT NULL CHECK(length(object_id)=32)
+             ) WITHOUT ROWID, STRICT;
+             INSERT INTO staged(path,mode,object_id) SELECT path,mode,object_id FROM staged_before_links;
+             DROP TABLE staged_before_links;",
+        ).map_err(sql_error)?;
+        let layout = match schema {
+            crate::repository::GROUPED_METADATA_SCHEMA => 1,
+            crate::repository::GROUPED_METADATA_CATALOG_SCHEMA => 2,
+            _ => 0,
+        };
+        tx.execute("INSERT INTO typed_index_storage VALUES(1,?1)", [layout])
+            .map_err(sql_error)?;
+        tx.pragma_update(None, "user_version", crate::repository::TYPED_INDEX_SCHEMA)
+            .map_err(sql_error)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn existing_generation(c: &Connection) -> io::Result<i64> {
     match version(c)? {
         1 => Ok(0),
@@ -808,14 +875,54 @@ pub(crate) fn capture_file_from(
     })
 }
 
-fn open_stage_file(root: &Dir, path: &RepoPath) -> io::Result<File> {
-    let (parent, name) = match path.as_str().rsplit_once('/') {
-        Some((parent, name)) => (
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn capture_file_or_link(
+    root: &Dir,
+    pool: &crate::pool::LoosePool,
+    path: RepoPath,
+) -> io::Result<StagedEntry> {
+    let (parent, leaf) = stage_parent(root, &path)?;
+    let before = parent.symlink_metadata(leaf)?;
+    if !before.is_symlink() {
+        return capture_file_from(root, pool, path);
+    }
+    let contents = crate::native_link::observe_worktree_target(&parent, Path::new(leaf), &before)?;
+    if contents.is_empty() || contents.len() as u64 > crate::materialize::MAX_LINK_TARGET {
+        return invalid("symbolic link target is empty or exceeds 4096 bytes");
+    }
+    let target = std::str::from_utf8(&contents).map_err(io::Error::other)?;
+    crate::checkout::links::validate_spelling(path.as_str(), target)?;
+    // Re-resolve without following ancestors: a link moved together with its
+    // former parent must not be confused with the current path.
+    let (final_parent, final_leaf) = stage_parent(root, &path)?;
+    let current =
+        crate::native_link::observe_worktree_target(&final_parent, Path::new(final_leaf), &before)?;
+    if current != contents {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "symbolic link changed during staging",
+        ));
+    }
+    let id = pool.put_blob(contents.as_slice(), contents.len() as u64)?;
+    Ok(StagedEntry {
+        path,
+        mode: Mode::Symlink,
+        id,
+    })
+}
+
+fn stage_parent<'a>(root: &Dir, path: &'a RepoPath) -> io::Result<(Dir, &'a str)> {
+    match path.as_str().rsplit_once('/') {
+        Some((parent, name)) => Ok((
             crate::restore::open_parent(root.try_clone()?, parent)?,
             name,
-        ),
-        None => (root.try_clone()?, path.as_str()),
-    };
+        )),
+        None => Ok((root.try_clone()?, path.as_str())),
+    }
+}
+
+fn open_stage_file(root: &Dir, path: &RepoPath) -> io::Result<File> {
+    let (parent, name) = stage_parent(root, path)?;
     let mut options = OpenOptions::new();
     options.read(true).follow(FollowSymlinks::No);
     #[cfg(unix)]
@@ -827,7 +934,7 @@ fn open_stage_file(root: &Dir, path: &RepoPath) -> io::Result<File> {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 format!(
-                    "{} is a symbolic link; the index stages ordinary files only, and links change through switch, merge and Git import ({error})",
+                    "{} is a symbolic link; use add --safe-links with explicit paths on Linux or macOS ({error})",
                     path.as_str()
                 ),
             ));

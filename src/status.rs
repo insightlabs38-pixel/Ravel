@@ -20,7 +20,7 @@ use std::{
     path::Path,
 };
 
-const MAX_PATHS: usize = 1_000_000;
+pub(crate) const MAX_PATHS: usize = 1_000_000;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]

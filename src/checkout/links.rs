@@ -82,6 +82,33 @@ pub(crate) fn validate_planned_links(
     Ok(())
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn validate_spelling(path: &str, text: &str) -> io::Result<()> {
+    if text.starts_with('/') {
+        return Err(refuse(path, "the target is absolute"));
+    }
+    let mut depth = path.matches('/').count();
+    for part in text.split('/') {
+        match part {
+            "." => (),
+            ".." => {
+                depth = depth
+                    .checked_sub(1)
+                    .ok_or_else(|| refuse(path, "the target leaves the repository"))?
+            }
+            name => {
+                name.parse::<RepoPath>()
+                    .map_err(|_| refuse(path, "the target is not a portable relative path"))?;
+                depth += 1;
+            }
+        }
+    }
+    if depth == 0 {
+        return Err(refuse(path, "the target is the repository root"));
+    }
+    Ok(())
+}
+
 pub(crate) fn validate(path: &str, text: &str, destination: &Files) -> io::Result<()> {
     if text.starts_with('/') {
         return Err(refuse(path, "the target is absolute"));
