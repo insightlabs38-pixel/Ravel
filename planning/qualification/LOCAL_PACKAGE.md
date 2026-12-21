@@ -582,3 +582,20 @@ The package driver refuses a linked cache lease before building. The
 separate RustFS fixture verifies usable extraction space and the exact
 expanded size before executing a pinned download; a short extraction
 refuses instead of launching an incomplete binary.
+
+## Static Linux checkpoint: e3ade72
+
+Exact source `e3ade724d95e1850582ac795d8c4bd87a3e89c5c295edbe08fa0a1dc2601c09e`
+passed the combined native gate (798 passed, zero failures, 97 dedicated
+ignores), both explicit reftable cases, the unchanged 1 MiB main stack,
+and protected two-owner dogfoods.
+
+The private Linux x86-64 full archive is **12,856,381 bytes**, SHA-256
+`3e2dceca4285a96548fcdb0e94b81d7036cdda32f886012d6d673c2384c8080b`.
+Its extracted binary identified that exact revision and four compiled
+options: backend, S3, signing and Linux restricted-static. ELF inspection
+found neither a program interpreter nor needed dynamic libraries. The
+fresh installation passed the portable demo, independent 1 MiB gate,
+and exact compact archive path recovery on the pinned Ravel/QOI histories.
+It is a private test build, not a provider installation, earlier video
+candidate, tag or release.
