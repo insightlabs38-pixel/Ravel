@@ -1,0 +1,45 @@
+{
+  "holdout": {
+    "artifact": "28db92cfad56c6d1a938d4c81ee61ad9349c45460f11465b4f700351bfa8c561",
+    "backup": "1c7ac92645b8259c2e588756fa48e7edadd4c072595d74b4341f18c412035691",
+    "bytes": 148593628,
+    "exact_archive_and_runtime_projection": true,
+    "exact_budget_and_retry": true,
+    "independently_previewable": true,
+    "matches_both_occurrences": true,
+    "native_sha256": "091aec58eba1770e921887825c16f4a8b988309cf297a87d703f0a2f1a2dc977",
+    "original_run_refused": true,
+    "payload_bytes": 74296820,
+    "project_receiver": true,
+    "projected_bytes": 12,
+    "remote_direct_projection": {
+      "backup": "1c7ac92645b8259c2e588756fa48e7edadd4c072595d74b4341f18c412035691",
+      "charged_manifest_and_part_bytes": 15577493,
+      "descriptor_bytes": 1413,
+      "full_archive_transfer_bytes": 74297749,
+      "part_bytes": 15576794,
+      "part_requests": 2,
+      "projection": {
+        "artifact": {
+          "entries": [
+            {
+              "blob": "035c846ded2a777b770655edcf39db8a60d5eb2358d5f6103acdf9f0664157ed",
+              "bytes": 12,
+              "mode": 1,
+              "path": "index.html"
+            }
+          ],
+          "id": "ddd1f4e9d4d09ace0cb4d04a0422fd460edad8974bd8701ba93b817493346c6a"
+        },
+        "original_id": "28db92cfad56c6d1a938d4c81ee61ad9349c45460f11465b4f700351bfa8c561",
+        "selected_logical_bytes": 12,
+        "selected_unique_blob_bytes": 12
+      },
+      "whole_pack_verified": false
+    },
+    "rustfs_archive": true,
+    "sender_and_archive_offline": true
+  },
+  "one_byte_below_selected_transfer_refused": true,
+  "provider": "RustFS 1.1.0 loopback"
+}

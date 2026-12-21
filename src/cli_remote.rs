@@ -791,6 +791,28 @@ struct S3PinBackupInspectArgs {
     admission: S3PinBackupAdmission,
 }
 
+#[cfg(feature = "s3")]
+#[derive(clap::Args)]
+struct S3PinBackupProjectArgs {
+    /// Exact independently recorded backup identity.
+    id: ObjectId,
+    #[arg(long)]
+    pin: BranchName,
+    #[arg(long)]
+    expect_artifact: ObjectId,
+    #[arg(long)]
+    into: PathBuf,
+    /// Select exact relative file paths (repeatable).
+    #[arg(long = "select", required = true)]
+    files: Vec<ravel::path::RepoPath>,
+    /// Maximum logical bytes of selected output files.
+    #[arg(long)]
+    artifact_budget: Option<u64>,
+    /// Maximum manifest plus verified part bytes read, not the whole pack size.
+    #[arg(long)]
+    transfer_byte_budget: Option<u64>,
+}
+
 // Keep large release and range builders off the nested S3 command frame.
 #[cfg(feature = "s3")]
 #[derive(clap::Args)]
@@ -956,6 +978,8 @@ enum S3Command {
     PinBackupPush(S3PinBackupPushArgs),
     /// Recover an exact portable artifact backup into a new directory.
     PinBackupFetch(S3PinBackupFetchArgs),
+    /// Recover exact selected files without downloading a complete artifact backup.
+    PinBackupProject(S3PinBackupProjectArgs),
     /// Inspect one exact backup manifest and budget requirements without requesting any parts.
     PinBackupInspect(S3PinBackupInspectArgs),
     /// Publish an immutable verified static release archive.
@@ -1379,6 +1403,12 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
             } else {
                 json!({"schema":1,"artifact_pin_backup":archive})
             }
+        }
+        S3Command::PinBackupProject(args) => {
+            json!({"schema":1,"pin_backup_projection":remote.project_pin_backup(
+                args.id, &args.pin, args.expect_artifact, &args.files, &args.into,
+                (args.artifact_budget, args.transfer_byte_budget),
+            )?})
         }
         S3Command::PinBackupInspect(args) => {
             json!({"schema":1,"pin_backup_admission":remote.inspect_pin_backup(

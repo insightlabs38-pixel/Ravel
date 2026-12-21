@@ -67,6 +67,8 @@ with tempfile.TemporaryDirectory(prefix="ravel-pin-import-") as tmp:
     backup = cli(sender, "pipeline", "backup-artifact-pins", "--pin", "historical-build",
                  "--into", archive)["artifact_pin_backup"]
     sender.rename(root / "source-offline")
+    index_size = next(e["bytes"] for e in artifact["entries"] if e["path"] == "index.html")
+    remote_direct = None
     if rustfs:
         address = os.environ["RAVEL_S3_TEST_ENDPOINT"]
         endpoint = urlsplit(address)
@@ -76,7 +78,26 @@ with tempfile.TemporaryDirectory(prefix="ravel-pin-import-") as tmp:
                   os.environ["RAVEL_S3_TEST_BUCKET"], "--prefix", "content-pin-" + uuid.uuid4().hex)
         cli(root, *remote, "init")
         cli(root, *remote, "pin-backup-push", archive, "--expect", backup["backup"])
+        manifest_bytes = (archive / "pins.json").stat().st_size
         archive.rename(root / "original-backup-offline")
+        inspect = cli(root, *remote, "pin-backup-inspect", backup["backup"])["pin_backup_admission"]
+        remotely = root / "provider-index"
+        options = (*remote, "pin-backup-project", backup["backup"], "--pin", "historical-build",
+                   "--select", "index.html", "--expect-artifact", artifact["id"],
+                   "--artifact-budget", str(index_size))
+        transfer_limit = min(inspect["encoded_transfer_bytes"] - 1, 24 << 20)
+        remote_direct = cli(root, *options, "--into", remotely, "--transfer-byte-budget",
+                            str(transfer_limit))["pin_backup_projection"]
+        assert not remote_direct["whole_pack_verified"]
+        assert remote_direct["projection"]["selected_logical_bytes"] == index_size
+        assert remote_direct["part_bytes"] + manifest_bytes <= transfer_limit
+        assert remote_direct["part_bytes"] < inspect["encoded_transfer_bytes"]
+        remote_direct["full_archive_transfer_bytes"] = inspect["encoded_transfer_bytes"]
+        remote_direct["charged_manifest_and_part_bytes"] = remote_direct["part_bytes"] + manifest_bytes
+        refused = root / "insufficient-transfer"
+        denied = raw(root, *options, "--into", refused, "--transfer-byte-budget",
+                     str(remote_direct["charged_manifest_and_part_bytes"] - 1))
+        assert denied.returncode and not refused.exists()
         cli(root, *remote, "pin-backup-fetch", backup["backup"], "--into", archive)
     total = sum(e["bytes"] for e in artifact["entries"])
     args = ("pipeline", "import-artifact-pin", archive, "--pin", "historical-build",
@@ -89,7 +110,6 @@ with tempfile.TemporaryDirectory(prefix="ravel-pin-import-") as tmp:
     retry = cli(restored, *args)["imported_artifact_pin"]
     assert not retry["created"] and retry["artifact"] == result["artifact"]
     assert result["distinct_payload_bytes"] == total - sample.stat().st_size
-    index_size = next(e["bytes"] for e in artifact["entries"] if e["path"] == "index.html")
     from_archive = root / "archived-index"
     from_runtime = root / "runtime-index"
     projected = cli(restored, "pipeline", "recover-artifact-pin", archive, "--pin",
@@ -105,6 +125,9 @@ with tempfile.TemporaryDirectory(prefix="ravel-pin-import-") as tmp:
                  "index.html", "--into", from_runtime, "--artifact-budget",
                  str(index_size), *scope)["artifact_projection"]
     assert projected == direct
+    if remote_direct is not None:
+        assert remote_direct["projection"] == direct
+        assert (remotely / "index.html").read_bytes() == (from_archive / "index.html").read_bytes()
     assert (from_runtime / "index.html").read_bytes() == (from_archive / "index.html").read_bytes()
     recovered = root / "exact"
     cli(restored, "pipeline", "export-artifact", artifact["id"], "--into", recovered, *scope)
@@ -138,4 +161,5 @@ with tempfile.TemporaryDirectory(prefix="ravel-pin-import-") as tmp:
         matches_both_occurrences=True, sender_and_archive_offline=True,
         exact_budget_and_retry=True, independently_previewable=True,
         original_run_refused=True, project_receiver=project, rustfs_archive=rustfs,
+        remote_direct_projection=remote_direct,
     ), sort_keys=True))

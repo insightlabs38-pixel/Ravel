@@ -222,47 +222,12 @@ impl BlobPack {
 
     fn read_impl<const BATCHED: bool>(file: File, limit: usize) -> io::Result<Self> {
         let mut file = BufReader::new(file);
-        let (encoding, count) = read_header(&mut file, limit)?;
         let length = file.get_ref().metadata()?.len();
-        let footer_len = count as u64 * ROW + 40;
-        let Some(data_end) = length
-            .checked_sub(footer_len)
-            .filter(|n| (PREFIX..=MAX_BYTES).contains(n))
-        else {
-            return invalid("invalid Blob pack length");
-        };
-        file.seek(SeekFrom::Start(data_end))?;
-        let mut index_digest = index_hasher(encoding);
-        let mut entries = Vec::with_capacity(count);
-        const INDEX_ROWS: usize = 256;
-        let mut buffer = [0u8; INDEX_ROWS * ROW as usize];
-        while entries.len() < count {
-            let rows = (count - entries.len()).min(if BATCHED { INDEX_ROWS } else { 1 });
-            let bytes = &mut buffer[..rows * ROW as usize];
-            file.read_exact(bytes)?;
-            index_digest.update(bytes);
-            for row in bytes.chunks_exact(ROW as usize) {
-                let id = ObjectId(row[..32].try_into().unwrap());
-                let offset = u64::from_le_bytes(row[32..].try_into().unwrap());
-                let sane = match entries.last() {
-                    Some(old) => {
-                        let old: &Entry = old;
-                        old.id < id && offset >= old.offset + encoding.header_bytes()
-                    }
-                    None => offset == PREFIX,
-                };
-                if !sane || record_end(offset, 0, encoding)? > data_end {
-                    return invalid("invalid Blob pack index row");
-                }
-                entries.push(Entry { id, offset });
-            }
-        }
-        if (entries.is_empty() && data_end != PREFIX)
-            || read::<32>(&mut file)? != *index_digest.finalize().as_bytes()
-            || u64::from_le_bytes(read(&mut file)?) != data_end
-        {
-            return invalid("invalid Blob pack footer");
-        }
+        let PackIndex {
+            encoding,
+            entries,
+            data_end,
+        } = read_inventory::<BATCHED>(&mut file, length, limit)?;
         Ok(Self {
             file,
             entries: Arc::new(entries),
@@ -661,6 +626,124 @@ impl BlobPack {
         let entry = self.entries[index];
         let boundary = self.entry_boundary(index);
         checked_frame(&mut self.file, self.encoding, entry, boundary)
+    }
+}
+
+struct PackIndex {
+    encoding: PackEncoding,
+    entries: Vec<Entry>,
+    data_end: u64,
+}
+
+fn read_inventory<const BATCHED: bool>(
+    file: &mut (impl Read + Seek),
+    length: u64,
+    limit: usize,
+) -> io::Result<PackIndex> {
+    let (encoding, count) = read_header(file, limit)?;
+    let footer_len = count as u64 * ROW + 40;
+    let Some(data_end) = length
+        .checked_sub(footer_len)
+        .filter(|n| (PREFIX..=MAX_BYTES).contains(n))
+    else {
+        return invalid("invalid Blob pack length");
+    };
+    file.seek(SeekFrom::Start(data_end))?;
+    let mut index_digest = index_hasher(encoding);
+    let mut entries = Vec::with_capacity(count);
+    const INDEX_ROWS: usize = 256;
+    let mut buffer = [0u8; INDEX_ROWS * ROW as usize];
+    while entries.len() < count {
+        let rows = (count - entries.len()).min(if BATCHED { INDEX_ROWS } else { 1 });
+        let bytes = &mut buffer[..rows * ROW as usize];
+        file.read_exact(bytes)?;
+        index_digest.update(bytes);
+        for row in bytes.chunks_exact(ROW as usize) {
+            let id = ObjectId(row[..32].try_into().unwrap());
+            let offset = u64::from_le_bytes(row[32..].try_into().unwrap());
+            let sane = match entries.last() {
+                Some(old) => {
+                    let old: &Entry = old;
+                    old.id < id && offset >= old.offset + encoding.header_bytes()
+                }
+                None => offset == PREFIX,
+            };
+            if !sane || record_end(offset, 0, encoding)? > data_end {
+                return invalid("invalid Blob pack index row");
+            }
+            entries.push(Entry { id, offset });
+        }
+    }
+    if (entries.is_empty() && data_end != PREFIX)
+        || read::<32>(file)? != *index_digest.finalize().as_bytes()
+        || u64::from_le_bytes(read(file)?) != data_end
+    {
+        return invalid("invalid Blob pack footer");
+    }
+    Ok(PackIndex {
+        encoding,
+        entries,
+        data_end,
+    })
+}
+
+/// Seek through checked selected records without pretending to verify the
+/// complete pack. The independently pinned consumer supplies exact Blob IDs.
+#[cfg(feature = "s3")]
+pub(crate) struct ProjectedBlobPack<R> {
+    input: BufReader<R>,
+    index: PackIndex,
+    scratch: Vec<u8>,
+    decoder: Decoder,
+}
+
+#[cfg(feature = "s3")]
+impl<R: Read + Seek> ProjectedBlobPack<R> {
+    pub(crate) fn open(input: R, len: u64) -> io::Result<Self> {
+        let mut input = BufReader::new(input);
+        let index = read_inventory::<true>(&mut input, len, MAX_ROWS)?;
+        Ok(Self {
+            input,
+            index,
+            scratch: Vec::new(),
+            decoder: Decoder::default(),
+        })
+    }
+
+    pub(crate) fn ids(&self) -> impl Iterator<Item = ObjectId> + '_ {
+        self.index.entries.iter().map(|entry| entry.id)
+    }
+
+    pub(crate) fn copy_exact(
+        &mut self,
+        id: ObjectId,
+        expected: u64,
+        mut output: &mut dyn Write,
+    ) -> io::Result<()> {
+        let entries = &self.index.entries;
+        let n = entries
+            .binary_search_by_key(&id, |entry| entry.id)
+            .map_err(|_| {
+                io::Error::new(io::ErrorKind::NotFound, "selected Blob is absent from pack")
+            })?;
+        let entry = entries[n];
+        let boundary = entries.get(n + 1).map_or(self.index.data_end, |e| e.offset);
+        self.input.seek(SeekFrom::Start(entry.offset))?;
+        let frame = checked_frame(&mut self.input, self.index.encoding, entry, boundary)?;
+        if frame.decoded != expected {
+            return invalid("selected Blob does not match its declared length");
+        }
+        copy_frame(
+            &mut self.input,
+            frame,
+            &mut output,
+            &mut self.scratch,
+            &mut self.decoder,
+        )
+    }
+
+    pub(crate) fn into_inner(self) -> R {
+        self.input.into_inner()
     }
 }
 

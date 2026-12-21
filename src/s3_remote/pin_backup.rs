@@ -15,10 +15,10 @@ const MAX_DESCRIPTOR: usize = 40 << 20;
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Descriptor {
+pub(super) struct Descriptor {
     schema: u8,
-    manifest: String,
-    bytes: u64,
+    pub(super) manifest: String,
+    pub(super) bytes: u64,
     parts: Vec<String>,
 }
 
@@ -44,10 +44,10 @@ pub struct PinBackupAdmission {
     pub transfer_fits: bool,
 }
 
-struct CheckedLayout {
-    descriptor: Descriptor,
-    parts: Vec<ObjectId>,
-    admission: PinBackupAdmission,
+pub(super) struct CheckedLayout {
+    pub(super) descriptor: Descriptor,
+    pub(super) parts: Vec<ObjectId>,
+    pub(super) admission: PinBackupAdmission,
 }
 
 fn checked_part_layout(bytes: u64, parts: &[String]) -> io::Result<(Vec<ObjectId>, usize)> {
@@ -168,7 +168,7 @@ impl S3Remote {
         })
     }
 
-    fn read_pin_backup_layout(
+    pub(super) fn read_pin_backup_layout(
         &self,
         expected: ObjectId,
         artifact_budget: Option<u64>,

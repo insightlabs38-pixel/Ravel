@@ -620,29 +620,10 @@ impl SelectedPinBackup {
         budget: Option<u64>,
         paths: Option<&std::collections::BTreeSet<&str>>,
     ) -> io::Result<Self> {
-        let (mut manifest, wire, directory) = open_archive(backup)?;
+        let (manifest, wire, directory) = open_archive(backup)?;
         require_backup_id(&wire, expect_backup)?;
         let _ = manifest.inventory(u64::MAX)?;
-        let selected = manifest.pins.get(name.as_str()).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                "artifact retention pin is absent from backup",
-            )
-        })?;
-        if selected != &expect_artifact.to_string() {
-            return Err(invalid(
-                "backup pin differs from the exact expected artifact",
-            ));
-        }
-        let artifact = manifest
-            .artifacts
-            .remove(selected)
-            .ok_or_else(|| invalid("selected artifact is absent from the backup"))?;
-        let artifact = match paths {
-            Some(selected) => artifact.select_files(selected)?,
-            None => artifact,
-        };
-        artifact.require_byte_budget(budget.unwrap_or(DEFAULT_ARTIFACT_BYTES))?;
+        let artifact = take_pinned_artifact(manifest, name, expect_artifact, paths, budget)?;
         let entries = artifact
             .entries
             .iter()
@@ -665,6 +646,59 @@ impl SelectedPinBackup {
             pack,
         })
     }
+}
+
+fn take_pinned_artifact(
+    mut manifest: Manifest,
+    name: &BranchName,
+    expect_artifact: ObjectId,
+    paths: Option<&std::collections::BTreeSet<&str>>,
+    budget: Option<u64>,
+) -> io::Result<Artifact> {
+    let selected = manifest.pins.get(name.as_str()).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "artifact retention pin is absent from backup",
+        )
+    })?;
+    if selected != &expect_artifact.to_string() {
+        return Err(invalid(
+            "backup pin differs from the exact expected artifact",
+        ));
+    }
+    let artifact = manifest
+        .artifacts
+        .remove(selected)
+        .ok_or_else(|| invalid("selected artifact is absent from the backup"))?;
+    let artifact = match paths {
+        Some(selected) => artifact.select_files(selected)?,
+        None => artifact,
+    };
+    artifact.require_byte_budget(budget.unwrap_or(DEFAULT_ARTIFACT_BYTES))?;
+    Ok(artifact)
+}
+
+#[cfg(feature = "s3")]
+pub(crate) fn project_pin_backup_manifest(
+    manifest: &str,
+    expected: ObjectId,
+    pin: &BranchName,
+    expect_artifact: ObjectId,
+    files: &[RepoPath],
+    budget: Option<u64>,
+) -> io::Result<(Artifact, BTreeMap<ObjectId, u64>)> {
+    if manifest.len() as u64 > MAX_METADATA_BYTES {
+        return Err(invalid(
+            "artifact pin backup metadata exceeds its wire budget",
+        ));
+    }
+    let paths = exact_path_set(files)?;
+    let wire = manifest.as_bytes();
+    require_backup_id(wire, Some(expected))?;
+    let manifest = decode_manifest(wire)?;
+    let ids = manifest.inventory(u64::MAX)?;
+    let projection = take_pinned_artifact(manifest, pin, expect_artifact, Some(&paths), budget)?;
+    Ok((projection, ids))
 }
 
 fn feed_selected<T>(
@@ -1084,6 +1118,37 @@ mod provider_tests {
             assert!(err.to_string().contains("budget"));
             assert!(!target.exists());
         }
+        let subset = tmp.join("projected-from-remote");
+        let selection = ["output.bin".parse().unwrap()];
+        assert!(
+            remote
+                .project_pin_backup(
+                    expected,
+                    &alias,
+                    id,
+                    &selection,
+                    &subset,
+                    (Some(size as u64), Some(wire - 1)),
+                )
+                .is_err()
+        );
+        assert!(!subset.exists());
+        let projected = remote
+            .project_pin_backup(
+                expected,
+                &alias,
+                id,
+                &selection,
+                &subset,
+                (Some(size as u64), Some(wire)),
+            )
+            .unwrap();
+        assert!(!projected.whole_pack_verified);
+        assert_eq!(projected.part_requests, 2);
+        assert_eq!(projected.projection.original_id, id.to_string());
+        assert_eq!(projected.projection.artifact.id, id.to_string());
+        assert_eq!(fs::read(subset.join("output.bin")).unwrap(), data);
+
         let restored = remote
             .fetch_pin_backup(expected, &target, Some(size as u64), Some(wire))
             .unwrap();

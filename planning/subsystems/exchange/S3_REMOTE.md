@@ -995,3 +995,39 @@ one reuse and one GET. A second cut just before publication recovered
 with two cached parts and no GETs. The real executable and QOI replay
 used all five verified parts without fetching payload bytes or modifying
 the read-only seed.
+
+#### Sparse file recovery from an offsite pin backup
+
+`ravel remote s3 … pin-backup-project BACKUP --pin NAME
+--expect-artifact ARTIFACT --select FILE --into NEW` downloads the
+checked parts containing the pack header, index, and selected records.
+Repeat `--select` for exact literal files. No complete temporary pack,
+Runtime, Run, or release authority is created. The receipt separates
+logical output bytes, transferred verified part bytes, and descriptor
+bytes; it explicitly does not certify the whole pack.
+
+The verified backup ID binds the manifest and exact original artifact.
+The native index locates record offsets, as in [Git's indexed-pack
+precedent](https://git-scm.com/docs/gitformat-pack), but it does not
+replace content verification. Every requested part must match its
+Ravel content ID, and each selected Blob is verified again against the
+pinned artifact. The verifier does not rely on [S3
+ETags](https://docs.aws.amazon.com/AmazonS3/latest/API/API_Object.html)
+as strong content identities. A corrupt selected part or a too-small
+budget leaves no destination. Other parts may remain offline.
+
+The logical budget admits the selected output paths including repeated
+occurrences. The transfer budget charges the manifest plus the actual
+verified encoded part bytes obtained; descriptor overhead is reported
+separately. The reader retains at most two checked parts at a time.
+Use `pin-backup-fetch` to perform a whole-archive restore.
+
+The [real Ravel holdout](../../research/exchange/S3_PIN_BACKUP_PROJECTION_RAVEL.json)
+selected a 12-byte landing page from an offsite 148.59 MB logical artifact.
+On RustFS, it requested two verified parts and charged 15,577,493 bytes
+instead of 74,297,749 for the full encoded archive (79% less). Its file and
+projection identity matched both downloaded-backup and new Runtime reads;
+one byte less than the observed transfer charge refused before publication.
+This is a loopback byte-count comparison, not a production latency claim.
+Reproduce under an isolated local provider with
+`python3 scripts/runtime-pin-import-holdout.py RAVEL BUILT_RAVEL --project --rustfs`.
