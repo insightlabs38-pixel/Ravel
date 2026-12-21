@@ -6478,13 +6478,49 @@ fn bridge_fast_forwards_exact_gitlink_pins_with_donors_offline() {
             ])
             .output()
             .unwrap();
-        assert!(push.status.success(), "{push:?}");
-        assert_eq!(git(&bare, &["rev-parse", "refs/heads/handoff"]), changed);
+        if cfg!(unix) {
+            assert!(push.status.success(), "{push:?}");
+            assert_eq!(git(&bare, &["rev-parse", "refs/heads/handoff"]), changed);
+            assert_eq!(
+                git(&bare, &["ls-tree", "refs/heads/handoff:vendor", "library"]),
+                format!("160000 commit {pin}\tlibrary")
+            );
+            git(&bare, &["fsck", "--strict", "--no-dangling"]);
+        } else {
+            assert!(!push.status.success(), "{push:?}");
+            assert!(
+                String::from_utf8_lossy(&push.stderr).contains("Unix durability checks"),
+                "{push:?}"
+            );
+            assert!(git(&bare, &["for-each-ref", "--format=%(refname)"]).is_empty());
+            assert_eq!(fs::read_dir(bare.join("objects/pack")).unwrap().count(), 0);
+        }
+
+        // Fresh export is portable. Exercise the same exact tip and Gitlink
+        // with the independent donor offline, even where in-place publication
+        // must refuse because its durability contract is Unix-specific.
+        let fresh = temp.path().join("fresh-handoff");
+        cli(
+            &target,
+            &[
+                "git",
+                "export",
+                "--from",
+                "incoming",
+                "--branch",
+                "handoff",
+                "--algorithm",
+                algorithm,
+                "--into",
+                fresh.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(git(&fresh, &["rev-parse", "refs/heads/handoff"]), changed);
         assert_eq!(
-            git(&bare, &["ls-tree", "refs/heads/handoff:vendor", "library"]),
+            git(&fresh, &["ls-tree", "refs/heads/handoff:vendor", "library"]),
             format!("160000 commit {pin}\tlibrary")
         );
-        git(&bare, &["fsck", "--strict", "--no-dangling"]);
+        git(&fresh, &["fsck", "--strict", "--no-dangling"]);
         assert!(!donor.exists());
     }
 }
