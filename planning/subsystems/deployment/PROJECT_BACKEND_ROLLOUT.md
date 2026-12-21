@@ -83,3 +83,19 @@ can switch traffic to an earlier stable replica set; Ravel's local
 version instead verifies an explicitly chosen immutable generation.
 Like [Kubernetes deployment rollback](https://kubernetes.io/docs/concepts/workloads/controllers/deployment/#rolling-back-a-deployment),
 the route/config revision is a distinct concern from external data.
+
+### Optional warm recovery
+
+Add `--prewarm-recovery` together with an exact `--health-fallback` pair
+to keep one unpublished recovery route set ready for the specified
+desired generation. The supervisor can reuse matching healthy
+containers; otherwise the standby can need an additional container per
+backend. This is an explicit local capacity choice, not the default.
+
+The desired generation still starts and serves normally. An unready
+standby does not block it; the usual on-demand recovery path remains
+available. If repair fails later, the supervisor rechecks every standby
+route and atomically selects it only if it still matches the exact
+desired generation. A newer desired generation discards the old
+standby. Startup and health deadlines, release evidence, and stored
+desired authority are unchanged.

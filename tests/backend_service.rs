@@ -228,13 +228,14 @@ mod hosted {
             Self { child, owner }
         }
         fn start_project(root: &Path, owner: Uuid, number: usize) -> Self {
-            Self::start_project_with_fallback(root, owner, number, None)
+            Self::start_project_with_fallback(root, owner, number, None, false)
         }
         fn start_project_with_fallback(
             root: &Path,
             owner: Uuid,
             number: usize,
             fallback: Option<&str>,
+            prewarm: bool,
         ) -> Self {
             let mut command = Command::new(env!("CARGO_BIN_EXE_ravel"));
             command.arg("--at").arg(root).args([
@@ -248,6 +249,9 @@ mod hosted {
             ]);
             if let Some(pair) = fallback {
                 command.args(["--health-fallback", pair]);
+            }
+            if prewarm {
+                command.arg("--prewarm-recovery");
             }
             let child = command.stdout(Stdio::null()).spawn().unwrap();
             Self { child, owner }
@@ -828,7 +832,8 @@ mod hosted {
             assert!(unchanged.problem.is_none());
         }
         let pair = format!("{}:{}", new.id, mixed_rollback.id);
-        let mut fallback = Supervisor::start_project_with_fallback(&root, owner, 4, Some(&pair));
+        let mut fallback =
+            Supervisor::start_project_with_fallback(&root, owner, 4, Some(&pair), false);
         await_state(new.id, new.id, false);
         read("two");
         await_one_backend();
@@ -865,6 +870,70 @@ mod hosted {
         assert_eq!(pending.desired, Some(new.id));
         assert_eq!(pending.serving, Some(mixed_rollback.id));
         assert!(pending.problem.is_none());
+
+        // A warm recovery is explicitly requested and must reuse the ready
+        // old API process, rather than quietly starting another old one.
+        let mut warm = Supervisor::start_project_with_fallback(&root, owner, 4, Some(&pair), true);
+        await_state(new.id, new.id, false);
+        read("two");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let two = loop {
+            let running = nodes(false);
+            if running.len() == 2 && nodes(true) == running {
+                break running;
+            }
+            assert!(Instant::now() < deadline, "warm standby did not start");
+            thread::sleep(Duration::from_millis(80));
+        };
+        let content = |id: &str| {
+            let result = Command::new("docker")
+                .args(["container", "port", id, "8080/tcp"])
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{result:?}");
+            let address: SocketAddr = std::str::from_utf8(&result.stdout)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            assert_eq!(address.ip(), std::net::IpAddr::V4(Ipv4Addr::LOCALHOST));
+            body(address.port())
+        };
+        let mut old_id = None;
+        let mut desired_id = None;
+        for id in two {
+            match content(&id).as_str() {
+                "api:one" => old_id = Some(id),
+                "api:two" => desired_id = Some(id),
+                value => panic!("unexpected standby content {value:?}"),
+            }
+        }
+        let old_id = old_id.unwrap();
+        let desired_id = desired_id.unwrap();
+        kill(&desired_id);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let repair = loop {
+            let running = nodes(false);
+            if running.len() == 2
+                && running.contains(&old_id)
+                && !running.contains(&desired_id)
+                && nodes(true) == running
+            {
+                break running.into_iter().find(|id| id != &old_id).unwrap();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "desired repair did not retain the standby"
+            );
+            thread::sleep(Duration::from_millis(80));
+        };
+        kill(&repair);
+        await_state(new.id, mixed_rollback.id, true);
+        assert_eq!(nodes(false), [old_id]);
+        read("one");
+        warm.finished();
+        drop(warm);
+        assert!(nodes(true).is_empty());
     }
     #[test]
     #[ignore = "requires preloaded real Docker; explicitly exercised in OCI qualification"]

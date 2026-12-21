@@ -183,7 +183,22 @@ impl Project {
         pair: HealthFallback,
     ) -> io::Result<()> {
         self.serve_bound_backend_rollout(
-            self.bind_backend_rollout_with_fallback(name, Some(pair))?,
+            self.bind_backend_rollout_with_fallback(name, Some(pair), false)?,
+            limit,
+            None,
+        )
+    }
+
+    /// Prepare a standby for one exact opt-in pair while keeping the
+    /// verified desired generation active. Standby capacity is explicit.
+    pub fn serve_backend_rollout_with_warm_fallback(
+        &self,
+        name: &str,
+        limit: Option<usize>,
+        pair: HealthFallback,
+    ) -> io::Result<()> {
+        self.serve_bound_backend_rollout(
+            self.bind_backend_rollout_with_fallback(name, Some(pair), true)?,
             limit,
             None,
         )
@@ -192,13 +207,14 @@ impl Project {
     /// Acquire the actual listener and exclusive local provider owner before
     /// a combined session can admit any new CI work.
     pub(crate) fn bind_backend_rollout(&self, name: &str) -> io::Result<BoundBackendRollout> {
-        self.bind_backend_rollout_with_fallback(name, None)
+        self.bind_backend_rollout_with_fallback(name, None, false)
     }
 
     fn bind_backend_rollout_with_fallback(
         &self,
         name: &str,
         fallback: Option<HealthFallback>,
+        prewarm: bool,
     ) -> io::Result<BoundBackendRollout> {
         let (store, initial, owner) = self.runtime_rollout(name)?;
         if let Some(pair) = fallback {
@@ -221,6 +237,7 @@ impl Project {
             owner,
             host,
             fallback,
+            prewarm,
         })
     }
 
@@ -236,6 +253,7 @@ impl Project {
             owner,
             host,
             fallback,
+            prewarm,
         } = bound;
         let supervisor = Supervisor {
             project: self,
@@ -244,6 +262,7 @@ impl Project {
             name: &initial.name,
             owner,
             fallback,
+            prewarm,
         };
         let route = RwLock::new(None);
         let done = AtomicBool::new(false);
@@ -275,6 +294,7 @@ pub(crate) struct BoundBackendRollout {
     owner: Uuid,
     host: RuntimeHost,
     fallback: Option<HealthFallback>,
+    prewarm: bool,
 }
 
 struct Supervisor<'a> {
@@ -284,6 +304,7 @@ struct Supervisor<'a> {
     name: &'a str,
     owner: Uuid,
     fallback: Option<HealthFallback>,
+    prewarm: bool,
 }
 impl<'a> Supervisor<'a> {
     fn watch(
@@ -323,6 +344,8 @@ impl<'a> Supervisor<'a> {
             .map(|_| (state.desired, true));
         let mut follow_error = None;
         let mut repaired = None;
+        let mut standby: Option<Live<'a>> = None;
+        let mut prepared_for = None;
         let mut reconcile_due = Instant::now();
         let mut health_due = Instant::now() + HEALTH;
         let mut relevant = true;
@@ -342,6 +365,10 @@ impl<'a> Supervisor<'a> {
                 state = self.project.rollout_status(self.name)?;
                 reconcile_due = Instant::now() + FALLBACK;
                 let wanted = state.desired;
+                if prepared_for != wanted {
+                    prepared_for = None;
+                    standby = None;
+                }
                 if tried.is_none_or(|(generation, failed)| {
                     generation != wanted || (failed && state.problem.is_none())
                 }) {
@@ -358,10 +385,35 @@ impl<'a> Supervisor<'a> {
                                 None,
                                 state.problem.as_deref(),
                             )? {
-                                live = candidate;
+                                let previous = std::mem::replace(&mut live, candidate);
                                 serving = wanted;
                                 tried = Some((wanted, false));
                                 repaired = None;
+                                if let Some(pair) = self.fallback.filter(|pair| {
+                                    self.prewarm
+                                        && wanted == Some(pair.failed)
+                                        && prepared_for != wanted
+                                }) {
+                                    prepared_for = wanted;
+                                    match self.prepare(
+                                        pair.recovery,
+                                        previous.as_deref().or(live.as_deref()),
+                                        done,
+                                    ) {
+                                        Ok(candidate) => standby = Some(candidate),
+                                        Err(_) if done.load(Ordering::Acquire) => break,
+                                        Err(error) => eprintln!(
+                                            "Recovery generation {} did not prewarm; on-demand recovery remains enabled: {}",
+                                            pair.recovery,
+                                            error.to_string().escape_debug()
+                                        ),
+                                    }
+                                    // Slow standby preparation may have crossed a
+                                    // committed desired update. Reconcile before
+                                    // either health or later standby use.
+                                    relevant = true;
+                                    continue;
+                                }
                                 health_due = Instant::now() + HEALTH;
                             }
                         }
@@ -424,7 +476,20 @@ impl<'a> Supervisor<'a> {
                                     .fallback
                                     .and_then(|pair| pair.after_failed_repair(wanted, id))
                                 {
-                                    match self.prepare(recovery, Some(active), done) {
+                                    let warmed = standby.take();
+                                    prepared_for = None;
+                                    let prepared = match warmed {
+                                        Some(candidate)
+                                            if first_unready(self.host, &candidate).is_none() =>
+                                        {
+                                            Ok(candidate)
+                                        }
+                                        Some(candidate) => {
+                                            self.prepare(recovery, Some(&candidate), done)
+                                        }
+                                        None => self.prepare(recovery, Some(active), done),
+                                    };
+                                    match prepared {
                                         Ok(candidate) => {
                                             next_serving = Some(recovery);
                                             next_route = Some(candidate);
