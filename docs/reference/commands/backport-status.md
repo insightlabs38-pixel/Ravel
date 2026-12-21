@@ -16,6 +16,7 @@ Options:
       --release <RELEASE>    Release history to check [default: @]
       --only <ONLY>          Show only rows with these statuses (copied, contained, reverted, partial, missing)
       --plan                 Preview an in-memory replay of each Commit that is not fully present
+      --series               Preview a parent-first prefix of missing or partial changes. Stop at the first conflict
       --budget <BUDGET>      Distinct Commits both sides may load together [default: 50000]
   -h, --help                 Print help
 ```

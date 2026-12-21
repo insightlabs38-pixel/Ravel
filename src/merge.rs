@@ -19,7 +19,7 @@ use std::{
 
 type Node = (Mode, ObjectId);
 type Combined = Result<(Node, Option<Vec<u8>>), ConflictKind>;
-const MERGE_SYNTHESIS_LIMIT: usize = 32 << 20;
+pub(crate) const MERGE_SYNTHESIS_LIMIT: usize = 32 << 20;
 
 type ThreeNodes = (Option<Node>, Option<Node>, Option<Node>);
 
@@ -234,6 +234,20 @@ pub struct ExactRename {
     pub to: String,
 }
 
+#[derive(Clone, Copy, Default)]
+struct MergePlacement<'a> {
+    allow_topology: bool,
+    carry_directory_additions: bool,
+    pending: Option<&'a BTreeMap<ObjectId, Vec<u8>>>,
+}
+
+struct ReplaySeed {
+    branch: BranchName,
+    ours: Option<ObjectId>,
+    theirs: ObjectId,
+    base: Option<ObjectId>,
+}
+
 #[derive(Debug)]
 pub struct MergePlan {
     pub branch: BranchName,
@@ -352,12 +366,54 @@ impl Repository {
         base: Option<ObjectId>,
     ) -> io::Result<CherryPickPlan> {
         let before = self.tree_files(ours)?;
-        let plan = self.three_way_plan(
-            MergePlan {
+        self.replay_on_files(
+            ReplaySeed {
                 branch,
                 ours,
                 theirs,
                 base,
+            },
+            &before,
+            MergePlacement::default(),
+        )
+    }
+
+    /// Use the ordinary three-way planner against an unpublished prior
+    /// replay's files. The overlay has no authority to publish anything.
+    pub(crate) fn plan_replay_after_preview(
+        &self,
+        theirs: ObjectId,
+        base: Option<ObjectId>,
+        before: &Files,
+        pending: &BTreeMap<ObjectId, Vec<u8>>,
+    ) -> io::Result<CherryPickPlan> {
+        self.replay_on_files(
+            ReplaySeed {
+                branch: "backport-series".parse().map_err(io::Error::other)?,
+                ours: None,
+                theirs,
+                base,
+            },
+            before,
+            MergePlacement {
+                pending: Some(pending),
+                ..MergePlacement::default()
+            },
+        )
+    }
+
+    fn replay_on_files(
+        &self,
+        seed: ReplaySeed,
+        before: &Files,
+        placement: MergePlacement<'_>,
+    ) -> io::Result<CherryPickPlan> {
+        let plan = self.three_way_plan(
+            MergePlan {
+                branch: seed.branch,
+                ours: seed.ours,
+                theirs: seed.theirs,
+                base: seed.base,
                 kind: MergeKind::ThreeWay,
                 files: Files::new(),
                 synthesized: BTreeMap::new(),
@@ -365,15 +421,15 @@ impl Repository {
                 exact_renames: Vec::new(),
                 virtual_base: None,
             },
-            &before,
-            false,
+            before,
+            placement,
         )?;
         let unresolved: BTreeSet<_> = plan
             .conflicts
             .iter()
             .map(|conflict| &conflict.path)
             .collect();
-        let changed = ordered_files(&before, &plan.files)
+        let changed = ordered_files(before, &plan.files)
             .filter(|(path, old, new)| old != new && !unresolved.contains(path))
             .map(|(path, _, _)| path.clone())
             .collect();
@@ -591,7 +647,14 @@ impl Repository {
         }
 
         let our_files = self.tree_files(ours)?;
-        self.three_way_plan(plan, &our_files, true)
+        self.three_way_plan(
+            plan,
+            &our_files,
+            MergePlacement {
+                allow_topology: true,
+                ..MergePlacement::default()
+            },
+        )
     }
 
     /// Combine verified same-base file projections for a detached Change.
@@ -616,8 +679,10 @@ impl Repository {
             std::borrow::Cow::Borrowed(base.1),
             left.1,
             std::borrow::Cow::Borrowed(right.1),
-            false,
-            true,
+            MergePlacement {
+                carry_directory_additions: true,
+                ..MergePlacement::default()
+            },
         )?;
         if let Some(first) = plan.conflicts.first() {
             return Err(io::Error::new(
@@ -648,7 +713,7 @@ impl Repository {
         &self,
         plan: MergePlan,
         our_files: &Files,
-        allow_worktree_topology: bool,
+        placement: MergePlacement<'_>,
     ) -> io::Result<MergePlan> {
         let base_files = match &plan.virtual_base {
             Some(merged) => merged.files.clone(),
@@ -660,7 +725,7 @@ impl Repository {
                 plan,
                 our_files,
                 merge_paths(&base_files, our_files, &their_files),
-                allow_worktree_topology,
+                placement,
             );
         }
         self.plan_exact_moves(
@@ -668,8 +733,7 @@ impl Repository {
             std::borrow::Cow::Owned(base_files),
             our_files,
             std::borrow::Cow::Owned(their_files),
-            allow_worktree_topology,
-            false,
+            placement,
         )
     }
 
@@ -682,8 +746,7 @@ impl Repository {
         base_files: std::borrow::Cow<'_, Files>,
         our_files: &Files,
         their_files: std::borrow::Cow<'_, Files>,
-        allow_worktree_topology: bool,
-        carry_directory_additions: bool,
+        placement: MergePlacement<'_>,
     ) -> io::Result<MergePlan> {
         let ours_moved = exact_moves(&base_files, our_files);
         let theirs_moved = exact_moves(&base_files, &their_files);
@@ -692,7 +755,7 @@ impl Repository {
                 plan,
                 our_files,
                 merge_paths(&base_files, our_files, &their_files),
-                allow_worktree_topology,
+                placement,
             );
         }
         let mut base = base_files.into_owned();
@@ -700,7 +763,7 @@ impl Repository {
         let mut theirs = their_files.into_owned();
         // A detached combination is new immutable history. Historical
         // replay and workspace merge retain their prior interpretation.
-        if carry_directory_additions {
+        if placement.carry_directory_additions {
             let added_by_them =
                 exact_directory_additions(&base, &ours, &theirs, &ours_moved, &theirs_moved)?;
             let added_by_us =
@@ -778,13 +841,14 @@ impl Repository {
         }
         // Forced conflicts are part of validation, not appended after a
         // planner has already decided that all conflicts were resolved.
-        let mut plan = self.merge_nodes(plan, merge_paths(&base, &ours, &theirs))?;
+        let mut plan =
+            self.merge_nodes(plan, merge_paths(&base, &ours, &theirs), placement.pending)?;
         plan.conflicts.extend(forced.into_values());
         plan.conflicts
             .sort_by(|left, right| left.path.cmp(&right.path));
         plan.exact_renames = renames;
         if plan.conflicts.is_empty() {
-            let planner = if allow_worktree_topology {
+            let planner = if placement.allow_topology {
                 crate::transition::checkout_between
             } else {
                 crate::transition::worktree_between
@@ -799,11 +863,11 @@ impl Repository {
         plan: MergePlan,
         our_files: &Files,
         nodes: impl IntoIterator<Item = (&'a RepoPath, ThreeNodes)>,
-        allow_worktree_topology: bool,
+        placement: MergePlacement<'_>,
     ) -> io::Result<MergePlan> {
-        let plan = self.merge_nodes(plan, nodes)?;
+        let plan = self.merge_nodes(plan, nodes, placement.pending)?;
         if plan.conflicts.is_empty() {
-            let planner = if allow_worktree_topology {
+            let planner = if placement.allow_topology {
                 crate::transition::checkout_between
             } else {
                 crate::transition::worktree_between
@@ -819,11 +883,12 @@ impl Repository {
         &self,
         mut plan: MergePlan,
         nodes: impl IntoIterator<Item = (&'a RepoPath, ThreeNodes)>,
+        pending: Option<&BTreeMap<ObjectId, Vec<u8>>>,
     ) -> io::Result<MergePlan> {
         let virtual_base = plan.virtual_base.take();
         let (overlay, ambiguous) = match &virtual_base {
             Some(merged) => (Some(&merged.content), Some(&merged.ambiguous)),
-            None => (None, None),
+            None => (pending, None),
         };
         let mut synthesized = 0;
         for (path, versions) in nodes {
@@ -944,6 +1009,7 @@ impl Repository {
                     virtual_base: Some(Box::new(inner)),
                 },
                 merge_paths(&inner_files, &acc.files, &next_files),
+                None,
             )?;
             let mut ambiguous = std::mem::take(&mut acc.ambiguous);
             ambiguous.extend(step.conflicts.into_iter().map(|c| c.path));
@@ -1267,9 +1333,9 @@ fn isolate_collisions(files: &mut Files, ambiguous: &mut BTreeSet<RepoPath>) {
     }
 }
 
-/// Hash the canonical tree projection and virtual Commit in memory.
-fn virtual_commit(merged: &VirtualBase) -> io::Result<(ObjectId, crate::format::Commit)> {
-    use crate::format::{Commit, Identity, MetadataObject, TreeEntry};
+/// Identify the canonical native tree without installing it.
+pub(crate) fn projected_tree_id(files: &Files) -> io::Result<ObjectId> {
+    use crate::format::{MetadataObject, TreeEntry};
     #[derive(Default)]
     struct Dir(BTreeMap<Vec<u8>, Result<Node, Dir>>);
     fn id(dir: &Dir) -> io::Result<ObjectId> {
@@ -1288,7 +1354,7 @@ fn virtual_commit(merged: &VirtualBase) -> io::Result<(ObjectId, crate::format::
         MetadataObject::Tree(entries).id().map_err(io::Error::other)
     }
     let mut top = Dir::default();
-    for (path, node) in &merged.files {
+    for (path, node) in files {
         let mut parts = path.as_str().split('/').peekable();
         let mut dir = &mut top;
         while let Some(part) = parts.next() {
@@ -1299,11 +1365,17 @@ fn virtual_commit(merged: &VirtualBase) -> io::Result<(ObjectId, crate::format::
             }
             dir = match dir.0.entry(name).or_insert_with(|| Err(Dir::default())) {
                 Err(sub) => sub,
-                Ok(_) => return Err(invalid("virtual merge base path collision")),
+                Ok(_) => return Err(invalid("unpublished tree path collision")),
             };
         }
     }
-    let root = id(&top)?;
+    id(&top)
+}
+
+/// Hash the canonical tree projection and virtual Commit in memory.
+fn virtual_commit(merged: &VirtualBase) -> io::Result<(ObjectId, crate::format::Commit)> {
+    use crate::format::{Commit, Identity};
+    let root = projected_tree_id(&merged.files)?;
     let mut digest = blake3::Hasher::new();
     for path in &merged.ambiguous {
         digest.update(path.as_str().as_bytes());
@@ -1946,13 +2018,18 @@ mod merge_scan_tests {
                     ),
                 )
             }),
-            false,
+            MergePlacement::default(),
         )
         .unwrap()
     }
     fn invoke(repo: &Repository, base: &Files, ours: &Files, theirs: &Files) -> MergePlan {
-        repo.three_way_nodes(seed(), ours, merge_paths(base, ours, theirs), false)
-            .unwrap()
+        repo.three_way_nodes(
+            seed(),
+            ours,
+            merge_paths(base, ours, theirs),
+            MergePlacement::default(),
+        )
+        .unwrap()
     }
 
     fn exact(before: &MergePlan, after: &MergePlan) {

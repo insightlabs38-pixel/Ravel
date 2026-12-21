@@ -67,5 +67,5 @@ Options:
 
 - [Part 1: `ravel project delivery` onward](project-1.md)
 - [Part 2: `ravel project change-set export-review` onward](project-2.md)
-- [Part 3: `ravel project compare-release-archives` onward](project-3.md)
-- [Part 4: `ravel project unframe-bundle` onward](project-4.md)
+- [Part 3: `ravel project inspect-release-archive` onward](project-3.md)
+- [Part 4: `ravel project frame-bundle` onward](project-4.md)

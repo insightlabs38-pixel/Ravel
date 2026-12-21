@@ -71,6 +71,9 @@ pub(super) struct ProjectBackportStatusArgs {
     /// Preview an in-memory replay of each Commit that is not fully present.
     #[arg(long)]
     plan: bool,
+    /// Preview a parent-first missing-change prefix per independent component, without publishing.
+    #[arg(long, conflicts_with = "plan")]
+    series: bool,
     #[arg(long, default_value_t = ravel::backport_status::DEFAULT_BACKPORT_BUDGET)]
     budget: usize,
 }
@@ -1685,11 +1688,11 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
     if let ProjectCommand::BackportStatus(args) = command {
         let root = Roots::discover_project(&at)?
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no enclosing Ravel Project"))?;
-        let mut status = Project::open_read_only(&root)?.backport_status(
+        let mut status = Project::open_read_only(&root)?.backport_status_with_preview(
             &args.release,
             &args.upstream,
             args.budget,
-            args.plan,
+            crate::cli_backport::preview_mode(args.plan, args.series),
         )?;
         for component in &mut status.components {
             crate::cli_backport::filter_rows(&mut component.report, &args.only)?;

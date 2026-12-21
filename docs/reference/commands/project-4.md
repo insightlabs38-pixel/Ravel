@@ -2,6 +2,38 @@
 
 [All `project` reference sections](project.md)
 
+## `ravel project frame-bundle`
+
+```text
+Reframe an exact raw Project bundle for selective file recovery
+
+Usage: ravel project frame-bundle [OPTIONS] --into <INTO> <INPUT>
+
+Arguments:
+  <INPUT>  Existing raw or family-framed Project archive, according to the command
+
+Options:
+      --at <AT>
+          Directory from which to resolve repository and project context
+      --into <INTO>
+          Write to a new archive path without replacing an existing file
+      --byte-budget <BYTE_BUDGET>
+          Admit this many exact decoded native object bytes
+      --json
+          Emit versioned JSON instead of human-readable output
+      --object-budget <OBJECT_BUDGET>
+          Bound the number of typed records in the complete archive
+      --directory-budget <DIRECTORY_BUDGET>
+          Limit the decoded frame directory independently of payload admission
+      --reconstruction-metadata <RECONSTRUCTION_METADATA>
+          Bound retained reconstruction index and verifier metadata
+      --placement-work <PLACEMENT_WORK>
+          Bound path-discovery work before writing the new representation
+  -h, --help
+          Print help
+```
+
+
 ## `ravel project unframe-bundle`
 
 ```text

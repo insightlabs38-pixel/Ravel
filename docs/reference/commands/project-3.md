@@ -2,6 +2,24 @@
 
 [All `project` reference sections](project.md)
 
+## `ravel project inspect-release-archive`
+
+```text
+Read an offline release manifest and estimate required budgets without opening its payloads
+
+Usage: ravel project inspect-release-archive [OPTIONS] <ARCHIVE>
+
+Arguments:
+  <ARCHIVE>  
+
+Options:
+      --at <AT>          Directory from which to resolve repository and project context
+      --expect <EXPECT>  
+      --json             Emit versioned JSON instead of human-readable output
+  -h, --help             Print help
+```
+
+
 ## `ravel project compare-release-archives`
 
 ```text
@@ -821,38 +839,6 @@ Options:
           On post-activation health failure, serve exactly this DESIRED:RECOVERY pair
       --prewarm-recovery
           Keep one verified recovery generation ready while the exact desired generation is healthy
-  -h, --help
-          Print help
-```
-
-
-## `ravel project frame-bundle`
-
-```text
-Reframe an exact raw Project bundle for selective file recovery
-
-Usage: ravel project frame-bundle [OPTIONS] --into <INTO> <INPUT>
-
-Arguments:
-  <INPUT>  Existing raw or family-framed Project archive, according to the command
-
-Options:
-      --at <AT>
-          Directory from which to resolve repository and project context
-      --into <INTO>
-          Write to a new archive path without replacing an existing file
-      --byte-budget <BYTE_BUDGET>
-          Admit this many exact decoded native object bytes
-      --json
-          Emit versioned JSON instead of human-readable output
-      --object-budget <OBJECT_BUDGET>
-          Bound the number of typed records in the complete archive
-      --directory-budget <DIRECTORY_BUDGET>
-          Limit the decoded frame directory independently of payload admission
-      --reconstruction-metadata <RECONSTRUCTION_METADATA>
-          Bound retained reconstruction index and verifier metadata
-      --placement-work <PLACEMENT_WORK>
-          Bound path-discovery work before writing the new representation
   -h, --help
           Print help
 ```

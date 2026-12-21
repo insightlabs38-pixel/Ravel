@@ -1,5 +1,6 @@
 //! Backport status of every component whose pin differs between Snapshots.
 use crate::{
+    backport_status::BackportPreview,
     history::load_commit,
     project::{Project, bindings},
     repository::sql_error,
@@ -45,6 +46,16 @@ impl Project {
         upstream: &SnapshotSelector,
         budget: usize,
         plan: bool,
+    ) -> io::Result<ProjectBackportStatus> {
+        self.backport_status_with_preview(release, upstream, budget, plan.into())
+    }
+
+    pub fn backport_status_with_preview(
+        &self,
+        release: &SnapshotSelector,
+        upstream: &SnapshotSelector,
+        budget: usize,
+        preview: BackportPreview,
     ) -> io::Result<ProjectBackportStatus> {
         let mut db = self.connection()?;
         let read = db.transaction().map_err(sql_error)?;
@@ -105,7 +116,12 @@ impl Project {
                 repository: pin.repository,
                 upstream_commit: pin.commit.to_string(),
                 release_commit: other.commit.to_string(),
-                report: repo.backport_status(pin.commit, other.commit, budget, plan)?,
+                report: repo.backport_status_with_preview(
+                    pin.commit,
+                    other.commit,
+                    budget,
+                    preview,
+                )?,
             });
         }
         read.commit().map_err(sql_error)?;

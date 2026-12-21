@@ -21,6 +21,22 @@ use std::{
     io,
 };
 
+mod series;
+pub use series::{BackportSeries, BackportSeriesStep};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BackportPreview {
+    None,
+    Individual,
+    Series,
+}
+
+impl From<bool> for BackportPreview {
+    fn from(value: bool) -> Self {
+        if value { Self::Individual } else { Self::None }
+    }
+}
+
 pub const DEFAULT_BACKPORT_BUDGET: usize = 50_000;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize)]
@@ -78,6 +94,9 @@ pub struct BackportReport {
     pub counts: BTreeMap<BackportStatus, usize>,
     pub rows: Vec<BackportRow>,
     pub stats: BackportStats,
+    /// An independently computed read-only prefix, not an update request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub series: Option<BackportSeries>,
 }
 
 struct Side {
@@ -93,6 +112,16 @@ impl Repository {
         release: ObjectId,
         budget: usize,
         plan: bool,
+    ) -> io::Result<BackportReport> {
+        self.backport_status_with_preview(upstream, release, budget, plan.into())
+    }
+
+    pub fn backport_status_with_preview(
+        &self,
+        upstream: ObjectId,
+        release: ObjectId,
+        budget: usize,
+        preview: BackportPreview,
     ) -> io::Result<BackportReport> {
         if !(1..=1_000_000).contains(&budget) {
             return Err(invalid(
@@ -128,6 +157,8 @@ impl Repository {
             signatures.insert(id, signature);
         }
         let mut rows = Vec::new();
+        let mut selected = BTreeSet::new();
+        let mut reverted_excluded = 0;
         for &id in &upstream_side.order {
             if graph.parents[&id].len() > 1 {
                 stats.merges_skipped += 1;
@@ -209,10 +240,21 @@ impl Repository {
                 Some(Relation::Similar) => partial.map_or(0, |(_, m)| m.total),
                 _ => target.fragments.len(),
             };
-            let replay =
-                (plan && status != BackportStatus::Copied && status != BackportStatus::Contained)
-                    .then(|| self.preview_replay(&target, release))
-                    .transpose()?;
+            let replay = (preview == BackportPreview::Individual
+                && status != BackportStatus::Copied
+                && status != BackportStatus::Contained
+                && !target.is_empty())
+            .then(|| self.preview_replay(&target, release))
+            .transpose()?;
+            if preview == BackportPreview::Series {
+                match status {
+                    BackportStatus::Missing | BackportStatus::Partial if !target.is_empty() => {
+                        selected.insert(id);
+                    }
+                    BackportStatus::Reverted => reverted_excluded += 1,
+                    _ => {}
+                }
+            }
             rows.push(BackportRow {
                 replay,
                 identity: target.identity.to_string(),
@@ -232,12 +274,19 @@ impl Repository {
         for row in &rows {
             *counts.entry(row.status).or_default() += 1;
         }
+        let series = (preview == BackportPreview::Series)
+            .then(|| {
+                let ordered = graph.parent_first(&upstream_side.members, &selected)?;
+                self.preview_backport_series(release, &ordered, reverted_excluded)
+            })
+            .transpose()?;
         Ok(BackportReport {
             upstream: upstream.to_string(),
             release: release.to_string(),
             counts,
             rows,
             stats,
+            series,
         })
     }
 }
@@ -283,6 +332,56 @@ impl Graph {
         let mut order: Vec<ObjectId> = members.iter().copied().collect();
         order.sort_by_key(|id| (std::cmp::Reverse(self.seconds[id]), *id));
         Side { order, members }
+    }
+
+    /// Upstream-only parents precede children, even through omitted merges
+    /// and with skewed commit times. Order ties without reference to traversal.
+    fn parent_first(
+        &self,
+        members: &BTreeSet<ObjectId>,
+        selected: &BTreeSet<ObjectId>,
+    ) -> io::Result<Vec<ObjectId>> {
+        let mut degree = BTreeMap::new();
+        let mut children = BTreeMap::<ObjectId, Vec<ObjectId>>::new();
+        let mut ready = BTreeSet::new();
+        for &node in members {
+            let mut parents = 0usize;
+            for parent in &self.parents[&node] {
+                if members.contains(parent) {
+                    parents += 1;
+                    children.entry(*parent).or_default().push(node);
+                }
+            }
+            degree.insert(node, parents);
+            if parents == 0 {
+                ready.insert((self.seconds[&node], node));
+            }
+        }
+        let mut ordered = Vec::with_capacity(selected.len());
+        let mut visited = 0;
+        while let Some((_, node)) = ready.pop_first() {
+            visited += 1;
+            if selected.contains(&node) {
+                ordered.push(node);
+            }
+            for child in children.get(&node).into_iter().flatten() {
+                let remaining = degree
+                    .get_mut(child)
+                    .ok_or_else(|| invalid("invalid backport parent graph"))?;
+                *remaining = remaining
+                    .checked_sub(1)
+                    .ok_or_else(|| invalid("invalid backport parent count"))?;
+                if *remaining == 0 {
+                    ready.insert((self.seconds[child], *child));
+                }
+            }
+        }
+        if visited != members.len() || ordered.len() != selected.len() {
+            return Err(invalid(
+                "backport ancestry does not admit a parent-first replay order",
+            ));
+        }
+        Ok(ordered)
     }
 
     /// Whether `from` descends from `to` without leaving `within`.

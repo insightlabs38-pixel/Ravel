@@ -957,3 +957,238 @@ fn change_set_overlap_flags_already_landed_copies_and_duplicate_proposals() {
         1
     );
 }
+
+#[test]
+fn compound_backport_replays_successive_content_then_stops_without_publishing() {
+    use ravel::{
+        backport_status::BackportPreview, change_trace::ReplayOutcome, format::Kind,
+        object::blob_id,
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let engine = temp.path().join("engine");
+    let codec = temp.path().join("codec");
+    let project_path = temp.path().join("project");
+    for path in [&engine, &codec, &project_path] {
+        fs::create_dir(path).unwrap();
+    }
+    let repo = Repository::initialize(&engine).unwrap();
+    let companion = Repository::initialize(&codec).unwrap();
+    let main = "main".parse().unwrap();
+    let version = |parent: Option<ObjectId>, edits: &[(usize, &str)], message: &str| {
+        commit(
+            &repo,
+            &[("lib.rs", &lines("", edits))],
+            parent.into_iter().collect(),
+            message,
+        )
+    };
+    let base = version(None::<ObjectId>, &[], "base");
+    let first = version(
+        Some(base),
+        &[(
+            5,
+            "first_fix();
+",
+        )],
+        "prepare fix",
+    );
+    let second = version(
+        Some(first),
+        &[(
+            5,
+            "second_fix();
+",
+        )],
+        "finish fix",
+    );
+    let conflict = version(
+        Some(second),
+        &[
+            (
+                5,
+                "second_fix();
+",
+            ),
+            (
+                23,
+                "upstream_conflict();
+",
+            ),
+        ],
+        "opposing change",
+    );
+    let later = version(
+        Some(conflict),
+        &[
+            (
+                5,
+                "second_fix();
+",
+            ),
+            (
+                23,
+                "upstream_conflict();
+",
+            ),
+            (
+                42,
+                "later();
+",
+            ),
+        ],
+        "not reached",
+    );
+    let release = version(
+        Some(base),
+        &[
+            (
+                23,
+                "release_conflict();
+",
+            ),
+            (
+                57,
+                "release_only();
+",
+            ),
+        ],
+        "release changes",
+    );
+    repo.compare_and_set_branch(&main, None, release).unwrap();
+    let qoi_pin = commit(
+        &companion,
+        &[(
+            "qoi.c", "codec
+",
+        )],
+        vec![],
+        "independent",
+    );
+    companion
+        .compare_and_set_branch(&main, None, qoi_pin)
+        .unwrap();
+    let project = Project::initialize(&project_path, "series").unwrap();
+    for (name, owner) in [("engine", &repo), ("codec", &companion)] {
+        project
+            .add_component(
+                owner,
+                ComponentSpec {
+                    name: name.into(),
+                    mount: format!("src/{name}"),
+                    role: "source".into(),
+                    requires: Vec::new(),
+                },
+            )
+            .unwrap();
+    }
+    let published = |old, overrides: &BTreeMap<String, Revision>| {
+        let queued = project.prepare_snapshot(&main, old, overrides).unwrap();
+        project.resume_snapshot(queued.operation).unwrap().id
+    };
+    let release_pin = published(None, &BTreeMap::new());
+    let upstream_pin = published(
+        Some(release_pin),
+        &BTreeMap::from([("engine".into(), Revision::Commit(later))]),
+    );
+    fs::rename(&codec, temp.path().join("codec-offline")).unwrap();
+    let individual = repo.backport_status(later, release, 100, true).unwrap();
+    assert_eq!(
+        individual
+            .rows
+            .iter()
+            .find(|row| row.commit == second.to_string())
+            .unwrap()
+            .replay
+            .as_ref()
+            .unwrap()
+            .outcome,
+        ReplayOutcome::Conflicted,
+    );
+    let before = repo.branches().unwrap();
+    let projected = repo
+        .backport_status_with_preview(later, release, 100, BackportPreview::Series)
+        .unwrap()
+        .series
+        .unwrap();
+    assert_eq!(projected.completed, 2);
+    assert_eq!(projected.considered, 4);
+    assert_eq!(projected.remaining, 2);
+    assert_eq!(
+        projected
+            .steps
+            .iter()
+            .map(|step| step.source.parse().unwrap())
+            .collect::<Vec<ObjectId>>(),
+        [first, second, conflict]
+    );
+    assert_eq!(
+        projected.steps[1].before_tree,
+        projected.steps[0].after_tree.as_deref().unwrap()
+    );
+    assert_eq!(projected.steps[2].outcome, ReplayOutcome::Conflicted);
+    assert_eq!(projected.steps[2].conflicts[0].path, "lib.rs");
+    let expected_bytes = lines(
+        "",
+        &[
+            (
+                5,
+                "second_fix();
+",
+            ),
+            (
+                23,
+                "release_conflict();
+",
+            ),
+            (
+                57,
+                "release_only();
+",
+            ),
+        ],
+    );
+    let expected_root = MetadataObject::Tree(vec![TreeEntry {
+        mode: Mode::File,
+        name: b"lib.rs".to_vec(),
+        child: blob_id(expected_bytes.as_bytes()),
+    }])
+    .id()
+    .unwrap();
+    assert_eq!(projected.prefix_tree, expected_root.to_string());
+    assert!(repo.pool().get_metadata(expected_root, Kind::Tree).is_err());
+    assert_eq!(repo.branches().unwrap(), before);
+    assert_eq!(project.snapshot_ref(&main).unwrap(), Some(upstream_pin));
+    let across = project
+        .backport_status_with_preview(
+            &SnapshotSelector::Id(release_pin),
+            &SnapshotSelector::Id(upstream_pin),
+            100,
+            BackportPreview::Series,
+        )
+        .unwrap();
+    assert_eq!(across.unchanged, ["codec"]);
+    assert_eq!(across.components.len(), 1);
+    assert_eq!(
+        across.components[0]
+            .report
+            .series
+            .as_ref()
+            .unwrap()
+            .prefix_tree,
+        projected.prefix_tree
+    );
+
+    let h = history(&repo);
+    let excludes = repo
+        .backport_status_with_preview(h.main, h.revert, 100, BackportPreview::Series)
+        .unwrap()
+        .series
+        .unwrap();
+    assert!(excludes.reverted_excluded > 0);
+    assert!(
+        excludes
+            .steps
+            .iter()
+            .all(|step| step.source != h.fix.to_string())
+    );
+}

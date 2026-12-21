@@ -162,6 +162,36 @@ distinguish identical paths at different source commits using
 `SOURCE_ID:PATH=ours|theirs|base`. Neither operation rewrites teammates'
 working files or grants permission to replace a shared remote tip.
 
+## Preview a dependent backport series
+
+`backport-status --plan` tests missing changes individually against the
+same release tip. A dependent change may fail that test because it needs a
+change you have not yet picked. Switch to `--series` to see what happens
+when each successful change becomes the input to the next:
+
+```sh
+ravel backport-status --upstream main --release stable --series
+ravel --json project backport-status --upstream main --release stable --series
+```
+
+Ravel considers changes reported as missing or partial, orders parents
+before descendants, and stops at the first conflict. Changes already
+carried by the release and merge commits are excluded. A reverted change
+is reported separately rather than reapplied, since the revert may have
+been deliberate. The report names the last clean Tree, the exact previewed
+prefix, and the first unresolved paths. `--only` filters the classification
+rows, not the series. The Project form evaluates each differing component
+against its own published release pin; it neither moves those pins nor
+combines the results into a new Snapshot.
+
+The series does not write Blobs, Trees, Commits, or refs, resolve a
+conflict, search alternate orders, or demonstrate build correctness.
+In a [pinned zlib rehearsal](../internal/development/planning/research/vcs/BACKPORT_SERIES_ZLIB_HOLDOUT.json),
+the second edit conflicted when tried alone, then applied after the first.
+The two-change prefix reproduced the exact Tree from an independently
+executed [Git cherry-pick](https://git-scm.com/docs/git-cherry-pick);
+both tools stopped at the third change.
+
 ## Protect the current tip when reversing work
 
 `ravel op log`, `ravel op show ID`, and `ravel reflog BRANCH` answer

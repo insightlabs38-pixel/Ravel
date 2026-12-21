@@ -778,6 +778,7 @@ Options:
       --upstream <UPSTREAM>  [default: main]
       --only <ONLY>          Show only rows with these statuses (copied, contained, reverted, partial, missing)
       --plan                 Preview an in-memory replay of each Commit that is not fully present
+      --series               Preview a parent-first missing-change prefix per independent component, without publishing
       --budget <BUDGET>      [default: 50000]
   -h, --help                 Print help
 ```
@@ -881,23 +882,5 @@ Options:
           Limit compact planning metadata or framed directory and prefix admission
   -h, --help
           Print help
-```
-
-
-## `ravel project inspect-release-archive`
-
-```text
-Read an offline release manifest and estimate required budgets without opening its payloads
-
-Usage: ravel project inspect-release-archive [OPTIONS] <ARCHIVE>
-
-Arguments:
-  <ARCHIVE>  
-
-Options:
-      --at <AT>          Directory from which to resolve repository and project context
-      --expect <EXPECT>  
-      --json             Emit versioned JSON instead of human-readable output
-  -h, --help             Print help
 ```
 
