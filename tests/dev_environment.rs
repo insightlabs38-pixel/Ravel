@@ -66,6 +66,31 @@ fn strict_dev_definition_pins_images_and_renders_only_bounded_loopback_services(
     );
 }
 
+#[test]
+fn tracked_input_configuration_requires_an_immutable_source_and_rejects_aliases() {
+    let t = tempfile::tempdir().unwrap();
+    let cfg = t.path().join("dev.toml");
+    let def = example(&format!("busybox@sha256:{}", "a".repeat(64)));
+    let with_paths = def.replace(
+        "needs=['dep']",
+        "needs=['dep']\ntracked_inputs=['app/site','deps/theme.css']",
+    );
+    let spec = DevSpec::parse(&with_paths).unwrap();
+    assert!(spec.requires_tracked_inputs());
+    assert!(spec.compose_document(1000, 1000).is_err());
+    for paths in ["['../config']", "['app/site','app/site']", "['/absolute']"] {
+        assert!(
+            DevSpec::parse(&with_paths.replace("['app/site','deps/theme.css']", paths)).is_err()
+        );
+    }
+    fs::write(&cfg, &with_paths).unwrap();
+    assert!(
+        !invoke(t.path(), &["dev", "validate", cfg.to_str().unwrap()])
+            .status
+            .success()
+    );
+}
+
 fn invoke(root: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_ravel"))
         .arg("--at")
@@ -609,6 +634,144 @@ ports=[{{target=8080}}]
         assert_eq!(status()["environment"]["source"]["commit"], next);
         success(&project_root, &["down", "demo", "--project"]);
         assert_eq!(status()["environment"]["source"]["snapshot"], second);
+    }
+
+    #[test]
+    #[ignore = "requires Docker Compose and a preloaded trusted image"]
+    fn source_views_bind_only_exact_pinned_component_inputs_read_only() {
+        let t = tempfile::tempdir().unwrap();
+        let [app, lib, root] = ["app", "lib", "project"].map(|n| {
+            let dir = t.path().join(n);
+            fs::create_dir(&dir).unwrap();
+            dir
+        });
+        let app_repo = Repository::initialize(&app).unwrap();
+        let lib_repo = Repository::initialize(&lib).unwrap();
+        let project = Project::initialize(&root, "mounted-dev-tests").unwrap();
+        let image = image();
+        let config = format!(
+            r#"
+schema=1
+[services.web]
+image='{image}'
+needs=['worker']
+tracked_inputs=['app/page','lib/theme']
+ports=[{{target=8080}}]
+argv=['/bin/sh','-eu','-c','test ! -e /ravel/source/app/omitted; cat /ravel/source/app/page /ravel/source/lib/theme > /tmp/index.html; exec httpd -f -p 8080 -h /tmp']
+[services.worker]
+image='{image}'
+tracked_inputs=['lib/theme']
+argv=['/bin/sh','-eu','-c','test ! -e /ravel/source/app; test -f /ravel/source/lib/theme; exec sleep 60']
+"#
+        );
+        for (repo, files) in [
+            (
+                &app_repo,
+                vec![
+                    ("page", "app-v1 "),
+                    ("omitted", "not shared"),
+                    ("development.toml", config.as_str()),
+                ],
+            ),
+            (&lib_repo, vec![("theme", "theme-v1")]),
+        ] {
+            for (path, bytes) in &files {
+                fs::write(repo.info().root.join(path), bytes).unwrap();
+            }
+            repo.stage_files(
+                files
+                    .iter()
+                    .map(|(path, _)| path.parse().unwrap())
+                    .collect(),
+            )
+            .unwrap();
+            commit(repo);
+        }
+        bind(&project, &app_repo, "app");
+        bind(&project, &lib_repo, "lib");
+        let frozen =
+            json_success(invoke(&root, &["project", "snapshot", "create"]))["snapshot"]["id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+        fs::write(app.join("page"), "dirty app").unwrap();
+        fs::write(lib.join("theme"), "dirty theme").unwrap();
+        let status = |sub: &str| success(&root, &[sub, "demo", "--project"]);
+        struct StopProject<'a>(&'a Path);
+        impl Drop for StopProject<'_> {
+            fn drop(&mut self) {
+                let _ = cmd(self.0, &["down", "demo", "--project"]);
+            }
+        }
+        let _stop = StopProject(&root);
+        let launch = |budget: &str| {
+            cmd(
+                &root,
+                &[
+                    "up",
+                    "demo",
+                    "development.toml",
+                    "--snapshot",
+                    &frozen,
+                    "--component",
+                    "app",
+                    "--trusted-docker",
+                    "--source-byte-budget",
+                    budget,
+                ],
+            )
+        };
+        let too_small = launch("22");
+        assert!(!too_small.status.success());
+        assert!(String::from_utf8_lossy(&too_small.stderr).contains("logical byte budget"));
+        let state = json_success(launch("23"));
+        assert_eq!(state["environment"]["source"]["snapshot"], frozen);
+        assert_eq!(state["environment"]["tracked_source_bytes"], 23);
+        let read = || {
+            let p = success(&root, &["port", "demo", "web", "8080", "--project"]);
+            let address = p["address"]
+                .as_str()
+                .unwrap()
+                .parse::<SocketAddr>()
+                .unwrap();
+            get(address, "verified read-only source")
+        };
+        assert!(read().ends_with("app-v1 theme-v1"));
+        let write = cmd(
+            &root,
+            &[
+                "shell",
+                "demo",
+                "worker",
+                "--project",
+                "--",
+                "/bin/sh",
+                "-c",
+                "printf changed > /ravel/source/lib/theme",
+            ],
+        );
+        assert!(!write.status.success());
+        assert!(
+            String::from_utf8_lossy(&write.stderr)
+                .to_ascii_lowercase()
+                .contains("read-only")
+        );
+        fs::rename(app, t.path().join("app-offline")).unwrap();
+        fs::rename(lib, t.path().join("lib-offline")).unwrap();
+        success(&root, &["restart", "demo", "web", "--project"]);
+        assert!(read().ends_with("app-v1 theme-v1"));
+        status("down");
+        let current = status("status");
+        assert_eq!(current["environment"]["desired"], "stopped");
+        assert!(current["environment"]["tracked_source_bytes"].is_null());
+        let env = root.join(".ravel-project/dev/demo");
+        assert!(fs::read_dir(env).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("verified-source-")
+        }));
     }
 
     #[test]

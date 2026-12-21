@@ -231,6 +231,27 @@ impl Repository {
     }
 
     #[cfg(unix)]
+    pub(crate) fn admit_scoped_input_bytes(
+        &self,
+        scope: &ScopedInputs,
+        remaining: &mut u64,
+    ) -> io::Result<()> {
+        if self.info().id != scope.repository || self.info().root != scope.root {
+            return Err(invalid(
+                "scoped inputs belong to a different repository binding",
+            ));
+        }
+        for &(mode, id) in scope.manifest.entries.values() {
+            if mode != Mode::Directory {
+                *remaining = remaining
+                    .checked_sub(self.pool().blob_length(id)?)
+                    .ok_or_else(|| invalid("development source exceeds its logical byte budget"))?;
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
     pub(crate) fn materialize_scoped_inputs(
         &self,
         scope: ScopedInputs,

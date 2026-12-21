@@ -1,5 +1,5 @@
 //! Bounded declarative local development services. The generated Compose
-//! document has no user-defined privileged flags, bind mounts or host network.
+//! document has no user-defined host paths, privileged flags, or host network.
 use crate::{
     format::Mode, object::ObjectId, path::RepoPath, pipeline::valid_image, project::Project,
     project_manifest::valid_name, repository::Repository, selector::Revision,
@@ -45,6 +45,8 @@ pub enum DevSource {
 pub struct PinnedDevDefinition {
     definition: DevSpec,
     source: DevSource,
+    #[cfg(unix)]
+    source_root: std::path::PathBuf,
 }
 
 impl PinnedDevDefinition {
@@ -53,6 +55,11 @@ impl PinnedDevDefinition {
     }
     pub fn source(&self) -> &DevSource {
         &self.source
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn source_root(&self) -> &std::path::Path {
+        &self.source_root
     }
 }
 
@@ -70,7 +77,12 @@ impl Repository {
             config: config.to_string(),
             path: path.as_str().into(),
         };
-        Ok(PinnedDevDefinition { definition, source })
+        Ok(PinnedDevDefinition {
+            definition,
+            source,
+            #[cfg(unix)]
+            source_root: self.info().root.clone(),
+        })
     }
 }
 
@@ -110,7 +122,12 @@ impl Project {
             config: config.to_string(),
             path: path.as_str().into(),
         };
-        Ok(PinnedDevDefinition { definition, source })
+        Ok(PinnedDevDefinition {
+            definition,
+            source,
+            #[cfg(unix)]
+            source_root: self.info().root.clone(),
+        })
     }
 }
 
@@ -154,6 +171,8 @@ pub struct Service {
     #[serde(default)]
     pub ports: Vec<DevPort>,
     pub health: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tracked_inputs: Vec<String>,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -206,6 +225,13 @@ impl DevSpec {
         Ok(ordered)
     }
 
+    /// Whether any service requests a private view of pinned source.
+    pub fn requires_tracked_inputs(&self) -> bool {
+        self.services
+            .values()
+            .any(|service| !service.tracked_inputs.is_empty())
+    }
+
     fn validate(&mut self) -> io::Result<()> {
         if self.schema != 1 || self.services.is_empty() || self.services.len() > 16 {
             return Err(invalid(
@@ -228,6 +254,21 @@ impl DevSpec {
             {
                 return Err(invalid(
                     "invalid service name, image digest, command or resource count",
+                ));
+            }
+            service.tracked_inputs.sort_unstable();
+            if service.tracked_inputs.len() > 128
+                || service
+                    .tracked_inputs
+                    .iter()
+                    .any(|path| path.parse::<RepoPath>().is_err())
+                || service
+                    .tracked_inputs
+                    .windows(2)
+                    .any(|paths| paths[0] == paths[1])
+            {
+                return Err(invalid(
+                    "service inputs must be distinct portable tracked paths",
                 ));
             }
             service.needs.sort_unstable();
@@ -265,11 +306,31 @@ impl DevSpec {
     /// Render exact explicit policy; Compose files from users are never
     /// passed through to Docker. Dollar signs are literals, not host lookups.
     pub fn compose_document(&self, uid: u32, gid: u32) -> io::Result<Vec<u8>> {
+        self.compose_with_inputs(uid, gid, &BTreeMap::new())
+    }
+
+    pub(crate) fn compose_with_inputs(
+        &self,
+        uid: u32,
+        gid: u32,
+        mounts: &BTreeMap<String, std::path::PathBuf>,
+    ) -> io::Result<Vec<u8>> {
         if uid == 0 {
             return Err(invalid("development services require a non-root identity"));
         }
         let mut model = self.clone();
         model.validate()?;
+        if !model
+            .services
+            .iter()
+            .filter(|(_, service)| !service.tracked_inputs.is_empty())
+            .map(|(name, _)| name)
+            .eq(mounts.keys())
+        {
+            return Err(invalid(
+                "each service requires its exact private tracked input view",
+            ));
+        }
         let mut services = BTreeMap::new();
         for (name, service) in &model.services {
             let mut s = json!({
@@ -293,6 +354,18 @@ impl DevSpec {
                 "logging": {"driver":"local","options":{"max-size":"1m","max-file":"2"}},
                 "stop_grace_period": "2s"
             });
+            if let Some(root) = mounts.get(name) {
+                let source = root
+                    .to_str()
+                    .filter(|p| root.is_absolute() && !p.contains('\0'))
+                    .ok_or_else(|| {
+                        invalid("development input view needs an absolute owned path")
+                    })?;
+                s["volumes"] = json!([{
+                    "type":"bind", "source":literal(source), "target":"/ravel/source",
+                    "read_only":true, "bind":{"create_host_path":false}
+                }]);
+            }
             if let Some(health) = &service.health {
                 let test_cmd = std::iter::once(String::from("CMD"))
                     .chain(health.iter().map(|s| literal(s)))

@@ -92,6 +92,9 @@ pub(super) enum DevCommand {
         definition: DefinitionArgs,
         #[arg(long)]
         trusted_docker: bool,
+        /// Maximum logical source bytes for all tracked service inputs (default: 512 MiB).
+        #[arg(long)]
+        source_byte_budget: Option<u64>,
         #[arg(long, conflicts_with = "revision")]
         project: bool,
     },
@@ -140,6 +143,12 @@ pub(super) fn run(cli: &crate::Cli, cmd: &DevCommand) -> io::Result<()> {
         let loaded = definition.load(cli)?;
         let spec = loaded.definition();
         let source = loaded.source();
+        if source.is_none() && spec.requires_tracked_inputs() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "tracked development inputs require --revision or --snapshot",
+            ));
+        }
         let id = spec.identity()?;
         let order = spec.order()?;
         let mut out = io::stdout().lock();
@@ -169,6 +178,7 @@ pub(super) fn run(cli: &crate::Cli, cmd: &DevCommand) -> io::Result<()> {
                 project,
                 trusted_docker,
                 definition,
+                ..
             } => {
                 if !trusted_docker {
                     return Err(io::Error::new(
@@ -195,12 +205,24 @@ pub(super) fn run(cli: &crate::Cli, cmd: &DevCommand) -> io::Result<()> {
         let env = ravel::dev_env::DevEnv::open(&metadata, name, create)?;
         let mut out = io::stdout().lock();
         let value = match cmd {
-            DevCommand::Up { .. } => {
+            DevCommand::Up {
+                source_byte_budget, ..
+            } => {
                 let started = match parsed
                     .ok_or_else(|| io::Error::other("missing development definition"))?
                 {
-                    LoadedDefinition::Local(spec) => env.up(&spec)?,
-                    LoadedDefinition::Pinned(plan) => env.up_pinned(&plan)?,
+                    LoadedDefinition::Local(spec) => {
+                        if source_byte_budget.is_some() {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                "a source budget requires pinned development inputs",
+                            ));
+                        }
+                        env.up(&spec)?
+                    }
+                    LoadedDefinition::Pinned(plan) => {
+                        env.up_pinned_with_source_budget(&plan, *source_byte_budget)?
+                    }
                 };
                 json!({"schema":1,"environment":started})
             }

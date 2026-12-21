@@ -23,6 +23,15 @@ pub(crate) struct ProjectInputs {
     mounts: BTreeMap<String, (Repository, ScopedInputs)>,
 }
 
+impl ProjectInputs {
+    pub(crate) fn admit_source_bytes(&self, remaining: &mut u64) -> io::Result<()> {
+        for (repo, projection) in self.mounts.values() {
+            repo.admit_scoped_input_bytes(projection, remaining)?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 struct MountSelection {
     whole: bool,

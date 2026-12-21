@@ -23,6 +23,7 @@ on:
       - 'src/pipeline.rs'
       - 'tests/oci_runtime.rs'
       - 'src/dev_env.rs'
+      - 'src/dev_env/**'
       - 'src/dev_spec.rs'
       - 'src/cli_dev.rs'
       - 'tests/dev_environment.rs'

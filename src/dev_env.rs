@@ -22,6 +22,9 @@ use std::{
 use tempfile::NamedTempFile;
 use uuid::Uuid;
 
+mod input_stage;
+use input_stage::InputStage;
+
 const CAP: usize = 512 << 10;
 const READY_WAIT: &str = "15";
 
@@ -47,6 +50,8 @@ struct State {
     phase: Phase,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     source: Option<DevSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    inputs: Option<InputStage>,
 }
 
 const LOG_MAGIC: &[u8; 8] = b"RVDLOG1\n";
@@ -74,6 +79,8 @@ pub struct DevStatus {
     pub services: Vec<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<DevSource>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tracked_source_bytes: Option<u64>,
 }
 impl DevEnv {
     pub fn open(metadata: &Path, name: &str, create: bool) -> io::Result<Self> {
@@ -115,23 +122,60 @@ impl DevEnv {
             .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
             .open(file)?;
         fs2::FileExt::try_lock_exclusive(&lock)?;
-        Ok(Self { root, _lock: lock })
+        Ok(Self {
+            root: root.canonicalize()?,
+            _lock: lock,
+        })
     }
 
     pub fn up(&self, spec: &DevSpec) -> io::Result<DevStatus> {
-        self.up_from(spec, None)
+        self.up_from(spec, None, None)
     }
 
     pub fn up_pinned(&self, plan: &PinnedDevDefinition) -> io::Result<DevStatus> {
-        self.up_from(plan.definition(), Some(plan.source().clone()))
+        self.up_pinned_with_source_budget(plan, None)
     }
 
-    fn up_from(&self, spec: &DevSpec, source: Option<DevSource>) -> io::Result<DevStatus> {
+    pub fn up_pinned_with_source_budget(
+        &self,
+        plan: &PinnedDevDefinition,
+        budget: Option<u64>,
+    ) -> io::Result<DevStatus> {
+        self.up_from(plan.definition(), Some(plan), budget)
+    }
+
+    fn up_from(
+        &self,
+        spec: &DevSpec,
+        plan: Option<&PinnedDevDefinition>,
+        budget: Option<u64>,
+    ) -> io::Result<DevStatus> {
+        let pinned_inputs = match (spec.requires_tracked_inputs(), plan) {
+            (true, Some(plan)) => Some(plan),
+            (true, None) => {
+                return Err(invalid(
+                    "tracked development inputs require an immutable source pin",
+                ));
+            }
+            (false, _) if budget.is_some() => {
+                return Err(invalid(
+                    "a source budget requires tracked development inputs",
+                ));
+            }
+            _ => None,
+        };
+        let source = plan.map(|p| p.source().clone());
         let mut state = start_state(self.optional_state()?, spec, source)?;
         let docker = Docker::local(&self.root)?;
-        let uid = rustix::process::geteuid().as_raw();
-        let gid = rustix::process::getegid().as_raw();
-        let compose = state.spec.compose_document(uid, gid)?;
+        let budget = budget.unwrap_or(crate::artifacts::DEFAULT_ARTIFACT_BYTES);
+        if let Some(plan) = pinned_inputs {
+            if let Some(inputs) = &state.inputs {
+                inputs.check(&self.root, &state.spec, budget)?;
+            } else {
+                state.inputs = Some(InputStage::prepare(&self.root, plan, budget)?);
+            }
+        }
+        let compose = self.compose_state(&state)?;
         let previously_active = state.phase == Phase::Active;
         let attempt = if previously_active {
             None
@@ -174,8 +218,7 @@ impl DevEnv {
                     )
                     .is_ok()
                 {
-                    state.phase = Phase::Stopped;
-                    self.persist(&state)?;
+                    self.stop_state(&mut state)?;
                 }
             }
             return Err(e);
@@ -195,10 +238,7 @@ impl DevEnv {
         // files were published. The known isolated Compose name is recoverable
         // from the validated intent, without reading arbitrary Compose files.
         if state.phase == Phase::Starting {
-            let compose = state.spec.compose_document(
-                rustix::process::geteuid().as_raw(),
-                rustix::process::getegid().as_raw(),
-            )?;
+            let compose = self.compose_state(&state)?;
             self.write("compose.json", &compose)?;
             self.write("empty.env", b"")?;
         } else {
@@ -213,8 +253,19 @@ impl DevEnv {
             &["down", "--remove-orphans"],
             Duration::from_secs(20),
         )?;
+        self.stop_state(&mut state)
+    }
+
+    fn stop_state(&self, state: &mut State) -> io::Result<()> {
         state.phase = Phase::Stopped;
-        self.persist(&state)
+        let old = state.inputs.take();
+        self.persist(state)?;
+        // Only remove a generation owned by this environment and still
+        // matching its frozen proof. Foreign or changed bytes stay intact.
+        if let Some(old) = old {
+            let _ = old.remove_verified(&self.root, &state.spec);
+        }
+        Ok(())
     }
 
     pub fn status(&self) -> io::Result<DevStatus> {
@@ -407,6 +458,10 @@ impl DevEnv {
             return Err(invalid("development environment is not active"));
         }
         self.check_document(&state)?;
+        if let Some(inputs) = &state.inputs {
+            inputs.check(&self.root, &state.spec, inputs.logical_bytes())?;
+        }
+
         let docker = Docker::local(&self.root)?;
         self.run(
             &docker,
@@ -547,8 +602,33 @@ impl DevEnv {
                 "development configuration identity differs from durable state",
             ));
         }
+        if state.inputs.is_some()
+            && (!state.spec.requires_tracked_inputs() || state.source.is_none())
+            || state.phase != Phase::Stopped
+                && state.spec.requires_tracked_inputs()
+                && state.inputs.is_none()
+        {
+            return Err(invalid(
+                "development input state does not match its immutable source",
+            ));
+        }
         Ok(Some(state))
     }
+
+    fn compose_state(&self, state: &State) -> io::Result<Vec<u8>> {
+        let mounts = state
+            .inputs
+            .as_ref()
+            .map(|inputs| inputs.mounts(&self.root, &state.spec))
+            .transpose()?
+            .unwrap_or_default();
+        state.spec.compose_with_inputs(
+            rustix::process::geteuid().as_raw(),
+            rustix::process::getegid().as_raw(),
+            &mounts,
+        )
+    }
+
     fn check_document(&self, state: &State) -> io::Result<()> {
         let path = self.root.join("compose.json");
         let env = self.root.join("empty.env");
@@ -561,10 +641,7 @@ impl DevEnv {
             ));
         }
         let actual = crate::io::read_bounded(File::open(path)?, CAP as u64)?;
-        let expected = state.spec.compose_document(
-            rustix::process::geteuid().as_raw(),
-            rustix::process::getegid().as_raw(),
-        )?;
+        let expected = self.compose_state(state)?;
         if actual != expected {
             return Err(invalid(
                 "development Compose definition differs from verified state",
@@ -602,6 +679,7 @@ fn start_state(
             identity,
             spec: spec.clone(),
             source,
+            inputs: None,
             ..old
         },
         Some(_) => {
@@ -615,6 +693,7 @@ fn start_state(
             spec: spec.clone(),
             phase: Phase::Stopped,
             source,
+            inputs: None,
         },
     })
 }
@@ -653,6 +732,7 @@ fn summary(state: &State, services: Vec<Value>) -> DevStatus {
         desired: desired.into(),
         services,
         source: state.source.clone(),
+        tracked_source_bytes: state.inputs.as_ref().map(InputStage::logical_bytes),
     }
 }
 fn require_service(state: &State, name: &str) -> io::Result<()> {
@@ -815,6 +895,7 @@ mod log_attempt_tests {
             spec,
             phase: Phase::Stopped,
             source: None,
+            inputs: None,
         };
         env.write("last.log", b"legacy output").unwrap();
         assert_eq!(env.stopped_log(&state).unwrap(), b"legacy output");
@@ -868,6 +949,7 @@ mod log_attempt_tests {
                 spec: spec.clone(),
                 phase: Phase::Stopped,
                 source: None,
+                inputs: None,
             };
             let original = env.ensure_log_attempt(&old, true).unwrap();
             env.write("last-capture.log", &framed_log(original.id, b"old capture"))
