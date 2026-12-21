@@ -20,7 +20,7 @@ use std::{
 use uuid::Uuid;
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-pub use crate::project_writable_workspace::WritableWorkspace;
+pub use crate::project_writable_workspace::{WorkspaceProposalScope, WritableWorkspace};
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod lfs;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]

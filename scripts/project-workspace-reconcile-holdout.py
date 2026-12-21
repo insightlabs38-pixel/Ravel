@@ -12,6 +12,8 @@ parser.add_argument("engine_git", type=Path)
 parser.add_argument("engine_git_commit")
 parser.add_argument("codec_git", type=Path)
 parser.add_argument("codec_git_commit")
+parser.add_argument("--scoped-conflict", action="store_true",
+                    help="keep a conflicting dependency checkout out of the reconciled proposal")
 args = parser.parse_args()
 ravel, engine_git, codec_git = (p.resolve(strict=True) for p in
                                  [args.ravel, args.engine_git, args.codec_git])
@@ -51,11 +53,17 @@ with tempfile.TemporaryDirectory(prefix="ravel-workspace-reconcile-holdout-") as
             "--mount", f"src/{name}", *edge)
     old = cli(project, "project", "snapshot", "create")["snapshot"]
     checkout = root / "work"
+    provision_scope = () if args.scoped_conflict else ("--component", "engine")
     cli(project, "project", "workspace", "provision", "work",
-        "--from", old["id"], "--into", checkout, "--component", "engine")
+        "--from", old["id"], "--into", checkout, *provision_scope)
     engine = checkout / "engine"
     local = edit(engine, Path("workspace-note.txt"), b"workspace committed edit\n")
     (engine / "workspace-note.txt").write_bytes(b"not committed\n")
+    omitted = None
+    if args.scoped_conflict:
+        omitted = edit(checkout / "codec", Path("provider-note.txt"),
+                       b"divergent dependency edit in the same workspace\n")
+        (checkout / "codec/provider-note.txt").write_bytes(b"untouched dirty dependency bytes\n")
     new_codec = edit(root / "codec", Path("provider-note.txt"), b"independent dependency change\n")
     changed = cli(project, "project", "snapshot", "create",
                   "--expect", old["id"], "--pin", "codec=@")["snapshot"]
@@ -63,8 +71,19 @@ with tempfile.TemporaryDirectory(prefix="ravel-workspace-reconcile-holdout-") as
     strict = cli(project, "project", "workspace", "propose", "work",
                  "--expect", changed["id"], verify=False)
     assert strict.returncode != 0
-    reconciled = cli(project, "project", "workspace", "propose", "work",
-                     "--expect", changed["id"], "--reconcile-from", old["id"])["intent"]
+    command = ("project", "workspace", "propose", "work", "--expect", changed["id"],
+               "--reconcile-from", old["id"])
+    if args.scoped_conflict:
+        for extras in [(), ("--component", "engine", "--include-dependencies")]:
+            conflict = cli(project, *command, *extras, verify=False)
+            assert conflict.returncode != 0
+            assert b"changed the same component" in conflict.stderr
+        offline_codec = root / "offline-writable-codec"
+        (checkout / "codec").rename(offline_codec)
+        scope = ("--component", "engine")
+    else:
+        scope = ()
+    reconciled = cli(project, *command, *scope)["intent"]
     assert reconciled["workspace_base"] == old["id"]
     assert cli(project, "project", "snapshot", "show", "main")["snapshot"]["id"] == changed["id"]
     saved = cli(project, "project", "snapshot", "pending", reconciled["operation"])["intent"]
@@ -73,6 +92,9 @@ with tempfile.TemporaryDirectory(prefix="ravel-workspace-reconcile-holdout-") as
     joined = cli(project, "project", "snapshot", "resume", reconciled["operation"])["snapshot"]
     targets = {row["commit"] for row in joined["pins"]}
     assert targets == {new_codec, local}
+    if args.scoped_conflict:
+        assert omitted not in targets
+        assert (offline_codec / "provider-note.txt").read_bytes() == b"untouched dirty dependency bytes\n"
     final = root / "materialized"
     cli(project, "project", "workspace", "create", "exact", "--from", joined["id"])
     cli(project, "project", "workspace", "materialize", "exact", "--into", final)
@@ -87,4 +109,10 @@ with tempfile.TemporaryDirectory(prefix="ravel-workspace-reconcile-holdout-") as
               "original_checkout_head_untouched": True, "workspace_dirty_bytes_excluded": True,
               "retained_old_workspace_provenance": True, "ordinary_stale_proposal_refused": True,
               "exact_deep_project_verification": True}
+    if args.scoped_conflict:
+        result.update({"unscoped_and_dependency_expansion_conflict_refused": True,
+                       "unselected_writable_dependency_offline": True,
+                       "unselected_dirty_bytes_untouched": True,
+                       "published_dependency_commit": new_codec,
+                       "omitted_writable_dependency_commit": omitted})
     print(json.dumps(result, sort_keys=True))

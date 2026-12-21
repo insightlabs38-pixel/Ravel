@@ -1,0 +1,24 @@
+{
+  "base_snapshot": "a4fd9a9e3293e4c0793aa01fcbd9b219bfc7e517815df180d5e43382ee633525",
+  "component_commits": [
+    "1d48d4ac543056c9d4e32de47feefcd02d009aa503b0955268cc88282561d495",
+    "b078041d110287490fefec8536d4691f18e565f7440d9dab447036b54d04a85c"
+  ],
+  "driver": "scripts/project-workspace-reconcile-holdout.py --scoped-conflict",
+  "exact_deep_project_verification": true,
+  "omitted_writable_dependency_commit": "c325a3ba0ef1c6d359875bd01358270404f61b8bd956fca83bb8d44565b84f5c",
+  "ordinary_stale_proposal_refused": true,
+  "original_checkout_head_untouched": true,
+  "published_dependency_commit": "b078041d110287490fefec8536d4691f18e565f7440d9dab447036b54d04a85c",
+  "published_dependency_snapshot": "3935a858fb87bb70bba1ba05d52506ad56a31028e0ddbe2b778ab2f5bf03c483",
+  "reconciled_snapshot": "6732b7bebaafe849a0c0b9b3c286e2b47cff3dd26015177954cca03c24beed33",
+  "retained_old_workspace_provenance": true,
+  "source_git": {
+    "codec": "da607da739fa6047df13e66a2af6b8bec7c2a498",
+    "engine": "ffb2d2cb74a1de60819b21b939f7209aa53e91c1"
+  },
+  "unscoped_and_dependency_expansion_conflict_refused": true,
+  "unselected_dirty_bytes_untouched": true,
+  "unselected_writable_dependency_offline": true,
+  "workspace_dirty_bytes_excluded": true
+}

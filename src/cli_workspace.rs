@@ -86,11 +86,18 @@ pub(super) enum WorkspaceCommand {
         name: String,
         #[arg(long = "ref", default_value = "main")]
         reference: ravel::refs::BranchName,
+        /// Exact current Snapshot at the target Project ref.
         #[arg(long)]
         expect: ObjectId,
         /// Carry independent committed edits from this exact older workspace base.
         #[arg(long)]
         reconcile_from: Option<ObjectId>,
+        /// Carry only these exact writable component names or UUIDs; others keep their published pins.
+        #[arg(long = "component")]
+        components: Vec<String>,
+        /// Also carry selected components' explicitly declared dependencies.
+        #[arg(long, requires = "components")]
+        include_dependencies: bool,
     },
     /// Project selected Git LFS payloads from one pinned view and approved offline store.
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -164,10 +171,21 @@ pub(super) fn run(
             reference,
             expect,
             reconcile_from,
+            components,
+            include_dependencies,
         } => crate::cli_snapshot::output_intent(
             cli,
             out,
-            &p.propose_workspace_from(name, reference, *expect, reconcile_from.unwrap_or(*expect))?,
+            &p.propose_workspace_scoped(
+                name,
+                reference,
+                *expect,
+                reconcile_from.unwrap_or(*expect),
+                ravel::project_workspace::WorkspaceProposalScope {
+                    components,
+                    include_dependencies: *include_dependencies,
+                },
+            )?,
         ),
         WorkspaceCommand::Create { name, from } => one(cli, out, &p.create_workspace(name, from)?),
         WorkspaceCommand::Open { name } => one(cli, out, &p.select_workspace(name)?),

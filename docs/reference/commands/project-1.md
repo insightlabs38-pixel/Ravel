@@ -425,11 +425,15 @@ Options:
       --ref <REFERENCE>
           [default: main]
       --expect <EXPECT>
-          
+          Exact current Snapshot at the target Project ref
       --json
           Emit versioned JSON instead of human-readable output
       --reconcile-from <RECONCILE_FROM>
           Carry independent committed edits from this exact older workspace base
+      --component <COMPONENTS>
+          Carry only these exact writable component names or UUIDs; others keep their published pins
+      --include-dependencies
+          Also carry selected components' explicitly declared dependencies
   -h, --help
           Print help
 ```

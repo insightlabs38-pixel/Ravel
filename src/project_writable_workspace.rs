@@ -100,6 +100,15 @@ pub(crate) fn still_registered(
     .map_err(sql_error)
 }
 
+/// Which independent writable checkout heads to carry into a proposal.
+/// No selectors means all provisioned checkout heads, not owner branches.
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[derive(Clone, Copy, Default)]
+pub struct WorkspaceProposalScope<'a> {
+    pub components: &'a [String],
+    pub include_dependencies: bool,
+}
+
 pub(crate) struct WritableBindings {
     root: PathBuf,
     claim: WorkspaceClaim,
@@ -379,6 +388,30 @@ mod provision {
             expected: ObjectId,
             workspace_base: ObjectId,
         ) -> io::Result<crate::snapshots::SnapshotIntent> {
+            self.propose_workspace_scoped(
+                name,
+                reference,
+                expected,
+                workspace_base,
+                WorkspaceProposalScope::default(),
+            )
+        }
+
+        /// Carry only the explicitly selected committed checkout heads.
+        /// Other component pins come from the exact expected Project tip.
+        pub fn propose_workspace_scoped(
+            &self,
+            name: &str,
+            reference: &BranchName,
+            expected: ObjectId,
+            workspace_base: ObjectId,
+            scope: WorkspaceProposalScope<'_>,
+        ) -> io::Result<crate::snapshots::SnapshotIntent> {
+            if scope.components.is_empty() && scope.include_dependencies {
+                return Err(invalid(
+                    "workspace proposal dependencies require selected components",
+                ));
+            }
             let view = self.workspace(Some(name))?;
             if view.snapshot != workspace_base {
                 return Err(conflict(
@@ -408,6 +441,15 @@ mod provision {
                     "Project composition changed since workspace provisioning",
                 ));
             }
+            let selected = if scope.components.is_empty() {
+                None
+            } else {
+                Some(crate::project_workspace::select_components(
+                    &manifest.manifest,
+                    scope.components,
+                    scope.include_dependencies,
+                )?)
+            };
             let _lock = owner_lock(self, view.id)?;
             let db = self.connection()?;
             if move_pending(&db, view.id)? {
@@ -425,6 +467,24 @@ mod provision {
                 .iter()
                 .map(|component| (component.id, component))
                 .collect();
+            if let Some(ids) = &selected {
+                // Check the entire selection before resolving any mutable
+                // checkout path or copying its objects to an owner pool.
+                for id in ids {
+                    let component = by_id.get(id).ok_or_else(|| {
+                        invalid("selected workspace component is absent from the exact manifest")
+                    })?;
+                    if !physical.contains(&component.name) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::NotFound,
+                            format!(
+                                "workspace component {} has no writable checkout",
+                                component.name
+                            ),
+                        ));
+                    }
+                }
+            }
             let published_pins: BTreeMap<_, _> = published
                 .pins
                 .iter()
@@ -433,6 +493,12 @@ mod provision {
             let mut edits = Vec::new();
             let mut conflicts = Vec::new();
             for pin in &base.pins {
+                if selected
+                    .as_ref()
+                    .is_some_and(|ids| !ids.contains(&pin.component))
+                {
+                    continue;
+                }
                 let component = by_id
                     .get(&pin.component)
                     .ok_or_else(|| invalid("workspace component is no longer in the manifest"))?;
@@ -1405,6 +1471,139 @@ mod tests {
         );
         assert_eq!(f.app.read_branch(&main).unwrap(), owner_app);
         assert_eq!(f.lib.read_branch(&main).unwrap(), owner_lib);
+    }
+
+    #[test]
+    fn scoped_proposal_ignores_unselected_writable_checkouts_without_copying_their_commits() {
+        let f = Fixture::new();
+        let workspace = f.provision("same-checkouts");
+        let main: BranchName = "main".parse().unwrap();
+        let base = f.snapshot.id;
+        let app = Repository::open(&workspace.components["app"]).unwrap();
+        let lib = Repository::open(&workspace.components["lib"]).unwrap();
+        let owner_lib = f.lib.read_branch(&main).unwrap().unwrap();
+        let app_edit = commit(&app, b"application candidate only");
+        let lib_edit = commit(
+            &lib,
+            b"independent library candidate kept out of this proposal",
+        );
+        fs::write(lib.info().root.join("file"), b"dirty library state").unwrap();
+        let offline_lib = f.temp.path().join("offline-independent-lib");
+        fs::rename(&workspace.components["lib"], &offline_lib).unwrap();
+
+        let run = |choices: &[&str]| {
+            let components: Vec<_> = choices.iter().map(|s| (*s).to_owned()).collect();
+            f.project.propose_workspace_scoped(
+                "same-checkouts",
+                &main,
+                base,
+                base,
+                WorkspaceProposalScope {
+                    components: &components,
+                    include_dependencies: false,
+                },
+            )
+        };
+        assert!(run(&["missing"]).is_err());
+        assert!(run(&["app", "app"]).is_err());
+        assert!(run(&["lib"]).is_err());
+        assert!(f.project.snapshot_intents(50).unwrap().is_empty());
+        let intent = run(&["app"]).unwrap();
+        assert_eq!(intent.workspace_origin, Some(workspace.id));
+        assert_eq!(f.project.snapshot_ref(&main).unwrap(), Some(base));
+        let pins: BTreeMap<_, _> = intent
+            .snapshot
+            .pins
+            .iter()
+            .map(|pin| (pin.repository, pin.commit))
+            .collect();
+        assert_eq!(pins[&app.info().id], app_edit);
+        assert_eq!(pins[&lib.info().id], owner_lib);
+        assert!(
+            f.lib
+                .inspect_revision(&crate::selector::Revision::Commit(lib_edit))
+                .is_err()
+        );
+        assert_eq!(f.lib.read_branch(&main).unwrap(), Some(owner_lib));
+        assert_eq!(
+            fs::read(offline_lib.join("file")).unwrap(),
+            b"dirty library state"
+        );
+        f.project.resume_snapshot(intent.operation).unwrap();
+        let selected = f.temp.path().join("selected-workspace-proposal");
+        f.project
+            .materialize_snapshot(&SnapshotSelector::Id(intent.snapshot.id), &selected)
+            .unwrap();
+        assert_eq!(
+            fs::read(selected.join("extension/app/file")).unwrap(),
+            b"application candidate only"
+        );
+        assert_eq!(
+            fs::read(selected.join("dependencies/lib/file")).unwrap(),
+            b"pinned library"
+        );
+    }
+
+    #[test]
+    fn scoped_reconcile_preserves_newer_published_pins_for_omitted_components() {
+        let f = Fixture::new();
+        let writable = f.provision("before-upstream");
+        let main: BranchName = "main".parse().unwrap();
+        let app = Repository::open(&writable.components["app"]).unwrap();
+        let lib = Repository::open(&writable.components["lib"]).unwrap();
+        let app_edit = commit(&app, b"independent application candidate");
+        let lib_edit = commit(&lib, b"divergent local library candidate");
+        let newer = commit(&f.lib, b"upstream library published separately");
+        let advertised = f
+            .project
+            .prepare_snapshot(
+                &main,
+                Some(f.snapshot.id),
+                &BTreeMap::from([("lib".into(), crate::selector::Revision::Commit(newer))]),
+            )
+            .unwrap();
+        let tip = f.project.resume_snapshot(advertised.operation).unwrap();
+        let all = f
+            .project
+            .propose_workspace_from("before-upstream", &main, tip.id, f.snapshot.id);
+        assert!(
+            all.unwrap_err()
+                .to_string()
+                .contains("changed the same component")
+        );
+        let scoped = f
+            .project
+            .propose_workspace_scoped(
+                "before-upstream",
+                &main,
+                tip.id,
+                f.snapshot.id,
+                WorkspaceProposalScope {
+                    // Resolve an exact UUID as well as the commonly used name.
+                    components: &[f
+                        .snapshot
+                        .pins
+                        .iter()
+                        .find(|pin| pin.repository == app.info().id)
+                        .unwrap()
+                        .component
+                        .to_string()],
+                    include_dependencies: false,
+                },
+            )
+            .unwrap();
+        assert_eq!(scoped.snapshot.parents, vec![tip.id]);
+        let pins: BTreeMap<_, _> = scoped
+            .snapshot
+            .pins
+            .iter()
+            .map(|pin| (pin.repository, pin.commit))
+            .collect();
+        assert_eq!(pins[&app.info().id], app_edit);
+        assert_eq!(pins[&lib.info().id], newer);
+        assert_ne!(pins[&lib.info().id], lib_edit);
+        assert_eq!(f.project.snapshot_ref(&main).unwrap(), Some(tip.id));
+        assert_eq!(lib.read_branch(&main).unwrap(), Some(lib_edit));
     }
 
     #[test]
