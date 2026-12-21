@@ -1,0 +1,29 @@
+{
+  "binary_sha256": "26ef4b5e4d47a57bf375eb67e6150b40a30abfbf2f32d3d31d59d0b724acef81",
+  "checkout_created": false,
+  "driver": "scripts/gitlink-default-qemu-holdout.py",
+  "fixture_scope": "One selected QEMU v1.0 SHA-1 ancestry; seven pins at the exact tip. No checkout or external donor was requested.",
+  "git_donor_or_network_required": false,
+  "git_tip": "1c8a881daaca6fe0646a425b0970fb3ad25f6732",
+  "implementation_revision": "4efe34e722a6bb5adf82665b2d6decd95c688c7d2e86484767b638f73dbb792a",
+  "independent_git_fsck_full_strict": "pass",
+  "input": "QEMU v1.0",
+  "native_objects": {
+    "blobs": 42114,
+    "commits": 17426,
+    "tags": 0,
+    "trees": 32492
+  },
+  "ordered_commit_parent_rows": 17426,
+  "ordinary_cli_import": true,
+  "pins": {
+    "roms/SLOF": "32e3430c018ceb8413cb808477449d1968c42497",
+    "roms/ipxe": "7aee315f61aaf1be6d2fff26339f28a1137231a5",
+    "roms/openbios": "ff61d973e5a4a68b29e485b3f88e6a2d1d96cf45",
+    "roms/qemu-palcode": "7abb12f60eb3069019e9497e193733d77d8f0722",
+    "roms/seabios": "8e301472e324b6d6496d8b4ffc66863e99d7a505",
+    "roms/sgabios": "23d474943dcd55d0550a3d20b3d30e9040a4f15b",
+    "roms/vgabios": "19ea12c230ded95928ecaef0db47a82231c2e485"
+  },
+  "source_git_unavailable_during_native_verification_and_export": true
+}
