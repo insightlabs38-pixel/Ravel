@@ -89,6 +89,9 @@ pub(super) enum WorkspaceCommand {
         /// Explain prospective pins and competing changes without preparing an intent.
         #[arg(long)]
         plan: bool,
+        /// List mounted paths changed in each inspected checkout relative to its exact base.
+        #[arg(long, requires = "plan")]
+        paths: bool,
         /// Exact current Snapshot at the target Project ref.
         #[arg(long)]
         expect: ObjectId,
@@ -173,18 +176,27 @@ pub(super) fn run(
             name,
             reference,
             plan,
+            paths,
             expect,
             reconcile_from,
             components,
             include_dependencies,
         } => {
+            if *paths && !*plan {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "--paths is only available with --plan",
+                ));
+            }
             let from = reconcile_from.unwrap_or(*expect);
             let scope = ravel::project_workspace::WorkspaceProposalScope {
                 components,
                 include_dependencies: *include_dependencies,
             };
             if *plan {
-                let proof = p.plan_workspace_proposal(name, reference, *expect, from, scope)?;
+                let proof = p.plan_workspace_proposal_profile(
+                    name, reference, *expect, from, scope, *paths,
+                )?;
                 if cli.json {
                     writeln!(
                         out,
@@ -212,6 +224,11 @@ pub(super) fn run(
                             Conflict => "conflicting component heads",
                         };
                         writeln!(out, "{}: {status}", row.name)?;
+                        if let Some(paths) = &row.changed_paths {
+                            for path in paths {
+                                writeln!(out, "  {}", path.escape_debug())?;
+                            }
+                        }
                     }
                     Ok(())
                 }

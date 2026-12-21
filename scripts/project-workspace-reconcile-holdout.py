@@ -78,11 +78,12 @@ with tempfile.TemporaryDirectory(prefix="ravel-workspace-reconcile-holdout-") as
     failed_plan = None
     if args.scoped_conflict:
         if args.preview_plan:
-            failed_plan = cli(project, *command, "--plan")["workspace_proposal_plan"]
+            failed_plan = cli(project, *command, "--plan", "--paths")["workspace_proposal_plan"]
             assert failed_plan["conflicts"] == 1 and failed_plan["carried_components"] == 1
             collision = next(row for row in failed_plan["components"] if row["name"] == "codec")
             assert collision["disposition"] == "conflict"
             assert collision["published_commit"] == new_codec and collision["checkout_commit"] == omitted
+            assert collision["changed_paths"] == ["src/codec/provider-note.txt"]
         for extras in [(), ("--component", "engine", "--include-dependencies")]:
             conflict = cli(project, *command, *extras, verify=False)
             assert conflict.returncode != 0
@@ -94,16 +95,21 @@ with tempfile.TemporaryDirectory(prefix="ravel-workspace-reconcile-holdout-") as
         scope = ()
     plan = None
     if args.preview_plan:
-        plan = cli(project, *command, *scope, "--plan")["workspace_proposal_plan"]
+        refused_path_change = cli(project, *command, *scope, "--paths", verify=False)
+        assert refused_path_change.returncode != 0 and b"--plan" in refused_path_change.stderr
+        plan = cli(project, *command, *scope, "--plan", "--paths")["workspace_proposal_plan"]
         assert plan["workspace_name"] == "work"
         assert plan["base_snapshot"] == old["id"] and plan["published_snapshot"] == changed["id"]
         assert plan["carried_components"] == 1 and plan["conflicts"] == 0
-        assert not plan["publication_eligible"]
+        assert not plan["publication_eligible"] and not plan["payloads_verified"]
+        assert plan["path_comparison"]
         rows = {row["name"]: row for row in plan["components"]}
         assert rows["engine"]["disposition"] == "carry"
         assert rows["engine"]["checkout_commit"] == local
+        assert rows["engine"]["changed_paths"] == ["src/engine/workspace-note.txt"]
         assert rows["codec"]["disposition"] == ("not_selected" if args.scoped_conflict else "pinned_only")
         assert rows["codec"]["checkout_commit"] is None
+        assert "changed_paths" not in rows["codec"]
         assert rows["codec"]["published_commit"] == new_codec
         assert cli(root / "engine", "show", f"commit:{local}", verify=False).returncode != 0
         assert cli(project, "project", "snapshot", "show", "main")["snapshot"]["id"] == changed["id"]

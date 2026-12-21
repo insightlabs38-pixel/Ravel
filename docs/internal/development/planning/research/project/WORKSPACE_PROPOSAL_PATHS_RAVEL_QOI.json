@@ -1,0 +1,172 @@
+{
+  "experiment": "exact mounted path evidence for read-only Workspace proposal planning",
+  "method": "Observe committed base and head Tree metadata; do not open unselected checkout, read file bodies, write owner objects or record a proposal.",
+  "platform": "native Linux x86-64",
+  "reproduce": "python3 scripts/project-workspace-reconcile-holdout.py RAVEL RAVEL_GIT RAVEL_COMMIT QOI_GIT QOI_COMMIT --preview-plan --plan-paths [--scoped-conflict]",
+  "results": {
+    "partial": {
+      "base_snapshot": "b9d49eeb0c9dec347a1e625829b18e11eb3fc85c4f04ec7ab8775c1c661cb8a8",
+      "component_commits": [
+        "bb269425456402e36ed6c8c68b919c9ea10d11b3551b8c37ecf263a995b5e4f0",
+        "ee8c3f5e3bf01127a384c0e4a5583cceeb104b366e6d06e9a09778a091a0cee7"
+      ],
+      "exact_deep_project_verification": true,
+      "ordinary_stale_proposal_refused": true,
+      "original_checkout_head_untouched": true,
+      "plan_never_copied_candidate_to_owner": true,
+      "published_dependency_snapshot": "a846ed36c441d2816b6b3a5e9ac60d02b9d438ae98d7fd13ed62a07dbc1577f5",
+      "read_only_plan": {
+        "base_snapshot": "b9d49eeb0c9dec347a1e625829b18e11eb3fc85c4f04ec7ab8775c1c661cb8a8",
+        "carried_components": 1,
+        "components": [
+          {
+            "base_commit": "f8cc0ffc12b48fda6ce09199f9de3af6729f32b6ff51841bb0660d34b74e6c7e",
+            "changed_paths": [
+              "src/engine/workspace-note.txt"
+            ],
+            "checkout_commit": "ee8c3f5e3bf01127a384c0e4a5583cceeb104b366e6d06e9a09778a091a0cee7",
+            "checkout_tree": "a5d46bf993bcbefa8de2926e3851cdb24371fc14183caa33d5159ffd9e8e27bc",
+            "component": "6f6945e5-9d8a-4e46-892a-c9f98ce7deda",
+            "disposition": "carry",
+            "mount": "src/engine",
+            "name": "engine",
+            "published_commit": "f8cc0ffc12b48fda6ce09199f9de3af6729f32b6ff51841bb0660d34b74e6c7e"
+          },
+          {
+            "base_commit": "ec81f6110c7ab58dcf2623bd37309051bf164463aedbe512ab5ff72a52e9212b",
+            "checkout_commit": null,
+            "checkout_tree": null,
+            "component": "6ffd50b2-59a4-4445-a4f5-04c9adb1db90",
+            "disposition": "pinned_only",
+            "mount": "src/codec",
+            "name": "codec",
+            "published_commit": "bb269425456402e36ed6c8c68b919c9ea10d11b3551b8c37ecf263a995b5e4f0"
+          }
+        ],
+        "conflicts": 0,
+        "manifest": "f91c8225fcc02930154eef0613c5eb782df4e360344ec14251816ebb65968e4d",
+        "path_comparison": true,
+        "payloads_verified": false,
+        "project": "d88b0c96-3f52-48f0-aeac-e445b8d0d6f0",
+        "publication_eligible": false,
+        "published_snapshot": "a846ed36c441d2816b6b3a5e9ac60d02b9d438ae98d7fd13ed62a07dbc1577f5",
+        "reference": "main",
+        "workspace": "8d83dca3-1ea2-43ec-b0a9-e4df4afeebd0",
+        "workspace_name": "work"
+      },
+      "reconciled_snapshot": "95ace16240c9490c15bc843575c126508b9da81be325bf59ee4af91e79409a88",
+      "retained_old_workspace_provenance": true,
+      "source_git": {
+        "codec": "ffb2d2cb74a1de60819b21b939f7209aa53e91c1",
+        "engine": "4f3229a684bb37d8e3199dda6edb552123de33da720477d13dad545b56852e1c"
+      },
+      "unscoped_conflict_plan": null,
+      "workspace_dirty_bytes_excluded": true
+    },
+    "scoped": {
+      "base_snapshot": "a6a6abfce60e069fcc804328fb0df99f157ba5527ae87053c33e1301eedba286",
+      "component_commits": [
+        "0b710ed5b9268c7e1d4953c072b9a733eb58853403df69fe0d9fffd8d29707a9",
+        "54141b7a26f5e47ba8dae4880301190b2fe7e9ff63b2d8f4c6f32fbc0f6a2ac8"
+      ],
+      "exact_deep_project_verification": true,
+      "omitted_writable_dependency_commit": "8e64df94f7d6cf752c009a0f509b033ca6889400d5f75445dfe42edb635ab2da",
+      "ordinary_stale_proposal_refused": true,
+      "original_checkout_head_untouched": true,
+      "plan_never_copied_candidate_to_owner": true,
+      "published_dependency_commit": "54141b7a26f5e47ba8dae4880301190b2fe7e9ff63b2d8f4c6f32fbc0f6a2ac8",
+      "published_dependency_snapshot": "81f83a96be425779c510cc9b7123a4d38384cc36cef965f9257aeb8a7256d174",
+      "read_only_plan": {
+        "base_snapshot": "a6a6abfce60e069fcc804328fb0df99f157ba5527ae87053c33e1301eedba286",
+        "carried_components": 1,
+        "components": [
+          {
+            "base_commit": "f8cc0ffc12b48fda6ce09199f9de3af6729f32b6ff51841bb0660d34b74e6c7e",
+            "changed_paths": [
+              "src/engine/workspace-note.txt"
+            ],
+            "checkout_commit": "0b710ed5b9268c7e1d4953c072b9a733eb58853403df69fe0d9fffd8d29707a9",
+            "checkout_tree": "a5d46bf993bcbefa8de2926e3851cdb24371fc14183caa33d5159ffd9e8e27bc",
+            "component": "91e48824-fb6e-41fd-a176-0eb9b85edf7d",
+            "disposition": "carry",
+            "mount": "src/engine",
+            "name": "engine",
+            "published_commit": "f8cc0ffc12b48fda6ce09199f9de3af6729f32b6ff51841bb0660d34b74e6c7e"
+          },
+          {
+            "base_commit": "ec81f6110c7ab58dcf2623bd37309051bf164463aedbe512ab5ff72a52e9212b",
+            "checkout_commit": null,
+            "checkout_tree": null,
+            "component": "ebe02a47-aaf9-4dda-a04e-dc0cc4d6fafe",
+            "disposition": "not_selected",
+            "mount": "src/codec",
+            "name": "codec",
+            "published_commit": "54141b7a26f5e47ba8dae4880301190b2fe7e9ff63b2d8f4c6f32fbc0f6a2ac8"
+          }
+        ],
+        "conflicts": 0,
+        "manifest": "77847d16c134f181a6dc84ceceee3d03ddfc391cd7314844180ad59b7da24a61",
+        "path_comparison": true,
+        "payloads_verified": false,
+        "project": "bf5fa7e9-2b8d-44ba-a8a2-41b29bc645e4",
+        "publication_eligible": false,
+        "published_snapshot": "81f83a96be425779c510cc9b7123a4d38384cc36cef965f9257aeb8a7256d174",
+        "reference": "main",
+        "workspace": "1b453cdc-35b9-4fec-9675-8701b3710cd1",
+        "workspace_name": "work"
+      },
+      "reconciled_snapshot": "ad005760150dc940f83fbb87481e747475a078f1d7aa57f003159380b281d1d0",
+      "retained_old_workspace_provenance": true,
+      "source_git": {
+        "codec": "ffb2d2cb74a1de60819b21b939f7209aa53e91c1",
+        "engine": "4f3229a684bb37d8e3199dda6edb552123de33da720477d13dad545b56852e1c"
+      },
+      "unscoped_and_dependency_expansion_conflict_refused": true,
+      "unscoped_conflict_plan": {
+        "base_snapshot": "a6a6abfce60e069fcc804328fb0df99f157ba5527ae87053c33e1301eedba286",
+        "carried_components": 1,
+        "components": [
+          {
+            "base_commit": "f8cc0ffc12b48fda6ce09199f9de3af6729f32b6ff51841bb0660d34b74e6c7e",
+            "changed_paths": [
+              "src/engine/workspace-note.txt"
+            ],
+            "checkout_commit": "0b710ed5b9268c7e1d4953c072b9a733eb58853403df69fe0d9fffd8d29707a9",
+            "checkout_tree": "a5d46bf993bcbefa8de2926e3851cdb24371fc14183caa33d5159ffd9e8e27bc",
+            "component": "91e48824-fb6e-41fd-a176-0eb9b85edf7d",
+            "disposition": "carry",
+            "mount": "src/engine",
+            "name": "engine",
+            "published_commit": "f8cc0ffc12b48fda6ce09199f9de3af6729f32b6ff51841bb0660d34b74e6c7e"
+          },
+          {
+            "base_commit": "ec81f6110c7ab58dcf2623bd37309051bf164463aedbe512ab5ff72a52e9212b",
+            "changed_paths": [
+              "src/codec/provider-note.txt"
+            ],
+            "checkout_commit": "8e64df94f7d6cf752c009a0f509b033ca6889400d5f75445dfe42edb635ab2da",
+            "checkout_tree": "ddcb1db97e8244518dbb37be953d542d6dc35229c64e81c104e99aabf8617437",
+            "component": "ebe02a47-aaf9-4dda-a04e-dc0cc4d6fafe",
+            "disposition": "conflict",
+            "mount": "src/codec",
+            "name": "codec",
+            "published_commit": "54141b7a26f5e47ba8dae4880301190b2fe7e9ff63b2d8f4c6f32fbc0f6a2ac8"
+          }
+        ],
+        "conflicts": 1,
+        "manifest": "77847d16c134f181a6dc84ceceee3d03ddfc391cd7314844180ad59b7da24a61",
+        "path_comparison": true,
+        "payloads_verified": false,
+        "project": "bf5fa7e9-2b8d-44ba-a8a2-41b29bc645e4",
+        "publication_eligible": false,
+        "published_snapshot": "81f83a96be425779c510cc9b7123a4d38384cc36cef965f9257aeb8a7256d174",
+        "reference": "main",
+        "workspace": "1b453cdc-35b9-4fec-9675-8701b3710cd1",
+        "workspace_name": "work"
+      },
+      "unselected_dirty_bytes_untouched": true,
+      "unselected_writable_dependency_offline": true,
+      "workspace_dirty_bytes_excluded": true
+    }
+  }
+}

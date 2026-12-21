@@ -132,6 +132,10 @@ pub struct WorkspaceProposalComponent {
     pub published_commit: String,
     pub checkout_commit: Option<String>,
     pub checkout_tree: Option<String>,
+    /// Mounted paths changed by the checkout relative to its exact base;
+    /// None means that this checkout was not inspected for paths.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changed_paths: Option<Vec<String>>,
     pub disposition: WorkspaceProposalDisposition,
 }
 
@@ -147,6 +151,8 @@ pub struct WorkspaceProposalPlan {
     pub manifest: String,
     pub carried_components: usize,
     pub conflicts: usize,
+    pub path_comparison: bool,
+    pub payloads_verified: bool,
     pub publication_eligible: bool,
     pub components: Vec<WorkspaceProposalComponent>,
 }
@@ -457,8 +463,14 @@ mod provision {
         ) -> io::Result<crate::snapshots::SnapshotIntent> {
             let view = self.workspace(Some(name))?;
             let _lock = owner_lock(self, view.id)?;
-            let plan =
-                self.observe_workspace_proposal(&view, reference, expected, workspace_base, scope)?;
+            let plan = self.observe_workspace_proposal(
+                &view,
+                reference,
+                expected,
+                workspace_base,
+                scope,
+                false,
+            )?;
             if plan.proof.conflicts != 0 {
                 let colliding = plan
                     .proof
@@ -517,13 +529,39 @@ mod provision {
             workspace_base: ObjectId,
             scope: WorkspaceProposalScope<'_>,
         ) -> io::Result<WorkspaceProposalPlan> {
+            self.plan_workspace_proposal_profile(
+                name,
+                reference,
+                expected,
+                workspace_base,
+                scope,
+                false,
+            )
+        }
+
+        pub fn plan_workspace_proposal_profile(
+            &self,
+            name: &str,
+            reference: &BranchName,
+            expected: ObjectId,
+            workspace_base: ObjectId,
+            scope: WorkspaceProposalScope<'_>,
+            paths: bool,
+        ) -> io::Result<WorkspaceProposalPlan> {
             let view = self.workspace(Some(name))?;
             if registered_root(&self.connection()?, view.id)?.is_none() {
                 return Err(invalid("workspace has no independent writable checkouts"));
             }
             let _lock = observation_lock(self, view.id)?;
-            self.observe_workspace_proposal(&view, reference, expected, workspace_base, scope)
-                .map(|plan| plan.proof)
+            self.observe_workspace_proposal(
+                &view,
+                reference,
+                expected,
+                workspace_base,
+                scope,
+                paths,
+            )
+            .map(|plan| plan.proof)
         }
 
         fn observe_workspace_proposal(
@@ -533,6 +571,7 @@ mod provision {
             expected: ObjectId,
             workspace_base: ObjectId,
             scope: WorkspaceProposalScope<'_>,
+            paths: bool,
         ) -> io::Result<PlannedProposal> {
             use WorkspaceProposalDisposition::*;
             if scope.components.is_empty() && scope.include_dependencies {
@@ -618,6 +657,8 @@ mod provision {
             let mut edits = Vec::new();
             let mut rows = Vec::new();
             let mut conflicts = 0;
+            let mut tree_budget = 2_000_000usize;
+            let mut path_budget = 32usize << 20;
             for pin in &base.pins {
                 let component = by_id
                     .get(&pin.component)
@@ -633,6 +674,7 @@ mod provision {
                     published_commit: incoming.commit.to_string(),
                     checkout_commit: None,
                     checkout_tree: None,
+                    changed_paths: None,
                     disposition: NotSelected,
                 };
                 row.disposition = if selected
@@ -648,6 +690,34 @@ mod provision {
                         checkout.inspect_revision(&crate::selector::Revision::Current)?;
                     row.checkout_commit = Some(revision.id.to_string());
                     row.checkout_tree = Some(revision.commit.root.to_string());
+                    if paths {
+                        let (old, new) = crate::tree_review::changed_tree_files(
+                            &checkout,
+                            pin.tree,
+                            revision.commit.root,
+                            &mut tree_budget,
+                        )?;
+                        let changed = old.keys().chain(new.keys()).collect::<BTreeSet<_>>();
+                        let mut mounted = Vec::new();
+                        for path in changed {
+                            if old.get(path) == new.get(path) {
+                                continue;
+                            }
+                            let full: crate::path::RepoPath =
+                                format!("{}/{}", component.mount, path.as_str())
+                                    .parse()
+                                    .map_err(io::Error::other)?;
+                            path_budget = path_budget
+                                .checked_sub(full.as_str().len() + 16)
+                                .ok_or_else(|| {
+                                    invalid(
+                                        "workspace proposal path report exceeds its byte budget",
+                                    )
+                                })?;
+                            mounted.push(full.as_str().to_owned());
+                        }
+                        row.changed_paths = Some(mounted);
+                    }
                     if revision.id == pin.commit {
                         if incoming.commit == pin.commit {
                             Unchanged
@@ -686,6 +756,8 @@ mod provision {
                 manifest: manifest.id.to_string(),
                 carried_components: edits.len(),
                 conflicts,
+                path_comparison: paths,
+                payloads_verified: false,
                 publication_eligible: false,
                 components: rows,
             };
