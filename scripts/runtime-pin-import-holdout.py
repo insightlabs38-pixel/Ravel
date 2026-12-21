@@ -148,6 +148,12 @@ with tempfile.TemporaryDirectory(prefix="ravel-pin-import-") as tmp:
     cli(restored, "pipeline", "export-artifact", artifact["id"], "--into", recovered, *scope)
     for name in ("bin", "bin.copy"):
         assert read_id(sample) == read_id(recovered / name)
+    ordinary = root / "portable-executable-content"
+    separate = cli(restored, "pipeline", "artifact-file", artifact["id"], "bin", "--into",
+                   ordinary, "--artifact-budget", str(sample.stat().st_size), *scope)["artifact_file"]
+    assert separate["materialized_mode"] == "ordinary"
+    assert separate["source"]["mode"] == 2
+    assert ordinary.stat().st_mode & 0o177 == 0 and read_id(ordinary) == read_id(sample)
     denied = raw(restored, "pipeline", "preview", artifact["id"], "--run", run["id"],
                  "--task", "package", "--requests", "1", "--spool-budget", str(total), *scope)
     assert denied.returncode and not denied.stdout and b"Run" in denied.stderr, denied
@@ -171,6 +177,8 @@ with tempfile.TemporaryDirectory(prefix="ravel-pin-import-") as tmp:
                 server.kill()
     print(json.dumps(dict(
         projected_bytes=index_size, exact_archive_and_runtime_projection=True,
+        portable_executable_bytes=separate["source"]["bytes"],
+        original_executable_mode=separate["source"]["mode"],
         artifact=artifact["id"], backup=backup["backup"], bytes=total,
         payload_bytes=result["distinct_payload_bytes"], native_sha256=read_id(sample),
         matches_both_occurrences=True, sender_and_archive_offline=True,

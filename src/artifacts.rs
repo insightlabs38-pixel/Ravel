@@ -99,6 +99,14 @@ pub(crate) fn exact_path_set(paths: &[RepoPath]) -> io::Result<std::collections:
     Ok(selected)
 }
 
+/// Exact file bytes with their original manifest mode recorded separately.
+#[derive(Debug, Serialize)]
+pub struct PortableArtifactFile {
+    pub artifact: String,
+    pub source: ArtifactEntry,
+    pub materialized_mode: &'static str,
+}
+
 impl Artifact {
     /// Validate identity alone. Callers that consume bodies must separately
     /// admit logical work against the budget for that operation.
@@ -610,6 +618,63 @@ impl RunStore {
         value.require_byte_budget(self.artifact_byte_budget)?;
         let pool = LoosePool::open_existing(&self.root().join("artifact-pool"))?;
         materialize_from_pool(value, &pool, into, before_publish)
+    }
+
+    /// Recover exact bytes as an ordinary file even on a host that
+    /// cannot reproduce the original executable mode.
+    pub fn extract_artifact_file(
+        &self,
+        id: ObjectId,
+        path: &RepoPath,
+        into: &Path,
+    ) -> io::Result<PortableArtifactFile> {
+        let artifact = self.artifact(id)?;
+        let item = artifact
+            .entries
+            .into_iter()
+            .find(|item| item.path == path.as_str())
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, "selected artifact file is absent")
+            })?;
+        if item.bytes > self.artifact_byte_budget {
+            return Err(invalid(
+                "selected artifact file exceeds this operation's byte budget",
+            ));
+        }
+        if into.file_name().is_none() {
+            return Err(invalid(
+                "artifact file output needs a new named destination",
+            ));
+        }
+        match fs::symlink_metadata(into) {
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "artifact file output is occupied",
+                ));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        let parent = into
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let mut output = tempfile::NamedTempFile::new_in(parent)?;
+        let pool = self.output_artifact_pool()?;
+        let blob = item.blob.parse().map_err(io::Error::other)?;
+        pool.copy_blob_sized(blob, item.bytes, output.as_file_mut())?;
+        // Preserve the temporary file's ordinary, non-executable mode.
+        // Original artifact mode is carried in the receipt, not weakened
+        // or asserted as a capability of the destination platform.
+        output.as_file().sync_all()?;
+        output.persist_noclobber(into).map_err(|e| e.error)?;
+        crate::io::sync_directory(parent)?;
+        Ok(PortableArtifactFile {
+            artifact: id.to_string(),
+            source: item,
+            materialized_mode: "ordinary",
+        })
     }
 
     /// Project selected literal file paths from a checked immutable
@@ -1391,5 +1456,84 @@ mod direct_output_tests {
         assert_eq!(reads, 1);
         fs::write(dest.join("a"), b"replaced only by the user").unwrap();
         assert_eq!(fs::read(dest.join("nested/b")).unwrap(), bytes);
+    }
+}
+
+#[cfg(all(test, any(unix, windows)))]
+mod portable_file_tests {
+    use super::*;
+
+    #[test]
+    fn executable_artifact_payload_recovers_portably_without_losing_recorded_mode() {
+        let t = tempfile::tempdir().unwrap();
+        let metadata = t.path().join("owner");
+        fs::create_dir(&metadata).unwrap();
+        let writable = RunStore::open(&metadata, true).unwrap();
+        let pool = writable.writable_artifact_pool().unwrap();
+        let contents = b"fixture bytes with an executable manifest mode";
+        let blob = pool
+            .put_blob(contents.as_slice(), contents.len() as u64)
+            .unwrap();
+        let entry = ArtifactEntry {
+            path: "nested/built".into(),
+            bytes: contents.len() as u64,
+            blob: blob.to_string(),
+            mode: Mode::Executable as u8,
+        };
+        let entries = vec![entry.clone()];
+        let id = identity(&entries).unwrap();
+        let mut db = writable.connection().unwrap();
+        let tx = db.transaction().unwrap();
+        store_manifest(
+            &tx,
+            id,
+            &Artifact {
+                id: id.to_string(),
+                entries,
+            },
+        )
+        .unwrap();
+        tx.commit().unwrap();
+
+        let selected = "nested/built".parse().unwrap();
+        let rejected = t.path().join("too-small");
+        let reader = RunStore::open_read_only(&metadata).unwrap();
+        let reader = reader.with_artifact_byte_budget(Some(contents.len() as u64 - 1));
+        assert!(
+            reader
+                .extract_artifact_file(id, &selected, &rejected)
+                .is_err()
+        );
+        assert!(!rejected.exists());
+        let reader = reader.with_artifact_byte_budget(Some(contents.len() as u64));
+        #[cfg(windows)]
+        {
+            let wrong_mode = t.path().join("cannot-restore-native-mode");
+            assert!(reader.materialize_artifact(id, &wrong_mode).is_err());
+            assert!(!wrong_mode.exists());
+        }
+        let output = t.path().join("ordinary-bytes");
+        let receipt = reader
+            .extract_artifact_file(id, &selected, &output)
+            .unwrap();
+        assert_eq!(receipt.artifact, id.to_string());
+        assert_eq!(receipt.source, entry);
+        assert_eq!(receipt.materialized_mode, "ordinary");
+        assert_eq!(fs::read(&output).unwrap(), contents);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&output).unwrap().permissions().mode() & 0o177,
+                0
+            );
+        }
+        assert_eq!(
+            reader
+                .extract_artifact_file(id, &selected, &output)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AlreadyExists,
+        );
     }
 }

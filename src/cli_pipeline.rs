@@ -38,6 +38,19 @@ fn print_artifact_projection(
 }
 
 #[derive(Args)]
+pub(super) struct ArtifactFileArgs {
+    id: ravel::object::ObjectId,
+    path: RepoPath,
+    #[arg(long)]
+    into: PathBuf,
+    #[arg(long)]
+    project: bool,
+    /// Maximum bytes of the one selected payload.
+    #[arg(long)]
+    artifact_budget: Option<u64>,
+}
+
+#[derive(Args)]
 pub(super) struct ExportArtifactArgs {
     id: ravel::object::ObjectId,
     #[arg(long)]
@@ -425,6 +438,8 @@ pub(super) enum PipelineCommand {
     ImportArtifactPin(ImportArtifactPinArgs),
     /// Export exact verified artifact files without replacing an existing destination.
     ExportArtifact(ExportArtifactArgs),
+    /// Extract exact bytes into an ordinary file, without applying the recorded mode.
+    ArtifactFile(ArtifactFileArgs),
     /// Serve a verified static artifact on a loopback listener.
     Preview {
         id: ravel::object::ObjectId,
@@ -1758,6 +1773,28 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
                     }
                 }
                 Ok(())
+            }
+        }
+        PipelineCommand::ArtifactFile(ArtifactFileArgs {
+            id,
+            path,
+            into,
+            project,
+            artifact_budget,
+        }) => {
+            let context = Source::context(cli, *project)?;
+            let receipt = RunStore::open_read_only(&context.metadata())?
+                .with_artifact_byte_budget(*artifact_budget)
+                .extract_artifact_file(*id, path, into)?;
+            let mut out = io::stdout().lock();
+            if cli.json {
+                writeln!(out, "{}", json!({"schema":1,"artifact_file":receipt}))
+            } else {
+                writeln!(
+                    out,
+                    "Extracted {} exact bytes from {} as an ordinary file.",
+                    receipt.source.bytes, receipt.source.path
+                )
             }
         }
         PipelineCommand::ExportArtifact(ExportArtifactArgs {

@@ -268,6 +268,24 @@ Run ID for a Run-qualified preview. Reproduce with
 `python3 scripts/runtime-pin-import-holdout.py RAVEL BUILT_RAVEL`;
 add `--project` for the independent Project Runtime.
 
+### Recover exact file bytes across platforms
+
+`ravel pipeline artifact-file ARTIFACT PATH --into NEW_FILE` recovers
+one exact output into a new ordinary file, without installing its
+original executable permission. The receipt records the original
+path, Blob, length and mode separately. This lets Windows extract
+bytes from an artifact carrying an executable mode it cannot reproduce.
+Use `--project` for a Project Runtime and `--artifact-budget` to
+admit a larger selected payload. No bytes are exposed until the
+staged file verifies, and an existing output is never replaced.
+Use whole or selected tree export when exact host file modes are
+required; those operations are unchanged.
+
+The [real Ravel holdout](../../research/ci/ARTIFACT_PORTABLE_EXECUTABLE_BYTES_RAVEL.json)
+recovered the 74.30 MB executable bytes with the same independent
+SHA-256 as the original, while keeping its executable mode only in
+the receipt. Its output was a non-executable ordinary file.
+
 ### Export only selected local output files
 
 `ravel pipeline export-artifact ARTIFACT --select PATH --into NEW_DIR`
