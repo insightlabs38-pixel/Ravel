@@ -7,9 +7,9 @@ use cap_std::{
     ambient_authority,
     fs::{Dir, OpenOptions},
 };
-use rusqlite::OptionalExtension;
 #[cfg(any(unix, all(windows, feature = "windows-host")))]
-use rusqlite::{TransactionBehavior, params};
+use rusqlite::TransactionBehavior;
+use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fs, io, path::Path};
 use uuid::Uuid;
@@ -21,15 +21,16 @@ mod pins;
 mod tree_outputs;
 pub(crate) use census::CensusObservation;
 pub use census::{ArtifactCensus, ArtifactCensusIssue, ArtifactFootprint, ArtifactRoleCensus};
+pub use pin_archive::{
+    ImportedArtifactPin, PinBackupReceipt, RolloutArtifactOrigin, RolloutArtifactPreview,
+    RolloutArtifactPreviewProof, SelectedPinBackup, preview_rollout_artifact_backup,
+    recover_pin_artifact, recover_pin_artifact_expected, verify_pin_backup,
+    verify_pin_backup_expected,
+};
 #[cfg(feature = "s3")]
 pub(crate) use pin_archive::{
     PIN_BACKUP_MANIFEST, PIN_BACKUP_PAYLOAD, inspect_pin_backup_wire,
     open_verified_pin_backup_transport,
-};
-pub use pin_archive::{
-    PinBackupReceipt, RolloutArtifactOrigin, RolloutArtifactPreview, RolloutArtifactPreviewProof,
-    preview_rollout_artifact_backup, recover_pin_artifact, recover_pin_artifact_expected,
-    verify_pin_backup, verify_pin_backup_expected,
 };
 pub use pins::{ArtifactRetentionPage, ArtifactRetentionPin};
 
@@ -225,7 +226,6 @@ impl RunStore {
         Ok(entries)
     }
 
-    #[cfg(any(unix, all(windows, feature = "windows-host")))]
     fn writable_artifact_pool(&self) -> io::Result<LoosePool> {
         let pool_path = self.root().join("artifact-pool");
         match fs::create_dir(&pool_path) {
@@ -870,7 +870,6 @@ impl Drop for IncompletePrivateArtifact<'_> {
     }
 }
 
-#[cfg(any(unix, all(windows, feature = "windows-host")))]
 fn store_manifest(
     tx: &rusqlite::Transaction<'_>,
     id: ObjectId,

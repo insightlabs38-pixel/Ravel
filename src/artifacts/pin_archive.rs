@@ -12,6 +12,8 @@ use cap_std::fs::OpenOptionsExt;
 use rusqlite::Connection;
 use std::io::Write;
 
+#[cfg(all(test, any(unix, windows)))]
+mod import_tests;
 mod preview;
 pub use preview::{
     RolloutArtifactPreview, RolloutArtifactPreviewProof, preview_rollout_artifact_backup,
@@ -521,45 +523,166 @@ pub fn recover_pin_artifact_expected(
     into: &Path,
     budget: Option<u64>,
 ) -> io::Result<Artifact> {
-    let (mut manifest, wire, directory) = open_archive(backup)?;
-    require_backup_id(&wire, expected_backup)?;
-    let _ = manifest.inventory(u64::MAX)?;
-    let selected = manifest.pins.get(name.as_str()).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::NotFound,
-            "artifact retention pin is absent from backup",
-        )
-    })?;
-    if selected != &expect_artifact.to_string() {
-        return Err(invalid(
-            "backup pin differs from the exact expected artifact",
-        ));
-    }
-    let artifact = manifest
-        .artifacts
-        .remove(selected)
-        .expect("backup manifest validated");
-    artifact.require_byte_budget(budget.unwrap_or(DEFAULT_ARTIFACT_BYTES))?;
-    let mut pack = BlobPack::open_inventory(open_record(&directory, PAYLOAD)?)?;
-    for entry in &artifact.entries {
-        let id = entry.blob.parse().map_err(io::Error::other)?;
-        if pack.record_length(id)? != entry.bytes {
-            return Err(invalid(
-                "selected backup body differs from its declared length",
-            ));
-        }
-    }
-    materialize_from_exact_bodies(artifact, into, |id, expected, out| {
-        pack.feed_record(id, |decoded, input| {
-            if decoded != expected {
-                return Err(invalid(
-                    "selected backup record length changed during recovery",
-                ));
-            }
+    let mut selected =
+        SelectedPinBackup::open(backup, name, expect_artifact, expected_backup, budget)?;
+    materialize_from_exact_bodies(selected.artifact, into, |id, expected, out| {
+        feed_selected(&mut selected.pack, id, expected, |input| {
             io::copy(input, out)?;
             Ok(())
         })
     })
+}
+
+/// The exact, bounded selected archive closure. Unrelated bodies are not
+/// read, and opening this input never creates a Runtime.
+pub struct SelectedPinBackup {
+    backup: ObjectId,
+    name: BranchName,
+    id: ObjectId,
+    artifact: Artifact,
+    entries: BTreeMap<ObjectId, u64>,
+    pack: BlobPack,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ImportedArtifactPin {
+    pub backup: String,
+    pub source_pin: String,
+    pub pin: String,
+    pub artifact: String,
+    pub distinct_payloads: usize,
+    pub distinct_payload_bytes: u64,
+    pub created: bool,
+}
+
+impl SelectedPinBackup {
+    pub fn open_exact(
+        backup: &Path,
+        name: &BranchName,
+        expect_artifact: ObjectId,
+        expect_backup: ObjectId,
+        budget: Option<u64>,
+    ) -> io::Result<Self> {
+        Self::open(backup, name, expect_artifact, Some(expect_backup), budget)
+    }
+
+    fn open(
+        backup: &Path,
+        name: &BranchName,
+        expect_artifact: ObjectId,
+        expect_backup: Option<ObjectId>,
+        budget: Option<u64>,
+    ) -> io::Result<Self> {
+        let (mut manifest, wire, directory) = open_archive(backup)?;
+        require_backup_id(&wire, expect_backup)?;
+        let _ = manifest.inventory(u64::MAX)?;
+        let selected = manifest.pins.get(name.as_str()).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "artifact retention pin is absent from backup",
+            )
+        })?;
+        if selected != &expect_artifact.to_string() {
+            return Err(invalid(
+                "backup pin differs from the exact expected artifact",
+            ));
+        }
+        let artifact = manifest
+            .artifacts
+            .remove(selected)
+            .ok_or_else(|| invalid("selected artifact is absent from the backup"))?;
+        artifact.require_byte_budget(budget.unwrap_or(DEFAULT_ARTIFACT_BYTES))?;
+        let entries = artifact
+            .entries
+            .iter()
+            .map(|entry| Ok((entry.blob.parse().map_err(io::Error::other)?, entry.bytes)))
+            .collect::<io::Result<BTreeMap<_, _>>>()?;
+        let mut pack = BlobPack::open_inventory(open_record(&directory, PAYLOAD)?)?;
+        for (&id, &size) in &entries {
+            if pack.record_length(id)? != size {
+                return Err(invalid(
+                    "selected backup body differs from its declared length",
+                ));
+            }
+        }
+        Ok(Self {
+            backup: backup_id(&wire),
+            name: name.clone(),
+            id: expect_artifact,
+            artifact,
+            entries,
+            pack,
+        })
+    }
+}
+
+fn feed_selected<T>(
+    pack: &mut BlobPack,
+    id: ObjectId,
+    expected: u64,
+    consume: impl FnOnce(&mut dyn io::Read) -> io::Result<T>,
+) -> io::Result<T> {
+    pack.feed_record(id, |decoded, input| {
+        if decoded != expected {
+            return Err(invalid(
+                "selected backup record length changed during recovery",
+            ));
+        }
+        consume(input)
+    })
+}
+
+impl RunStore {
+    /// Import content and an explicit independent retention root atomically.
+    /// No Run, approval, cache claim or deployment is imported.
+    pub fn import_pinned_artifact(
+        &self,
+        mut selected: SelectedPinBackup,
+        name: &BranchName,
+    ) -> io::Result<ImportedArtifactPin> {
+        use rusqlite::TransactionBehavior;
+        let mut connection = self.connection()?;
+        if connection.is_readonly("main").map_err(sql_error)? {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "artifact import requires a writable Runtime",
+            ));
+        }
+        if census::exists(&connection, "artifact_retention_pins")? {
+            pins::require_available(&connection, name, selected.id)?;
+        }
+        let pool = self.writable_artifact_pool()?;
+        for (&id, &size) in &selected.entries {
+            feed_selected(&mut selected.pack, id, size, |input| {
+                pool.put_blob_expected(input, size, id).map(|_| ())
+            })?;
+        }
+        // A new Runtime or pool directory must also survive before its
+        // SQLite metadata may point at the verified payload names.
+        crate::pool::sync_dir(self.root())?;
+        let owner = self
+            .root()
+            .parent()
+            .ok_or_else(|| invalid("Runtime has no owner directory"))?;
+        crate::pool::sync_dir(owner)?;
+        crate::bundle::restore_cut("before-artifact-pin-import");
+        let tx = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_error)?;
+        store_manifest(&tx, selected.id, &selected.artifact)?;
+        crate::bundle::restore_cut("during-artifact-pin-import");
+        let created = pins::insert(&tx, name, selected.id)?;
+        tx.commit().map_err(sql_error)?;
+        Ok(ImportedArtifactPin {
+            backup: selected.backup.to_string(),
+            source_pin: selected.name.as_str().into(),
+            pin: name.as_str().into(),
+            artifact: selected.id.to_string(),
+            distinct_payloads: selected.entries.len(),
+            distinct_payload_bytes: selected.entries.values().sum(),
+            created,
+        })
+    }
 }
 
 #[cfg(all(test, unix))]

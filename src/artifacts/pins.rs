@@ -42,26 +42,7 @@ impl RunStore {
         if decode_record(id, &raw)? != verified {
             return Err(invalid("artifact manifest changed before retention pin"));
         }
-        tx.execute_batch(
-            "CREATE TABLE IF NOT EXISTS artifact_retention_pins(
-               name TEXT PRIMARY KEY, artifact BLOB NOT NULL REFERENCES artifacts(id),
-               CHECK(length(artifact)=32)
-             ) WITHOUT ROWID, STRICT;",
-        )
-        .map_err(sql_error)?;
-        let changed = tx
-            .execute(
-                "INSERT INTO artifact_retention_pins(name,artifact) VALUES(?1,?2)
-             ON CONFLICT(name) DO NOTHING",
-                params![name.as_str(), &id.0[..]],
-            )
-            .map_err(sql_error)?
-            == 1;
-        if !changed && lookup(&tx, name)? != Some(id) {
-            return Err(stale(
-                "artifact retention pin already names another artifact",
-            ));
-        }
+        let changed = insert(&tx, name, id)?;
         tx.commit().map_err(sql_error)?;
         Ok(changed)
     }
@@ -132,6 +113,41 @@ impl RunStore {
         };
         Ok(ArtifactRetentionPage { pins, next_after })
     }
+}
+
+pub(super) fn require_available(
+    db: &Connection,
+    name: &BranchName,
+    id: ObjectId,
+) -> io::Result<()> {
+    if matches!(lookup(db, name)?, Some(prior) if prior != id) {
+        return Err(stale(
+            "artifact retention pin already names another artifact",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn insert(db: &Connection, name: &BranchName, id: ObjectId) -> io::Result<bool> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS artifact_retention_pins(
+               name TEXT PRIMARY KEY, artifact BLOB NOT NULL REFERENCES artifacts(id),
+               CHECK(length(artifact)=32)
+             ) WITHOUT ROWID, STRICT;",
+    )
+    .map_err(sql_error)?;
+    let changed = db
+        .execute(
+            "INSERT INTO artifact_retention_pins(name,artifact) VALUES(?1,?2)
+             ON CONFLICT(name) DO NOTHING",
+            params![name.as_str(), &id.0[..]],
+        )
+        .map_err(sql_error)?
+        == 1;
+    if !changed {
+        require_available(db, name, id)?;
+    }
+    Ok(changed)
 }
 
 fn lookup(db: &Connection, name: &BranchName) -> io::Result<Option<ObjectId>> {

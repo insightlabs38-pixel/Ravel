@@ -243,6 +243,31 @@ two distinct bodies, refused a too-small budget without publication,
 and restored matching outputs byte-for-byte with the original Runtime
 directory moved offline.
 
+`ravel pipeline import-artifact-pin DIR --pin NAME --expect-backup BACKUP
+--expect-artifact ARTIFACT [--as LOCAL_NAME] [--project]` instead admits
+one content-only artifact into an existing repository or Project's Runtime.
+The two expected IDs are required, even if the archive names appear correct.
+Paths count toward the ordinary selected logical byte limit; identical
+payloads are read and retained once. A different existing local pin isn't
+replaced. An identical import can be retried.
+
+The manifest and named pin appear in one transaction after exact selected
+bodies are durable. An interrupted attempt can leave immutable payloads
+without an artifact or pin; retries check and reuse them. Selected restore
+does not claim verification of unrelated pack payloads. The imported
+content can be exported or served by a new unqualified preview. It has
+no Run, action-cache, deployment, source, or approval authority and
+cannot be promoted as an existing successful Run.
+
+The [native holdout](../../research/ci/RUNTIME_PIN_IMPORT_RAVEL.json)
+recovered two exact executable occurrences as a 148.59 MB artifact
+using 74.30 MB of distinct content in each independent repository and
+Project receiver. Both exported the same bytes and opened an unqualified
+preview after the sender and archive went offline. Both refused the old
+Run ID for a Run-qualified preview. Reproduce with
+`python3 scripts/runtime-pin-import-holdout.py RAVEL BUILT_RAVEL`;
+add `--project` for the independent Project Runtime.
+
 ### Capture a static build directory as one declared output
 
 A literal trailing slash explicitly selects an output directory. This is

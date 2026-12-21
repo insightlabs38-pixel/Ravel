@@ -1,0 +1,211 @@
+use super::*;
+use std::{path::PathBuf, process::Command};
+
+struct Fixture {
+    tree: tempfile::TempDir,
+    backup: PathBuf,
+    metadata: PathBuf,
+    witness: ObjectId,
+    ids: [ObjectId; 2],
+    blobs: [ObjectId; 2],
+    bodies: [Vec<u8>; 2],
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let tree = tempfile::tempdir().unwrap();
+        let sender = tree.path().join("sender");
+        let metadata = tree.path().join("receiver");
+        let backup = tree.path().join("backup");
+        fs::create_dir(&sender).unwrap();
+        fs::create_dir(&metadata).unwrap();
+        let store = RunStore::open(&sender, true).unwrap();
+        let pool = store.writable_artifact_pool().unwrap();
+        let bodies = [vec![b'a'; 32_003], vec![b'b'; 15_033]];
+        let blobs = bodies
+            .each_ref()
+            .map(|bytes| pool.put_blob(bytes.as_slice(), bytes.len() as u64).unwrap());
+        let mut connection = store.connection().unwrap();
+        let tx = connection.transaction().unwrap();
+        let mut ids = Vec::new();
+        for (blob, bytes) in blobs.iter().zip(&bodies) {
+            let entries = ["assets/main", "assets/repeat"]
+                .map(|path| ArtifactEntry {
+                    path: path.into(),
+                    bytes: bytes.len() as u64,
+                    blob: blob.to_string(),
+                    mode: 1,
+                })
+                .to_vec();
+            let id = identity(&entries).unwrap();
+            let artifact = Artifact {
+                id: id.to_string(),
+                entries,
+            };
+            store_manifest(&tx, id, &artifact).unwrap();
+            ids.push(id);
+        }
+        let ids: [ObjectId; 2] = ids.try_into().unwrap();
+        tx.commit().unwrap();
+        let pins = ["first".parse().unwrap(), "other".parse().unwrap()];
+        for (pin, id) in pins.iter().zip(ids) {
+            store.pin_artifact(pin, id).unwrap();
+        }
+        let witness = store
+            .backup_artifact_pins(&pins, &backup, None)
+            .unwrap()
+            .backup
+            .parse()
+            .unwrap();
+        drop(connection);
+        drop(pool);
+        drop(store);
+        fs::rename(&sender, tree.path().join("offline")).unwrap();
+        Self {
+            tree,
+            backup,
+            metadata,
+            witness,
+            ids,
+            blobs,
+            bodies,
+        }
+    }
+
+    fn select(&self, index: usize, budget: Option<u64>) -> io::Result<SelectedPinBackup> {
+        SelectedPinBackup::open_exact(
+            &self.backup,
+            &["first", "other"][index].parse().unwrap(),
+            self.ids[index],
+            self.witness,
+            budget,
+        )
+    }
+}
+
+#[test]
+fn verified_content_import_adds_only_a_named_pin_and_reuses_exact_bytes() {
+    let f = Fixture::new();
+    let logical = 2 * f.bodies[0].len() as u64;
+    assert!(f.select(0, Some(logical - 1)).is_err());
+    assert!(!f.metadata.join("runtime").exists());
+    let store = RunStore::open(&f.metadata, true).unwrap();
+    let name = "chosen/again".parse().unwrap();
+    let read_only = RunStore::open_read_only(&f.metadata).unwrap();
+    assert!(
+        read_only
+            .import_pinned_artifact(f.select(0, None).unwrap(), &name)
+            .is_err()
+    );
+    assert!(!store.root().join("artifact-pool").exists());
+    let result = store
+        .import_pinned_artifact(f.select(0, Some(logical)).unwrap(), &name)
+        .unwrap();
+    assert!(result.created);
+    assert_eq!(result.artifact, f.ids[0].to_string());
+    assert_eq!(result.distinct_payloads, 1);
+    assert_eq!(result.distinct_payload_bytes, logical / 2);
+    let pool = store.output_artifact_pool().unwrap();
+    assert!(pool.blob_length(f.blobs[1]).is_err());
+    let retry = store
+        .import_pinned_artifact(f.select(0, None).unwrap(), &name)
+        .unwrap();
+    assert!(!retry.created);
+    assert!(
+        store
+            .import_pinned_artifact(f.select(1, None).unwrap(), &name)
+            .is_err()
+    );
+    assert!(pool.blob_length(f.blobs[1]).is_err());
+    assert_eq!(
+        store.artifact_retention_pins(None, 20).unwrap().pins[0].artifact,
+        result.artifact
+    );
+
+    let read = store.connection().unwrap();
+    for table in ["runs", "artifact_provenance"] {
+        let count: u64 = read
+            .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(count, 0, "{table}");
+    }
+    for table in [
+        "isolated_actions",
+        "host_action_cache",
+        "deployments",
+        "project_rollouts",
+    ] {
+        assert!(!census::exists(&read, table).unwrap(), "{table}");
+    }
+    let output = f.tree.path().join("export");
+    store.materialize_artifact(f.ids[0], &output).unwrap();
+    for path in ["assets/main", "assets/repeat"] {
+        assert_eq!(fs::read(output.join(path)).unwrap(), f.bodies[0]);
+    }
+}
+
+#[test]
+fn import_cut_child() {
+    let Some(root) = std::env::var_os("RAVEL_TEST_ARTIFACT_IMPORT_FIXTURE") else {
+        return;
+    };
+    let root = PathBuf::from(root);
+    let ids = fs::read_to_string(root.join("cut-ids")).unwrap();
+    let (object, backup) = ids.split_once('\n').unwrap();
+    let selected = SelectedPinBackup::open_exact(
+        &root.join("backup"),
+        &"first".parse().unwrap(),
+        object.parse().unwrap(),
+        backup.parse().unwrap(),
+        None,
+    )
+    .unwrap();
+    RunStore::open(&root.join("receiver"), true)
+        .unwrap()
+        .import_pinned_artifact(selected, &"after-cut".parse().unwrap())
+        .unwrap();
+    panic!("missing the expected process cut");
+}
+
+#[test]
+fn cut_before_atomic_metadata_leaves_no_visible_artifact_or_pin_and_resumes() {
+    for cut in ["before-artifact-pin-import", "during-artifact-pin-import"] {
+        let f = Fixture::new();
+        let root = f.tree.path();
+        fs::write(root.join("cut-ids"), format!("{}\n{}", f.ids[0], f.witness)).unwrap();
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "artifacts::pin_archive::import_tests::import_cut_child",
+            ])
+            .env("RAVEL_TEST_ARTIFACT_IMPORT_FIXTURE", root)
+            .env("RAVEL_TEST_BUNDLE_CUT", cut)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(81), "{out:?}");
+        let store = RunStore::open(&f.metadata, false).unwrap();
+        assert!(
+            store
+                .artifact_retention_pins(None, 20)
+                .unwrap()
+                .pins
+                .is_empty()
+        );
+        assert!(store.verify_artifact(f.ids[0]).is_err());
+        store
+            .output_artifact_pool()
+            .unwrap()
+            .verify_blob(f.blobs[0])
+            .unwrap();
+        let name = "after-cut".parse().unwrap();
+        assert!(
+            store
+                .import_pinned_artifact(f.select(0, None).unwrap(), &name)
+                .unwrap()
+                .created
+        );
+        assert_eq!(store.verify_artifact(f.ids[0]).unwrap().entries.len(), 2);
+    }
+}

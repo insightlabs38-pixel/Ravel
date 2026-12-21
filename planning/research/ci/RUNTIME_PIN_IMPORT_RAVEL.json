@@ -1,0 +1,28 @@
+[
+  {
+    "artifact": "28db92cfad56c6d1a938d4c81ee61ad9349c45460f11465b4f700351bfa8c561",
+    "backup": "1c7ac92645b8259c2e588756fa48e7edadd4c072595d74b4341f18c412035691",
+    "bytes": 148593628,
+    "exact_budget_and_retry": true,
+    "independently_previewable": true,
+    "matches_both_occurrences": true,
+    "native_sha256": "091aec58eba1770e921887825c16f4a8b988309cf297a87d703f0a2f1a2dc977",
+    "original_run_refused": true,
+    "payload_bytes": 74296820,
+    "project_receiver": false,
+    "sender_and_archive_offline": true
+  },
+  {
+    "artifact": "28db92cfad56c6d1a938d4c81ee61ad9349c45460f11465b4f700351bfa8c561",
+    "backup": "1c7ac92645b8259c2e588756fa48e7edadd4c072595d74b4341f18c412035691",
+    "bytes": 148593628,
+    "exact_budget_and_retry": true,
+    "independently_previewable": true,
+    "matches_both_occurrences": true,
+    "native_sha256": "091aec58eba1770e921887825c16f4a8b988309cf297a87d703f0a2f1a2dc977",
+    "original_run_refused": true,
+    "payload_bytes": 74296820,
+    "project_receiver": true,
+    "sender_and_archive_offline": true
+  }
+]

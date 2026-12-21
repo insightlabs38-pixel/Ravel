@@ -400,6 +400,18 @@ finally:
         child.kill()
         child.wait()
 PIN_PREVIEW
+    mkdir "$d/independent"
+    r independent project init recovered-content >/dev/null
+    r independent pipeline import-artifact-pin "$d/offline-service-outputs" \
+        --project --pin site --as retained-first --expect-backup "$backup_id" \
+        --expect-artifact "$site_pin" --artifact-budget 6 >"$d/new-runtime-pin"
+    test "$(j imported_artifact_pin.artifact <"$d/new-runtime-pin")" = "$site_pin"
+    r independent pipeline list --project | python3 -c 'import json,sys; assert not json.load(sys.stdin)["runs"]'
+    mv "$d/offline-service-outputs" "$d/artifact-backup-offline"
+    r independent pipeline export-artifact "$site_pin" --project \
+        --into "$d/independent-content" >/dev/null
+    cmp "$d/recovered-old-site/index.html" "$d/independent-content/index.html"
+    printf 'Imported exact historical output into an independent Project Runtime without importing a Run.\n'
 fi
 
 python3 - "$ravel" "$d" "$archive" <<'PY'

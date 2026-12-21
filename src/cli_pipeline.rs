@@ -56,6 +56,26 @@ pub(super) struct RecoverArtifactPinArgs {
     artifact_budget: Option<u64>,
 }
 
+#[derive(Args)]
+pub(super) struct ImportArtifactPinArgs {
+    backup: PathBuf,
+    #[arg(long)]
+    pin: ravel::refs::BranchName,
+    #[arg(long)]
+    expect_artifact: ravel::object::ObjectId,
+    /// Exact backup ID from an independent receipt.
+    #[arg(long)]
+    expect_backup: ravel::object::ObjectId,
+    /// Use a distinct local pin name; defaults to the selected backup pin name.
+    #[arg(long = "as")]
+    local_name: Option<ravel::refs::BranchName>,
+    #[arg(long)]
+    project: bool,
+    /// Maximum logical bytes admitted for this selected output.
+    #[arg(long)]
+    artifact_budget: Option<u64>,
+}
+
 #[cfg(any(
     target_os = "linux",
     target_os = "macos",
@@ -362,6 +382,8 @@ pub(super) enum PipelineCommand {
     VerifyArtifactPinBackup(VerifyArtifactPinBackupArgs),
     /// Recover one named exact artifact without accessing its original Runtime.
     RecoverArtifactPin(RecoverArtifactPinArgs),
+    /// Import one backed-up artifact as retained content, not a Run or deployment.
+    ImportArtifactPin(ImportArtifactPinArgs),
     /// Export exact verified artifact files without replacing an existing destination.
     ExportArtifact {
         id: ravel::object::ObjectId,
@@ -1538,6 +1560,40 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
                     "Recovered exact artifact {} for {}.",
                     recovered.id,
                     pin.as_str()
+                )
+            }
+        }
+        PipelineCommand::ImportArtifactPin(ImportArtifactPinArgs {
+            backup,
+            pin,
+            expect_artifact,
+            expect_backup,
+            local_name,
+            project,
+            artifact_budget,
+        }) => {
+            let selected = ravel::artifacts::SelectedPinBackup::open_exact(
+                backup,
+                pin,
+                *expect_artifact,
+                *expect_backup,
+                *artifact_budget,
+            )?;
+            let context = Source::context(cli, *project)?;
+            let receipt = RunStore::open(&context.metadata(), true)?
+                .import_pinned_artifact(selected, local_name.as_ref().unwrap_or(pin))?;
+            let mut out = io::stdout().lock();
+            if cli.json {
+                writeln!(
+                    out,
+                    "{}",
+                    json!({"schema":1,"imported_artifact_pin":receipt})
+                )
+            } else {
+                writeln!(
+                    out,
+                    "Retained artifact {} as {}. No Run was imported.",
+                    receipt.artifact, receipt.pin
                 )
             }
         }
