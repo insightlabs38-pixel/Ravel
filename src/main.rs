@@ -480,8 +480,8 @@ struct GitImportArgs {
     /// Preserve opaque Git commit and tag signatures for exact same-format export.
     #[arg(long)]
     preserve_signed: bool,
-    /// Reject otherwise preservable opaque signatures and legacy message encoding.
-    #[arg(long, conflicts_with_all = ["preserve_signed", "preserve_encoding"])]
+    /// Reject otherwise preservable signatures, legacy encodings and submodule pins.
+    #[arg(long, conflicts_with_all = ["preserve_signed", "preserve_encoding", "preserve_gitlinks"])]
     strict_metadata: bool,
     /// Explicit common Git repository; detached linked worktrees require --from-commit.
     #[arg(long)]
@@ -495,7 +495,7 @@ struct GitImportArgs {
     /// Stream oversized Blobs through trusted local Git, up to this total byte budget.
     #[arg(long)]
     large_blob_budget: Option<u64>,
-    /// Preserve exact submodule pins. Checkout still refuses a tip containing a Gitlink.
+    /// Preserve exact submodule pins (default on Linux, macOS and Windows). Checkout still requires bindings.
     #[arg(long)]
     preserve_gitlinks: bool,
     /// Preserve annotated Git tags of Blobs, Trees and other Tags.
@@ -827,9 +827,10 @@ enum GitCommand {
         /// Verify exact reverse export with preserved Git commit signatures.
         #[arg(long)]
         preserve_signed: bool,
-        /// Rehearse without preserving opaque signatures or legacy message encoding.
-        #[arg(long, conflicts_with_all = ["preserve_signed", "preserve_encoding"])]
+        /// Rehearse without preserving signatures, legacy encodings or submodule pins.
+        #[arg(long, conflicts_with_all = ["preserve_signed", "preserve_encoding", "preserve_gitlinks"])]
         strict_metadata: bool,
+        /// Verify exact submodule pins (default on Linux, macOS and Windows).
         #[arg(long)]
         preserve_gitlinks: bool,
         #[arg(long)]
@@ -2381,7 +2382,7 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
                 checkout: *checkout,
                 checkout_safe_links: *checkout_safe_links,
                 preserve_signed: preserve_metadata || *preserve_signed,
-                preserve_gitlinks: *preserve_gitlinks,
+                preserve_gitlinks: preserve_metadata || *preserve_gitlinks,
                 preserve_object_tags: *preserve_object_tags,
                 preserve_encoding: preserve_metadata || *preserve_encoding,
                 preserve_device_names: *preserve_device_names,
@@ -2842,7 +2843,7 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
                 scratch.as_deref(),
                 git_exchange::GitCheckOptions {
                     preserve_signed: preserve_metadata || *preserve_signed,
-                    preserve_gitlinks: *preserve_gitlinks,
+                    preserve_gitlinks: preserve_metadata || *preserve_gitlinks,
                     preserve_object_tags: *preserve_object_tags,
                     preserve_encoding: preserve_metadata || *preserve_encoding,
                     preserve_device_names: *preserve_device_names,

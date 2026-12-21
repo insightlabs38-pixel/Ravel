@@ -104,7 +104,7 @@ Options:
       --preserve-signed
           Preserve opaque Git commit and tag signatures for exact same-format export
       --strict-metadata
-          Reject otherwise preservable opaque signatures and legacy message encoding
+          Reject otherwise preservable signatures, legacy encodings and submodule pins
       --linked-common <LINKED_COMMON>
           Explicit common Git repository; detached linked worktrees require --from-commit
       --complete-donor <COMPLETE_DONOR>
@@ -114,7 +114,7 @@ Options:
       --large-blob-budget <LARGE_BLOB_BUDGET>
           Stream oversized Blobs through trusted local Git, up to this total byte budget
       --preserve-gitlinks
-          Preserve exact submodule pins. Checkout still refuses a tip containing a Gitlink
+          Preserve exact submodule pins (default on Linux, macOS and Windows). Checkout still requires bindings
       --preserve-object-tags
           Preserve annotated Git tags of Blobs, Trees and other Tags
       --preserve-encoding
@@ -379,9 +379,9 @@ Options:
       --preserve-signed
           Verify exact reverse export with preserved Git commit signatures
       --strict-metadata
-          Rehearse without preserving opaque signatures or legacy message encoding
+          Rehearse without preserving signatures, legacy encodings or submodule pins
       --preserve-gitlinks
-          
+          Verify exact submodule pins (default on Linux, macOS and Windows)
       --preserve-object-tags
           
       --preserve-encoding

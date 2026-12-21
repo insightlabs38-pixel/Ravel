@@ -209,7 +209,7 @@ fn inspect_limited(
                 raw,
                 report.blockers.as_mut(),
                 preserve_metadata,
-                false,
+                preserve_metadata,
                 false,
                 preserve_metadata,
             ) {

@@ -558,6 +558,7 @@ fn explicit_git_branch_excludes_incompatible_side_history_and_verifies_offline()
         .args([
             "git",
             "check",
+            "--strict-metadata",
             source.to_str().unwrap(),
             "--scratch",
             scratch.to_str().unwrap(),
@@ -572,6 +573,7 @@ fn explicit_git_branch_excludes_incompatible_side_history_and_verifies_offline()
         &[
             "git",
             "check",
+            "--strict-metadata",
             source.to_str().unwrap(),
             "--branch",
             "portable/one",
@@ -2338,7 +2340,7 @@ fn selected_gitlinks_round_trip_as_typed_independent_pins_without_donor_files() 
         let tip = git(&origin, &["rev-parse", "HEAD"]);
         let unadmitted = home.join("strict");
         let refusal = Command::new(env!("CARGO_BIN_EXE_ravel"))
-            .args(["git", "import"])
+            .args(["git", "import", "--strict-metadata"])
             .arg(&origin)
             .arg("--into")
             .arg(&unadmitted)
@@ -2355,11 +2357,24 @@ fn selected_gitlinks_round_trip_as_typed_independent_pins_without_donor_files() 
                 "git",
                 "import",
                 origin.to_str().unwrap(),
-                "--preserve-gitlinks",
                 "--into",
                 native.to_str().unwrap(),
             ],
         );
+        let inspection = cli(home, &["git", "inspect", origin.to_str().unwrap()]);
+        assert_eq!(inspection["inspection"]["result"], "metadata_checks_clear");
+        let check = cli(home, &["git", "check", origin.to_str().unwrap()]);
+        assert_eq!(check["check"]["exact_ref_roundtrip"], true);
+        let checkout = home.join("checkout-refused");
+        let refusal = Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .args(["git", "import", "--checkout"])
+            .arg(&origin)
+            .arg("--into")
+            .arg(&checkout)
+            .output()
+            .unwrap();
+        assert!(!refusal.status.success());
+        assert!(!checkout.exists());
         fs::rename(&origin, home.join("origin-offline")).unwrap();
         cli(&native, &["verify", "--deep"]);
         let pins = cli(&native, &["git", "gitlinks"]);
@@ -2722,7 +2737,7 @@ fn scoped_git_sources_preserve_gitlinks_without_opening_submodule_donors() {
                 "--into",
                 native.to_str().unwrap(),
             ];
-            for refused_args in [vec![], vec!["--preserve-gitlinks", "--checkout"]] {
+            for refused_args in [["--strict-metadata"], ["--checkout"]] {
                 let out = Command::new(env!("CARGO_BIN_EXE_ravel"))
                     .args(args)
                     .args(refused_args)
@@ -2731,7 +2746,7 @@ fn scoped_git_sources_preserve_gitlinks_without_opening_submodule_donors() {
                 assert!(!out.status.success());
                 assert!(!native.exists());
             }
-            let report = cli(home, &[args.as_slice(), &["--preserve-gitlinks"]].concat());
+            let report = cli(home, &args);
             assert_eq!(report["import"]["head"], "pins");
             assert_eq!(report["import"]["branches"], 1);
             assert_eq!(report["import"]["worktree_materialized"], false);
