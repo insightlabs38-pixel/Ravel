@@ -13,7 +13,11 @@ import tempfile
 
 binary, source = (Path(value).resolve(strict=True) for value in sys.argv[1:3])
 rev = sys.argv[3]
-previous = Path(sys.argv[4]).resolve(strict=True) if len(sys.argv) == 5 else None
+options = sys.argv[4:]
+spooled = "--spooled" in options
+previous_paths = [name for name in options if name != "--spooled"]
+assert len(previous_paths) <= 1
+previous = Path(previous_paths[0]).resolve(strict=True) if previous_paths else None
 cargo_home = Path(os.environ["CARGO_HOME"]).resolve(strict=True)
 rustup_home = Path(os.environ["RUSTUP_HOME"]).resolve(strict=True)
 cargo = cargo_home / "bin" / "cargo"
@@ -38,11 +42,12 @@ with tempfile.TemporaryDirectory(prefix="ravel-real-rustdoc-output-") as tmp:
     ) as archive:
         subprocess.run(["tar", "-x", "-C", repo], stdin=archive.stdout, check=True, timeout=90)
         assert archive.wait(timeout=90) == 0
+    doc_flags = " --document-private-items" if spooled else ""
     (repo / "pipeline.toml").write_text(
         "schema = 1\nname = 'ravel-rustdoc'\n[[tasks]]\nname = 'reference'\n"
         + "argv = ['/bin/sh', '-e', '-c', "
         + json.dumps(
-            '"$RAVEL_RUSTDOC_CARGO" doc --locked --offline --no-deps --target-dir build; '
+            f'"$RAVEL_RUSTDOC_CARGO" doc --locked --offline --no-deps{doc_flags} --target-dir build; '
             """mv build/doc dist; printf '<a href="/dist/ravel/index.html">Ravel reference</a>' >index.html; """
             'LC_ALL=C find dist -type f -print0 | ' 
             'LC_ALL=C sort -z | xargs -0 sha256sum > doc.sha256'
@@ -88,10 +93,34 @@ with tempfile.TemporaryDirectory(prefix="ravel-real-rustdoc-output-") as tmp:
     assert n + 2 == len(artifact["entries"]) and n > 128
     assert {entry["path"] for entry in artifact["entries"]} == observed_paths
     assert {str(p.relative_to(result)) for p in result.rglob("*") if p.is_file()} == observed_paths
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as bound:
-        bound.bind(("127.0.0.1", 0))
-        port = bound.getsockname()[1]
-    cli(repo, "deploy", "init", "reference", "--port", str(port))
+    def unused_local_port():
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as bound:
+            bound.bind(("127.0.0.1", 0))
+            return bound.getsockname()[1]
+
+    spool_args = []
+    refused_previous_runtime = False
+    if spooled:
+        assert website_bytes > 32 << 20
+        memory_port = unused_local_port()
+        cli(repo, "deploy", "init", "memory-control", "--port", str(memory_port))
+        control = subprocess.run(
+            [binary, "--json", "--at", repo, "deploy", "promote", "memory-control",
+             "--run", run["id"], "--task", "reference"],
+            capture_output=True, timeout=30,
+        )
+        assert control.returncode != 0, control.stdout
+        assert cli(repo, "deploy", "status", "memory-control")["deployment"]["desired"] is None
+        spool_args = ["--spool-budget", str(sum(e["bytes"] for e in artifact["entries"]))]
+    port = unused_local_port()
+    cli(repo, "deploy", "init", "reference", "--port", str(port), *spool_args)
+    if spooled and previous is not None:
+        control = subprocess.run(
+            [previous, "--json", "--at", repo, "deploy", "status", "reference"],
+            capture_output=True, timeout=20,
+        )
+        assert control.returncode != 0 and b"runtime schema" in control.stderr, control
+        refused_previous_runtime = True
     generation = cli(repo, "deploy", "promote", "reference", "--run", run["id"],
                      "--task", "reference")["generation"]["id"]
     with subprocess.Popen(
@@ -121,5 +150,7 @@ with tempfile.TemporaryDirectory(prefix="ravel-real-rustdoc-output-") as tmp:
         "verified_source": run["history"],
         "loopback_release_generation": generation,
         "served_range_matches_verified_artifact": True,
+        "standalone_spool_profile": spooled,
+        "previous_reader_refused_spooled_runtime": refused_previous_runtime,
         "previous_reader_refused_tree_before_runtime": previous is not None,
     }, sort_keys=True))

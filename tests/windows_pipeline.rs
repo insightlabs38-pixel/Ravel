@@ -295,6 +295,97 @@ fn windows_jobs_capture_a_real_output_tree_without_a_descriptor_per_file() {
 }
 
 #[test]
+fn windows_standalone_spool_streams_a_large_verified_output() {
+    use std::{
+        io::{Read, Write},
+        net::{TcpListener, TcpStream},
+        thread,
+        time::{Duration, Instant},
+    };
+    let root = tempfile::tempdir().unwrap();
+    let repo = Repository::initialize(root.path()).unwrap();
+    let executable = fixture(root.path());
+    write_plan(
+        &repo,
+        root.path(),
+        &format!(
+            "schema=1\nname='wide-static-site'\n[[tasks]]\nname='write'\nargv=[{executable},'wide-static-site']\noutputs=['index.html','wide.bin']\n"
+        ),
+    );
+    let run = run(root.path(), true);
+    assert_eq!(run["full_coverage"], true);
+    let id = run["id"].as_str().unwrap();
+    let temporary = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let address = temporary.local_addr().unwrap();
+    drop(temporary);
+    let call = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .arg("--at")
+            .arg(root.path())
+            .args(["--json", "deploy"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    call(&[
+        "init",
+        "site",
+        "--port",
+        &address.port().to_string(),
+        "--spool-budget",
+        &(36 << 20).to_string(),
+    ]);
+    let generation =
+        call(&["promote", "site", "--run", id, "--task", "write"])["generation"]["id"].clone();
+    struct OwnedServer(std::process::Child);
+    impl Drop for OwnedServer {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut server = OwnedServer(
+        Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .arg("--at")
+            .arg(root.path())
+            .args(["deploy", "serve", "site", "--requests", "1"])
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while call(&["status", "site"])["deployment"]["serving"] != generation {
+        assert!(server.0.try_wait().unwrap().is_none() && Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(30));
+    }
+    let mut connection = TcpStream::connect(address).unwrap();
+    connection
+        .set_read_timeout(Some(Duration::from_secs(8)))
+        .unwrap();
+    let tail = (34 << 20) - 1;
+    connection
+        .write_all(
+            format!(
+                "GET /wide.bin HTTP/1.1\r\nHost: localhost\r\nRange: bytes={}-{tail}\r\n\r\n",
+                tail - 2047
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    let mut reply = Vec::new();
+    connection.read_to_end(&mut reply).unwrap();
+    assert!(reply.starts_with(b"HTTP/1.1 206 "));
+    let end_header = reply
+        .windows(4)
+        .position(|bytes| bytes == b"\r\n\r\n")
+        .unwrap()
+        + 4;
+    assert_eq!(&reply[end_header..], &[0u8; 2048]);
+    assert!(server.0.wait().unwrap().success());
+}
+
+#[test]
 fn windows_historical_probe_uses_exact_checkout_and_ignores_worker_launch_failure() {
     let temp = tempfile::tempdir().unwrap();
     fixture(temp.path());

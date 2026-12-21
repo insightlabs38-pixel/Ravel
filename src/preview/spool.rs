@@ -32,6 +32,38 @@ impl SpooledStaticSite {
         )
     }
 
+    pub(crate) fn preflight_deployment(
+        store: &RunStore,
+        id: ObjectId,
+        mut byte_budget: u64,
+    ) -> io::Result<()> {
+        let artifact = store.artifact(id)?;
+        if !artifact
+            .entries
+            .iter()
+            .any(|entry| entry.path == "index.html")
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "deployment artifact must include index.html",
+            ));
+        }
+        charge(
+            &mut byte_budget,
+            &artifact,
+            "deployment artifact exceeds its configured spool budget",
+        )?;
+        Self::write_verified(
+            store,
+            artifact
+                .entries
+                .iter()
+                .map(|entry| (entry.path.clone(), entry)),
+            &mut io::sink(),
+        )?;
+        Ok(())
+    }
+
     /// Mount multiple checked artifact trees without keeping their bodies in
     /// process memory. Each route pays its logical budget even when data repeats.
     pub fn compose(
@@ -193,7 +225,6 @@ impl SpooledStaticSite {
         Ok((files, offset))
     }
 
-    #[cfg(any(unix, all(windows, feature = "windows-host")))]
     pub(crate) fn has_index(&self) -> bool {
         self.files.contains_key("index.html")
     }

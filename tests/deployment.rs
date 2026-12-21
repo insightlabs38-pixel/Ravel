@@ -24,6 +24,161 @@ fn get(address: SocketAddr) -> String {
     bytes
 }
 #[test]
+fn spooled_standalone_deployment_serves_oversized_assets_and_preserves_healthy_route() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let repo = Repository::initialize(root).unwrap();
+    let store = RunStore::open(&root.join(".ravel"), true).unwrap();
+    let build = |mib: usize, word: &str| {
+        fs::write(root.join("pipeline.toml"), format!(
+            "schema=1\nname='wide-site'\n[[tasks]]\nname='site'\nargv=['/bin/sh','-ec','printf {word} > index.html; dd if=/dev/zero of=wide.bin bs=1048576 count=0 seek={mib} 2>/dev/null']\noutputs=['index.html','wide.bin']\n"
+        )).unwrap();
+        repo.stage_files(vec!["pipeline.toml".parse().unwrap()])
+            .unwrap();
+        let commit = repo
+            .commit_staged(
+                &"main".parse().unwrap(),
+                Identity {
+                    name: b"Fixture".to_vec(),
+                    email: b"fixture@example.test".to_vec(),
+                    seconds: 1,
+                    offset_minutes: 0,
+                },
+                word.as_bytes().to_vec(),
+            )
+            .unwrap();
+        let revision = Revision::Commit(commit);
+        let plan = repo
+            .pipeline_plan(&revision, &"pipeline.toml".parse().unwrap())
+            .unwrap();
+        let receipt = store
+            .run_trusted_host(&plan, |into| repo.materialize(&revision, into).map(|_| ()))
+            .unwrap();
+        assert_eq!(receipt.state, "succeeded");
+        receipt.id
+    };
+    let selected_run = build(34, "published");
+    let bound = StaticSite::listen(([127, 0, 0, 1], 0).into()).unwrap();
+    let address = bound.local_addr().unwrap();
+    let normal = StaticSite::listen(([127, 0, 0, 1], 0).into()).unwrap();
+    store
+        .create_deployment("memory", normal.local_addr().unwrap().port())
+        .unwrap();
+    assert!(store.promote("memory", None, selected_run, "site").is_err());
+    assert!(store.deployment("memory").unwrap().desired.is_none());
+    let version = || {
+        let db = rusqlite::Connection::open_with_flags(
+            store.root().join("state.sqlite"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        db.query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))
+            .unwrap()
+    };
+    assert_eq!(version(), 4);
+    let older = rusqlite::Connection::open(store.root().join("state.sqlite")).unwrap();
+    let budget = 36 << 20;
+    store
+        .create_deployment_spooled("spool", address.port(), budget)
+        .unwrap();
+    assert_eq!(version(), 5);
+    assert_eq!(
+        store.deployment("spool").unwrap().spool_budget,
+        Some(budget)
+    );
+    assert!(
+        store
+            .create_deployment_spooled("spool", address.port(), 1)
+            .is_err()
+    );
+    assert_eq!(
+        store.deployment("spool").unwrap().spool_budget,
+        Some(budget)
+    );
+    let selected = store.promote("spool", None, selected_run, "site").unwrap();
+    // A previously-open writer using the old generation record shape
+    // cannot bypass admission merely because its connection predates v5.
+    let unfenced = older.execute(
+        "INSERT INTO static_generations SELECT ?1,deployment,artifact,id,run,task FROM static_generations WHERE id=?2",
+        [uuid::Uuid::new_v4().to_string(), selected.id.to_string()],
+    ).unwrap_err();
+    assert!(
+        unfenced
+            .to_string()
+            .contains("requires generation admission")
+    );
+    drop(older);
+    let mutator = RunStore::open(&root.join(".ravel"), false).unwrap();
+    let server = thread::spawn(move || mutator.supervise("spool", bound, Some(2)).unwrap());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while store.deployment("spool").unwrap().serving != Some(selected.id) {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(20));
+    }
+    let mut stream = TcpStream::connect(address).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let end = (34 << 20) - 1;
+    stream
+        .write_all(
+            format!(
+                "GET /wide.bin HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes={}-{end}\r\n\r\n",
+                end - 4095
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    let mut reply = Vec::new();
+    stream.read_to_end(&mut reply).unwrap();
+    assert!(reply.starts_with(b"HTTP/1.1 206 "));
+    let sep = reply
+        .windows(4)
+        .position(|bytes| bytes == b"\r\n\r\n")
+        .unwrap()
+        + 4;
+    assert_eq!(&reply[sep..], &[0u8; 4096]);
+    let too_wide = build(38, "must-not-publish");
+    assert!(
+        store
+            .promote("spool", Some(selected.id), too_wide, "site")
+            .is_err()
+    );
+    assert_eq!(
+        store.deployment("spool").unwrap().desired,
+        Some(selected.id)
+    );
+    assert!(get(address).ends_with("published"));
+    server.join().unwrap();
+    let reopened = RunStore::open(&root.join(".ravel"), false).unwrap();
+    let listener = reopened.bind_deployment("spool").unwrap();
+    let restarted = thread::spawn(move || reopened.supervise("spool", listener, Some(1)).unwrap());
+    assert!(get(address).ends_with("published"));
+    restarted.join().unwrap();
+
+    let initial = store.receipt(selected_run).unwrap();
+    let revision = Revision::Commit(initial.history.parse().unwrap());
+    let plan = repo
+        .pipeline_plan(&revision, &"pipeline.toml".parse().unwrap())
+        .unwrap();
+    store
+        .follow_deployment("spool", plan.pipeline, "site")
+        .unwrap();
+    let replay = store
+        .run_trusted_host(&plan, |into| repo.materialize(&revision, into).map(|_| ()))
+        .unwrap();
+    assert_eq!(replay.state, "succeeded");
+    assert_eq!(
+        store.refresh_deployment("spool").unwrap().desired,
+        Some(selected.id)
+    );
+    assert_eq!(
+        store.deployment_follow("spool").unwrap().unwrap().last_run,
+        Some(replay.id)
+    );
+}
+
+#[test]
 fn supervisor_keeps_stable_address_across_promotion_and_rollback() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();

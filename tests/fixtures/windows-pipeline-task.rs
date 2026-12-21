@@ -22,6 +22,10 @@ fn main() -> io::Result<()> {
             }
             Ok(())
         }
+        Some("wide-static-site") => {
+            fs::write("index.html", b"native Windows spooled site")?;
+            fs::File::create("wide.bin")?.set_len(34 << 20)
+        }
         Some("compose") => {
             let mut bytes = fs::read("app/input.txt")?;
             bytes.extend(fs::read("lib/input.txt")?);

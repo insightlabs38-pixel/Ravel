@@ -241,6 +241,9 @@ fn compare_action_basis(
     ))
 }
 
+/// Explicit spool deployments must not be silently interpreted by old Runtime readers.
+pub(crate) const SPOOLED_RUNTIME_SCHEMA: u32 = 5;
+
 impl RunStore {
     pub fn open(metadata: &Path, create: bool) -> io::Result<Self> {
         let root = metadata.join("runtime");
@@ -301,14 +304,17 @@ impl RunStore {
                 )
                 .map_err(sql_error)?;
             }
-            if version(&tx)? != 4 {
+            if !matches!(version(&tx)?, 4..=SPOOLED_RUNTIME_SCHEMA) {
                 return Err(invalid("unknown runtime schema"));
             }
             tx.execute_batch("CREATE INDEX IF NOT EXISTS runs_by_history ON runs(history);")
                 .map_err(sql_error)?;
             tx.commit().map_err(sql_error)?;
         }
-        if !matches!(version(&database(&store.root, false)?)?, 1..=4) {
+        if !matches!(
+            version(&database(&store.root, false)?)?,
+            1..=SPOOLED_RUNTIME_SCHEMA
+        ) {
             return Err(invalid("unknown runtime schema"));
         }
         Ok(store)
@@ -325,7 +331,7 @@ impl RunStore {
             #[cfg(all(unix, feature = "signing"))]
             cache_capsules: None,
         };
-        if !matches!(version(&store.connection()?)?, 1..=4) {
+        if !matches!(version(&store.connection()?)?, 1..=SPOOLED_RUNTIME_SCHEMA) {
             return Err(invalid("read-only runtime schema is unsupported"));
         }
         Ok(store)

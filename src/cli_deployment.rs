@@ -11,6 +11,9 @@ pub(super) enum DeployCommand {
         name: String,
         #[arg(long)]
         port: u16,
+        /// Serve through verified temporary storage under this per-generation byte budget.
+        #[arg(long)]
+        spool_budget: Option<u64>,
     },
     /// Verify and select a successful task's artifact.
     Promote {
@@ -66,8 +69,16 @@ pub(super) fn run(cli: &crate::Cli, project: bool, cmd: &DeployCommand) -> io::R
         )?
     };
     let value = match cmd {
-        DeployCommand::Init { name, port } => {
-            json!({"schema":1,"deployment":store.create_deployment(name,*port)?})
+        DeployCommand::Init {
+            name,
+            port,
+            spool_budget,
+        } => {
+            let deployment = match spool_budget {
+                Some(bytes) => store.create_deployment_spooled(name, *port, *bytes)?,
+                None => store.create_deployment(name, *port)?,
+            };
+            json!({"schema":1,"deployment":deployment})
         }
         DeployCommand::Promote {
             name,
@@ -146,6 +157,9 @@ pub(super) fn run(cli: &crate::Cli, project: bool, cmd: &DeployCommand) -> io::R
             deployment["desired"].as_str().unwrap_or("none"),
             deployment["serving"].as_str().unwrap_or("none")
         )?;
+        if let Some(bytes) = deployment["spool_budget"].as_u64() {
+            writeln!(out, "Static spool budget: {bytes} bytes per generation")?;
+        }
         if let Some(presence) = value["supervisor_presence"].as_str() {
             writeln!(out, "Local supervisor: {}", presence.replace('_', " "))?;
         }

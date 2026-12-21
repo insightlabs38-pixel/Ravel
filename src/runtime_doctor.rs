@@ -131,7 +131,7 @@ impl RuntimeDiagnosis {
         let version: u32 = snapshot
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .map_err(sql_error)?;
-        if !(1..=4).contains(&version) {
+        if !(1..=crate::run_store::SPOOLED_RUNTIME_SCHEMA).contains(&version) {
             return Err(invalid("runtime schema is unsupported"));
         }
         report.initialized = true;

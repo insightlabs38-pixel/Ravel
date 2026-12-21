@@ -1,13 +1,18 @@
 //! Persistent desired static generations and a same-binary loopback supervisor.
 pub use crate::deployment_events::SupervisorPresence;
-use crate::{object::ObjectId, preview::StaticSite, repository::sql_error, run_store::RunStore};
+use crate::{
+    object::ObjectId,
+    preview::{SpooledStaticSite, StaticSite},
+    repository::sql_error,
+    run_store::{RunStore, SPOOLED_RUNTIME_SCHEMA},
+};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::Serialize;
 use std::{
     io::{self, Write},
     net::SocketAddr,
     sync::{
-        Arc, RwLock,
+        Arc, Mutex, RwLock,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -22,6 +27,8 @@ pub struct Deployment {
     pub desired: Option<Uuid>,
     pub serving: Option<Uuid>,
     pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spool_budget: Option<u64>,
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct Generation {
@@ -33,18 +40,48 @@ pub struct Generation {
 }
 impl RunStore {
     pub fn create_deployment(&self, name: &str, port: u16) -> io::Result<Deployment> {
+        self.create_deployment_with_budget(name, port, None)
+    }
+
+    /// Reserve a verified temporary spool budget per static generation.
+    /// Ordinary deployments keep the existing in-memory profile.
+    pub fn create_deployment_spooled(
+        &self,
+        name: &str,
+        port: u16,
+        byte_budget: u64,
+    ) -> io::Result<Deployment> {
+        let byte_budget = i64::try_from(byte_budget)
+            .ok()
+            .filter(|&n| n > 0)
+            .ok_or_else(|| {
+                invalid("deployment spool budget must be a positive SQLite byte count")
+            })?;
+        self.create_deployment_with_budget(name, port, Some(byte_budget))
+    }
+
+    fn create_deployment_with_budget(
+        &self,
+        name: &str,
+        port: u16,
+        spool_budget: Option<i64>,
+    ) -> io::Result<Deployment> {
         if !crate::project_manifest::valid_name(name) || port == 0 {
             return Err(invalid(
                 "deployment needs a valid name and fixed loopback port",
             ));
         }
-        let c = self.connection()?;
-        ensure(&c)?;
-        if c.execute(
-            "INSERT INTO deployments(name,port) VALUES(?1,?2) ON CONFLICT DO NOTHING",
-            params![name, port],
-        )
-        .map_err(sql_error)?
+        let mut c = self.connection()?;
+        let tx = c
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_error)?;
+        ensure(&tx)?;
+        if tx
+            .execute(
+                "INSERT INTO deployments(name,port) VALUES(?1,?2) ON CONFLICT DO NOTHING",
+                params![name, port],
+            )
+            .map_err(sql_error)?
             != 1
         {
             return Err(io::Error::new(
@@ -52,6 +89,43 @@ impl RunStore {
                 "deployment name or port already exists",
             ));
         }
+        if let Some(bytes) = spool_budget {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS static_spooled_deployments(
+                    name TEXT PRIMARY KEY COLLATE NOCASE REFERENCES deployments(name),
+                    byte_budget INTEGER NOT NULL CHECK(byte_budget>0)
+                 ) WITHOUT ROWID, STRICT;
+                 CREATE TABLE IF NOT EXISTS static_spool_admissions(
+                    generation TEXT PRIMARY KEY REFERENCES static_generations(id) DEFERRABLE INITIALLY DEFERRED,
+                    deployment TEXT NOT NULL COLLATE NOCASE REFERENCES static_spooled_deployments(name),
+                    artifact BLOB NOT NULL CHECK(length(artifact)=32),
+                    byte_budget INTEGER NOT NULL CHECK(byte_budget>0)
+                 ) WITHOUT ROWID, STRICT;
+                 CREATE TRIGGER IF NOT EXISTS require_static_spool_admission
+                    BEFORE INSERT ON static_generations
+                    WHEN EXISTS(SELECT 1 FROM static_spooled_deployments d WHERE d.name=NEW.deployment)
+                    AND NOT EXISTS(
+                        SELECT 1 FROM static_spool_admissions a
+                        JOIN static_spooled_deployments d ON d.name=a.deployment
+                        WHERE a.generation=NEW.id AND a.deployment=NEW.deployment
+                        AND a.artifact=NEW.artifact AND a.byte_budget=d.byte_budget
+                    )
+                    BEGIN
+                        SELECT RAISE(ABORT,'spooled deployment requires generation admission');
+                    END;",
+            )
+            .map_err(sql_error)?;
+            tx.execute(
+                "INSERT INTO static_spooled_deployments VALUES(?1,?2)",
+                params![name, bytes],
+            )
+            .map_err(sql_error)?;
+            // An old reader must not silently fall back to its memory profile
+            // or promote using the wrong admission policy.
+            tx.pragma_update(None, "user_version", SPOOLED_RUNTIME_SCHEMA)
+                .map_err(sql_error)?;
+        }
+        tx.commit().map_err(sql_error)?;
         read(&c, name)
     }
     pub fn deployment(&self, name: &str) -> io::Result<Deployment> {
@@ -109,16 +183,24 @@ impl RunStore {
         task: &str,
         disarm_follow: bool,
     ) -> io::Result<Generation> {
-        let verified = StaticSite::load(self, artifact)?;
-        if !verified.has_index() {
-            return Err(invalid("deployment artifact must include index.html"));
-        }
         let mut c = self.connection()?;
+        let admitted = read(&c, name)?;
+        if admitted.desired != expected {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "deployment desired generation changed",
+            ));
+        }
+        if let Some(bytes) = admitted.spool_budget {
+            SpooledStaticSite::preflight_deployment(self, artifact, bytes)?;
+        } else {
+            DeploymentSite::load(self, artifact, None)?;
+        }
         let tx = c
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error)?;
         let current = read(&tx, name)?;
-        if current.desired != expected {
+        if current.desired != expected || current.spool_budget != admitted.spool_budget {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "deployment desired generation changed",
@@ -130,6 +212,7 @@ impl RunStore {
             crate::deployment_follow::remove_follow(&tx, &current.name)?;
         }
         let id = Uuid::new_v4();
+        stage_spool_admission(&tx, &current, id, artifact)?;
         tx.execute(
             "INSERT INTO static_generations VALUES(?1,?2,?3,?4,?5,?6)",
             params![
@@ -177,7 +260,7 @@ impl RunStore {
         listener.set_nonblocking(false)?;
         let wake = crate::deployment_events::Wake::register(self, &startup.name)?;
         let initial = startup.serving.and_then(|id| {
-            load_generation(self, &c, &startup.name, id)
+            load_generation(self, &c, &startup, id)
                 .ok()
                 .map(|site| (id, Arc::new(site)))
         });
@@ -197,11 +280,11 @@ impl RunStore {
         &self,
         c: &mut Connection,
         name: &str,
-        live: &Serving,
+        live: &Serving<DeploymentSite>,
         observed: &mut Option<Option<Uuid>>,
     ) -> io::Result<()> {
         let (state, preloaded) = self
-            .refresh_deployment_with_site(c, name)
+            .refresh_deployment_with_site(c, name, true)
             .or_else(|_| read(c, name).map(|desired| (desired, None)))?;
         if *observed == Some(state.desired) {
             return Ok(());
@@ -209,7 +292,7 @@ impl RunStore {
         let next = match (state.desired, preloaded) {
             (Some(id), Some(site)) => Ok(Some((id, Arc::new(site)))),
             (Some(id), None) => {
-                load_generation(self, c, name, id).map(|site| Some((id, Arc::new(site))))
+                load_generation(self, c, &state, id).map(|site| Some((id, Arc::new(site))))
             }
             (None, _) => Ok(None),
         };
@@ -338,19 +421,92 @@ fn serve<S: StaticResponse>(
     Ok(())
 }
 
+pub(crate) enum DeploymentSite {
+    Memory(StaticSite),
+    Spool(Mutex<SpooledStaticSite>),
+}
+
+impl DeploymentSite {
+    pub(crate) fn load(
+        store: &RunStore,
+        artifact: ObjectId,
+        budget: Option<u64>,
+    ) -> io::Result<Self> {
+        if let Some(bytes) = budget {
+            let site = SpooledStaticSite::load(store, artifact, bytes)?;
+            if !site.has_index() {
+                return Err(invalid("deployment artifact must include index.html"));
+            }
+            Ok(Self::Spool(Mutex::new(site)))
+        } else {
+            let site = StaticSite::load(store, artifact)?;
+            if !site.has_index() {
+                return Err(invalid("deployment artifact must include index.html"));
+            }
+            Ok(Self::Memory(site))
+        }
+    }
+}
+
+impl StaticResponse for DeploymentSite {
+    fn serve_request(&self, stream: &mut std::net::TcpStream) -> io::Result<()> {
+        match self {
+            Self::Memory(site) => site.respond(stream),
+            Self::Spool(site) => site
+                .lock()
+                .map_err(|_| io::Error::other("deployment spool lock poisoned"))?
+                .respond(stream),
+        }
+    }
+}
+
+pub(crate) fn stage_spool_admission(
+    tx: &rusqlite::Transaction<'_>,
+    deployment: &Deployment,
+    generation: Uuid,
+    artifact: ObjectId,
+) -> io::Result<()> {
+    if let Some(bytes) = deployment.spool_budget {
+        tx.execute(
+            "INSERT INTO static_spool_admissions VALUES(?1,?2,?3,?4)",
+            params![
+                generation.to_string(),
+                deployment.name,
+                &artifact.0[..],
+                bytes
+            ],
+        )
+        .map_err(sql_error)?;
+    }
+    Ok(())
+}
+
 fn load_generation(
     store: &RunStore,
     c: &Connection,
-    name: &str,
+    deployment: &Deployment,
     id: Uuid,
-) -> io::Result<StaticSite> {
-    let g = generation(c, name, id)?;
-    let site = StaticSite::load(store, g.artifact.parse().map_err(io::Error::other)?)?;
-    if !site.has_index() {
-        return Err(invalid("deployment generation has no index.html"));
+) -> io::Result<DeploymentSite> {
+    let g = generation(c, &deployment.name, id)?;
+    let artifact: ObjectId = g.artifact.parse().map_err(io::Error::other)?;
+    if let Some(bytes) = deployment.spool_budget {
+        let admitted: bool = c
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM static_spool_admissions
+              WHERE generation=?1 AND deployment=?2 AND artifact=?3 AND byte_budget=?4)",
+                params![id.to_string(), deployment.name, &artifact.0[..], bytes],
+                |row| row.get(0),
+            )
+            .map_err(sql_error)?;
+        if !admitted {
+            return Err(invalid(
+                "deployment generation lacks its exact spool admission",
+            ));
+        }
     }
-    Ok(site)
+    DeploymentSite::load(store, artifact, deployment.spool_budget)
 }
+
 fn ensure(c: &Connection) -> io::Result<()> {
     c.execute_batch(
         "CREATE TABLE IF NOT EXISTS deployments(name TEXT PRIMARY KEY COLLATE NOCASE,port INTEGER NOT NULL UNIQUE,
@@ -389,12 +545,33 @@ pub(crate) fn read(c: &Connection, name: &str) -> io::Result<Deployment> {
         .map_err(sql_error)?;
     let (name, port, desired, serving, error) =
         row.ok_or_else(|| missing("deployment does not exist"))?;
+    let spooled: bool = c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='static_spooled_deployments' AND type='table')",
+        [], |row| row.get(0),
+    ).map_err(sql_error)?;
+    let spool_budget = if spooled {
+        c.query_row(
+            "SELECT byte_budget FROM static_spooled_deployments WHERE name=?1",
+            [&name],
+            |row| row.get::<_, u64>(0),
+        )
+        .optional()
+        .map_err(sql_error)?
+    } else {
+        None
+    };
+    if spool_budget.is_some() && crate::run_store::version(c)? < SPOOLED_RUNTIME_SCHEMA {
+        return Err(invalid(
+            "deployment spool policy lacks its compatible Runtime fence",
+        ));
+    }
     Ok(Deployment {
         name,
         port,
         desired: uuid(desired)?,
         serving: uuid(serving)?,
         error,
+        spool_budget,
     })
 }
 pub(crate) fn generation(c: &Connection, name: &str, id: Uuid) -> io::Result<Generation> {

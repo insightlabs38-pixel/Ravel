@@ -1,6 +1,9 @@
 //! Explicit local follow rules. Only matching future successful runs qualify.
 use crate::{
-    deployment::Deployment, object::ObjectId, preview::StaticSite, repository::sql_error,
+    deployment::{Deployment, DeploymentSite},
+    object::ObjectId,
+    preview::SpooledStaticSite,
+    repository::sql_error,
     run_store::RunStore,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -75,7 +78,7 @@ impl RunStore {
     }
 
     pub fn refresh_deployment(&self, name: &str) -> io::Result<Deployment> {
-        self.refresh_deployment_with_site(&mut self.connection()?, name)
+        self.refresh_deployment_with_site(&mut self.connection()?, name, false)
             .map(|(status, _)| status)
     }
 
@@ -83,7 +86,8 @@ impl RunStore {
         &self,
         c: &mut Connection,
         name: &str,
-    ) -> io::Result<(Deployment, Option<StaticSite>)> {
+        retain_site: bool,
+    ) -> io::Result<(Deployment, Option<DeploymentSite>)> {
         let initial = crate::deployment::read(c, name)?;
         let Some(follow) = rule(c, &initial.name)? else {
             return Ok((initial, None));
@@ -132,13 +136,21 @@ impl RunStore {
             raw.try_into()
                 .map_err(|_| invalid("invalid follow artifact identity"))?,
         );
-        let verified = StaticSite::load(self, artifact).and_then(|site| {
-            if site.has_index() {
-                Ok(site)
-            } else {
-                Err(invalid("artifact lacks index.html"))
+        let same = match initial.desired {
+            Some(id) => {
+                crate::deployment::generation(c, &initial.name, id)?.artifact
+                    == artifact.to_string()
             }
-        });
+            None => false,
+        };
+        let verified = match initial.spool_budget {
+            Some(bytes) if !retain_site || same => {
+                // Exact verification is still required, but metadata-only
+                // refreshes and equivalent Runs need no extra disk spool.
+                SpooledStaticSite::preflight_deployment(self, artifact, bytes).map(|()| None)
+            }
+            budget => DeploymentSite::load(self, artifact, budget).map(Some),
+        };
         let tx = c
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error)?;
@@ -158,44 +170,41 @@ impl RunStore {
                 ],
             )
             .map_err(sql_error)?;
-        if advanced != 1 || initial.desired != current.desired {
+        if advanced != 1
+            || initial.desired != current.desired
+            || initial.spool_budget != current.spool_budget
+        {
             return Ok((current, None));
         }
         let mut next = current;
         let mut promoted = None;
-        if let Ok(site) = verified {
-            let same = match next.desired {
-                Some(id) => {
-                    crate::deployment::generation(&tx, &next.name, id)?.artifact
-                        == artifact.to_string()
-                }
-                None => false,
-            };
-            if !same {
-                let id = Uuid::new_v4();
-                tx.execute(
-                    "INSERT INTO static_generations VALUES(?1,?2,?3,?4,?5,?6)",
-                    params![
-                        id.to_string(),
-                        next.name,
-                        &artifact.0[..],
-                        next.desired.map(|v| v.to_string()),
-                        run,
-                        follow.task
-                    ],
-                )
-                .map_err(sql_error)?;
-                tx.execute(
-                    "UPDATE deployments SET desired=?1 WHERE name=?2",
-                    params![id.to_string(), next.name],
-                )
-                .map_err(sql_error)?;
-                next.desired = Some(id);
-                promoted = Some(site);
-            }
+        let mut changed = false;
+        if let (false, Ok(site)) = (same, verified) {
+            let id = Uuid::new_v4();
+            crate::deployment::stage_spool_admission(&tx, &next, id, artifact)?;
+            tx.execute(
+                "INSERT INTO static_generations VALUES(?1,?2,?3,?4,?5,?6)",
+                params![
+                    id.to_string(),
+                    next.name,
+                    &artifact.0[..],
+                    next.desired.map(|v| v.to_string()),
+                    run,
+                    follow.task
+                ],
+            )
+            .map_err(sql_error)?;
+            tx.execute(
+                "UPDATE deployments SET desired=?1 WHERE name=?2",
+                params![id.to_string(), next.name],
+            )
+            .map_err(sql_error)?;
+            next.desired = Some(id);
+            promoted = site;
+            changed = true;
         }
         tx.commit().map_err(sql_error)?;
-        if promoted.is_some() {
+        if changed {
             crate::deployment_events::desired_committed(c, &next.name);
         }
         Ok((next, promoted))
