@@ -292,8 +292,9 @@ pub(super) struct ProjectRecoverBundlePathsArgs {
     expect_project: uuid::Uuid,
     #[arg(long)]
     expect_snapshot: ObjectId,
+    /// Select paths relative to one component; omit for mounted Project paths.
     #[arg(long)]
-    component: String,
+    component: Option<String>,
     #[arg(long, required = true)]
     path: Vec<ravel::path::RepoPath>,
     #[arg(long)]
@@ -301,7 +302,7 @@ pub(super) struct ProjectRecoverBundlePathsArgs {
     /// Bound bytes read for the selected Commit, Trees and Blobs.
     #[arg(long)]
     byte_budget: Option<u64>,
-    /// Bound record headers scanned per pass before reaching the selected repository.
+    /// Bound record headers scanned per pass across the selected repositories.
     #[arg(long)]
     object_budget: Option<usize>,
     /// Limit decoded input per compact pass (separate from selected output bytes).
@@ -425,7 +426,7 @@ pub(super) enum ProjectCommand {
     InspectBundle { archive: PathBuf },
     /// Check every object and exact Snapshot pin without creating recovery repositories.
     CheckBundle(CheckBundleArgs),
-    /// Recover exact files from one component without restoring an entire Project bundle.
+    /// Recover exact mounted files without restoring an entire Project bundle.
     RecoverBundlePaths(ProjectRecoverBundlePathsArgs),
     /// Read an offline release manifest and estimate required budgets without opening its payloads.
     InspectReleaseArchive {
@@ -898,13 +899,48 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
         };
     }
     if let ProjectCommand::RecoverBundlePaths(args) = command {
+        let Some(component) = &args.component else {
+            let proof = ravel::project_exchange::export_archive_workspace_paths(
+                &args.archive,
+                &args.into,
+                ravel::project_exchange::ArchiveWorkspaceSelection {
+                    project: args.expect_project,
+                    snapshot: args.expect_snapshot,
+                    paths: &args.path,
+                    byte_budget: args.byte_budget,
+                    object_budget: args.object_budget,
+                    decode_byte_budget: args.decode_byte_budget,
+                    metadata_budget: args.metadata_budget,
+                },
+            )?;
+            return if cli.json {
+                writeln!(
+                    out,
+                    "{}",
+                    json!({"schema":1,"project_archive_workspace_path_export":proof})
+                )
+            } else {
+                let files: usize = proof
+                    .workspace
+                    .components
+                    .iter()
+                    .map(|row| row.selection.materialized.files)
+                    .sum();
+                writeln!(
+                    out,
+                    "Recovered {files} exact files across {} mounts at {}. Other archive payloads and the footer were not verified.",
+                    proof.workspace.components.len(),
+                    proof.workspace.snapshot
+                )
+            };
+        };
         let proof = ravel::project_exchange::export_archive_paths(
             &args.archive,
             &args.into,
             ravel::project_exchange::ArchivePathSelection {
                 project: args.expect_project,
                 snapshot: args.expect_snapshot,
-                component: &args.component,
+                component,
                 paths: &args.path,
                 byte_budget: args.byte_budget,
                 object_budget: args.object_budget,

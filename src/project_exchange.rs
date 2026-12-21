@@ -29,7 +29,10 @@ mod offline_paths;
 pub(crate) use fetch::ProjectReceivePlan;
 pub(crate) use fetch::fetch_filesystem_project;
 pub use fetch::{ProjectFetchProvider, ProjectFetchReceipt};
-pub use offline_paths::{ArchivePathSelection, ProjectArchivePathExport, export_archive_paths};
+pub use offline_paths::{
+    ArchivePathSelection, ArchiveWorkspacePathExport, ArchiveWorkspaceSelection,
+    ProjectArchivePathExport, export_archive_paths, export_archive_workspace_paths,
+};
 
 const MAGIC: &[u8] = b"RAVEL-PROJECT-BUNDLE\x01";
 const REF_MAGIC: &[u8] = b"RAVEL-PROJECT-BUNDLE\x02";

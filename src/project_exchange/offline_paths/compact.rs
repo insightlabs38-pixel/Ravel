@@ -41,9 +41,9 @@ struct Record {
 fn scan(
     input: &mut Counted,
     owners: Vec<Uuid>,
-    selected: Uuid,
+    mut remaining: BTreeSet<Uuid>,
     object_budget: usize,
-    mut chosen: impl FnMut(&mut Counted, Record) -> io::Result<bool>,
+    mut chosen: impl FnMut(Uuid, &mut Counted, Record) -> io::Result<bool>,
 ) -> io::Result<usize> {
     let mut admitted = 0;
     let mut scanned = 0;
@@ -55,6 +55,7 @@ fn scan(
         }
         let count = u32::from_le_bytes(read(input)?) as usize;
         admitted = admit_objects(admitted, count, object_budget)?;
+        let selected = remaining.remove(&owner);
         let mut last = None;
         for _ in 0..count {
             let id = ObjectId(read(input)?);
@@ -65,15 +66,15 @@ fn scan(
             }
             last = Some(id);
             scanned += 1;
-            if owner == selected {
-                if chosen(input, Record { id, kind, len })? {
+            if selected {
+                if chosen(owner, input, Record { id, kind, len })? {
                     return Ok(scanned);
                 }
             } else {
                 skip(input, len)?;
             }
         }
-        if owner == selected {
+        if remaining.is_empty() {
             return Ok(scanned);
         }
     }
@@ -99,13 +100,19 @@ fn charge(total: &mut u64, amount: u64, limit: u64, reason: &'static str) -> io:
 
 struct MetadataPlan {
     bytes: u64,
-    rows: BTreeMap<ObjectId, (Kind, Vec<u8>)>,
+    rows: BTreeMap<(Uuid, ObjectId), (Kind, Vec<u8>)>,
     limit: u64,
 }
 
 impl MetadataPlan {
-    fn collect(&mut self, source: &mut Counted, row: Record, commit: ObjectId) -> io::Result<bool> {
-        if row.kind == Kind::Tree || (row.kind == Kind::Commit && row.id == commit) {
+    fn collect(
+        &mut self,
+        owner: Uuid,
+        source: &mut Counted,
+        row: Record,
+        commits: &BTreeSet<ObjectId>,
+    ) -> io::Result<bool> {
+        if row.kind == Kind::Tree || (row.kind == Kind::Commit && commits.contains(&row.id)) {
             if row.len > bundle::MAX_METADATA {
                 return Err(invalid(
                     "compact archive record metadata exceeds decoded limit",
@@ -119,7 +126,7 @@ impl MetadataPlan {
             )?;
             let mut bytes = vec![0; usize::try_from(row.len).map_err(io::Error::other)?];
             source.read_exact(&mut bytes)?;
-            self.rows.insert(row.id, (row.kind, bytes));
+            self.rows.insert((owner, row.id), (row.kind, bytes));
         } else {
             skip(source, row.len)?;
         }
@@ -128,6 +135,7 @@ impl MetadataPlan {
 
     fn get(
         &self,
+        owner: Uuid,
         id: ObjectId,
         kind: Kind,
         checked: &mut u64,
@@ -135,7 +143,7 @@ impl MetadataPlan {
     ) -> io::Result<MetadataObject> {
         let (_, body) = self
             .rows
-            .get(&id)
+            .get(&(owner, id))
             .filter(|(actual, _)| *actual == kind)
             .ok_or_else(|| invalid("compact archive lacks exact selected typed metadata"))?;
         charge(
@@ -148,72 +156,203 @@ impl MetadataPlan {
     }
 }
 
-pub(super) fn recover(
-    file: File,
-    into: &Path,
-    request: ArchivePathSelection<'_>,
-    object_budget: usize,
+type PrivatePlan = crate::materialize::PrivatePathPlan;
+type ScopePart<'a> = (&'a SelectedComponent, Option<&'a [RepoPath]>);
+type OwnerObject = (Uuid, ObjectId);
+
+struct CompactBudget {
+    records: usize,
     limits: Limits,
-) -> io::Result<ProjectArchivePathExport> {
-    let mut first = Counted::new(&file, limits)?;
-    let (target, owners) = path_scope(&mut first, &request)?;
+    metadata: u64,
+    bodies: u64,
+}
+
+impl CompactBudget {
+    fn new(records: usize, limits: Limits, metadata: Option<u64>, bodies: Option<u64>) -> Self {
+        Self {
+            records,
+            limits,
+            metadata: metadata.unwrap_or(bundle::stream_verify::DEFAULT_METADATA_BUDGET),
+            bodies: bodies.unwrap_or(bundle::MAX_BYTES),
+        }
+    }
+}
+
+enum Scope<'a> {
+    One(SelectedComponent, &'a [RepoPath]),
+    Workspace(SelectedBankWorkspace),
+}
+
+impl Scope<'_> {
+    fn parts(&self) -> Vec<ScopePart<'_>> {
+        match self {
+            Self::One(component, paths) => vec![(component, Some(*paths))],
+            Self::Workspace(workspace) => workspace
+                .components
+                .iter()
+                .map(|row| (&row.component, row.paths.as_deref()))
+                .collect(),
+        }
+    }
+
+    fn matches(&self, next: &Self) -> bool {
+        let workspace_matches = match (self, next) {
+            (Self::One(..), Self::One(..)) => true,
+            (Self::Workspace(a), Self::Workspace(b)) => {
+                a.content == b.content
+                    && a.selected_paths == b.selected_paths
+                    && a.components
+                        .iter()
+                        .map(|m| &m.mount)
+                        .eq(b.components.iter().map(|m| &m.mount))
+            }
+            _ => false,
+        };
+        fn pin(part: ScopePart<'_>) -> (Uuid, ObjectId, Uuid, Uuid, ObjectId, ObjectId) {
+            let row = part.0;
+            (
+                row.project,
+                row.snapshot,
+                row.component,
+                row.repository,
+                row.commit,
+                row.tree,
+            )
+        }
+        workspace_matches
+            && self
+                .parts()
+                .into_iter()
+                .map(pin)
+                .eq(next.parts().into_iter().map(pin))
+    }
+}
+
+struct RecoveryPlan {
+    spool: File,
+    blobs: BTreeMap<OwnerObject, (u64, u64)>,
+    plans: BTreeMap<Uuid, PrivatePlan>,
+    scanned_records: usize,
+    verified_payload_bytes: u64,
+    decoded_compact_bytes: u64,
+}
+
+impl RecoveryPlan {
+    fn place(
+        &mut self,
+        component: SelectedComponent,
+        into: &Path,
+    ) -> io::Result<ComponentPathExport> {
+        let plan = self
+            .plans
+            .remove(&component.component)
+            .ok_or_else(|| invalid("compact workspace lacks a verified component plan"))?;
+        let materialized = bundle::restore_new(
+            into,
+            |private| {
+                plan.materialize(private, |id, output| {
+                    let &(offset, len) =
+                        self.blobs.get(&(component.repository, id)).ok_or_else(|| {
+                            invalid("verified compact path spool lacks selected Blob")
+                        })?;
+                    self.spool.seek(SeekFrom::Start(offset))?;
+                    if io::copy(&mut (&mut self.spool).take(len), output)? != len {
+                        return Err(invalid("verified compact path spool was truncated"));
+                    }
+                    Ok(())
+                })
+            },
+            || {},
+        )?;
+        Ok(component.path_receipt(materialized))
+    }
+}
+
+fn prepare<'a>(
+    file: File,
+    budget: CompactBudget,
+    scope: impl Fn(&mut Counted) -> io::Result<(Scope<'a>, Vec<Uuid>)>,
+) -> io::Result<(Scope<'a>, RecoveryPlan)> {
+    let mut first = Counted::new(&file, budget.limits)?;
+    let (selected, owners) = scope(&mut first)?;
+    let parts = selected.parts();
+    let mut commits = BTreeMap::<_, BTreeSet<_>>::new();
+    for (part, _) in &parts {
+        commits
+            .entry(part.repository)
+            .or_default()
+            .insert(part.commit);
+    }
     let mut metadata = MetadataPlan {
         bytes: 0,
         rows: BTreeMap::new(),
-        limit: request
-            .metadata_budget
-            .unwrap_or(bundle::stream_verify::DEFAULT_METADATA_BUDGET),
+        limit: budget.metadata,
     };
     let scanned = scan(
         &mut first,
         owners,
-        target.repository,
-        object_budget,
-        |source, row| metadata.collect(source, row, target.commit),
+        commits.keys().copied().collect(),
+        budget.records,
+        |owner, source, row| metadata.collect(owner, source, row, &commits[&owner]),
     )?;
     let first_bytes = first.bytes;
     drop(first);
-    let body_budget = request.byte_budget.unwrap_or(bundle::MAX_BYTES);
+
     let mut verified = 0;
-    let MetadataObject::Commit(commit) =
-        metadata.get(target.commit, Kind::Commit, &mut verified, body_budget)?
-    else {
-        return Err(invalid(
-            "compact Project recovery needs an exact native Commit",
-        ));
-    };
-    if commit.root != target.tree {
-        return Err(invalid(
-            "compact Project Commit disagrees with its Snapshot pin",
-        ));
+    let mut plans = BTreeMap::new();
+    let mut pending = BTreeMap::<OwnerObject, u64>::new();
+    for (part, paths) in parts {
+        let owner = part.repository;
+        let MetadataObject::Commit(commit) = metadata.get(
+            owner,
+            part.commit,
+            Kind::Commit,
+            &mut verified,
+            budget.bodies,
+        )?
+        else {
+            return Err(invalid(
+                "compact Project recovery needs an exact native Commit",
+            ));
+        };
+        if commit.root != part.tree {
+            return Err(invalid(
+                "compact Project Commit disagrees with its Snapshot pin",
+            ));
+        }
+        let reader = |id| metadata.get(owner, id, Kind::Tree, &mut verified, budget.bodies);
+        let plan = if let Some(paths) = paths {
+            crate::materialize::private_path_plan(part.commit, part.tree, paths, reader)?
+        } else {
+            crate::materialize::private_tree_plan(part.commit, part.tree, false, reader)?
+        };
+        for id in plan.blobs() {
+            let count = pending.entry((owner, id)).or_default();
+            *count = count
+                .checked_add(1)
+                .ok_or_else(|| invalid("compact archive selected path count overflow"))?;
+        }
+        plans.insert(part.component, plan);
     }
-    let plan =
-        crate::materialize::private_path_plan(target.commit, target.tree, request.paths, |id| {
-            metadata.get(id, Kind::Tree, &mut verified, body_budget)
-        })?;
     drop(metadata);
 
-    let mut pending = BTreeMap::<_, u64>::new();
-    for id in plan.blobs() {
-        *pending.entry(id).or_default() += 1;
+    let mut second = Counted::new(&file, budget.limits)?;
+    let (confirmation, owners) = scope(&mut second)?;
+    if !selected.matches(&confirmation) {
+        return Err(invalid("compact Project scope changed between passes"));
     }
-    let mut second = Counted::new(&file, limits)?;
-    let (second_target, owners) = path_scope(&mut second, &request)?;
-    if target.owner_identity() != second_target.owner_identity() {
-        return Err(invalid(
-            "compact Project selected repository changed between passes",
-        ));
-    }
+    drop(confirmation);
     let mut spool = tempfile::tempfile()?;
-    let mut selected = BTreeMap::new();
+    let mut blobs = BTreeMap::new();
     let mut body_charged = verified;
     let second_scanned = scan(
         &mut second,
         owners,
-        target.repository,
-        object_budget,
-        |source, row| {
-            if let Some(copies) = pending.remove(&row.id) {
+        commits.keys().copied().collect(),
+        budget.records,
+        |owner, source, row| {
+            let key = (owner, row.id);
+            if let Some(copies) = pending.remove(&key) {
                 if row.kind != Kind::Blob {
                     return Err(invalid(
                         "compact archive selected file is not a native Blob",
@@ -226,12 +365,12 @@ pub(super) fn recover(
                 charge(
                     &mut body_charged,
                     count,
-                    body_budget,
+                    budget.bodies,
                     "selected archive bodies exceed the approved byte budget",
                 )?;
                 let offset = spool.stream_position()?;
                 copy_exact_blob(source, &mut spool, row.id, row.len)?;
-                selected.insert(row.id, (offset, row.len));
+                blobs.insert(key, (offset, row.len));
                 verified += row.len;
             } else {
                 skip(source, row.len)?;
@@ -244,34 +383,84 @@ pub(super) fn recover(
             "compact Project archive lacks a selected native Blob",
         ));
     }
-    let decoded = first_bytes
+    let decoded_compact_bytes = first_bytes
         .checked_add(second.bytes)
         .ok_or_else(|| invalid("compact Project archive total decoded byte count overflow"))?;
     let scanned_records = scanned
         .checked_add(second_scanned)
         .ok_or_else(|| invalid("compact Project archive total scanned count overflow"))?;
-    let materialized = bundle::restore_new(
-        into,
-        |private| {
-            plan.materialize(private, |id, output| {
-                let &(offset, len) = selected
-                    .get(&id)
-                    .ok_or_else(|| invalid("verified compact path spool lacks selected Blob"))?;
-                spool.seek(SeekFrom::Start(offset))?;
-                if io::copy(&mut (&mut spool).take(len), output)? != len {
-                    return Err(invalid("verified compact path spool was truncated"));
-                }
-                Ok(())
-            })
+    Ok((
+        selected,
+        RecoveryPlan {
+            spool,
+            blobs,
+            plans,
+            scanned_records,
+            verified_payload_bytes: verified,
+            decoded_compact_bytes,
         },
-        || {},
-    )?;
+    ))
+}
+
+pub(super) fn recover(
+    file: File,
+    into: &Path,
+    request: ArchivePathSelection<'_>,
+    object_budget: usize,
+    limits: Limits,
+) -> io::Result<ProjectArchivePathExport> {
+    let budget = CompactBudget::new(
+        object_budget,
+        limits,
+        request.metadata_budget,
+        request.byte_budget,
+    );
+    let (Scope::One(component, _), mut prepared) = prepare(file, budget, |source| {
+        let (component, owners) = path_scope(source, &request)?;
+        Ok((Scope::One(component, request.paths), owners))
+    })?
+    else {
+        return Err(invalid("missing compact component recovery scope"));
+    };
     Ok(ProjectArchivePathExport {
-        selection: target.path_receipt(materialized),
-        scanned_records,
+        selection: prepared.place(component, into)?,
+        scanned_records: prepared.scanned_records,
         skipped_earlier_repository_bytes: 0,
-        verified_payload_bytes: verified,
-        decoded_compact_bytes: Some(decoded),
+        verified_payload_bytes: prepared.verified_payload_bytes,
+        decoded_compact_bytes: Some(prepared.decoded_compact_bytes),
+        full_archive_verified: false,
+    })
+}
+
+pub(super) fn recover_workspace(
+    file: File,
+    into: &Path,
+    request: ArchiveWorkspaceSelection<'_>,
+    object_budget: usize,
+    limits: Limits,
+) -> io::Result<ArchiveWorkspacePathExport> {
+    let budget = CompactBudget::new(
+        object_budget,
+        limits,
+        request.metadata_budget,
+        request.byte_budget,
+    );
+    let (Scope::Workspace(workspace), mut prepared) = prepare(file, budget, |source| {
+        let (workspace, owners) = workspace_scope(source, &request)?;
+        Ok((Scope::Workspace(workspace), owners))
+    })?
+    else {
+        return Err(invalid("missing compact workspace recovery scope"));
+    };
+    let workspace = export_banked_workspace(workspace, into, |component, _, path| {
+        prepared.place(component, path)
+    })?;
+    Ok(ArchiveWorkspacePathExport {
+        workspace,
+        scanned_records: prepared.scanned_records,
+        skipped_unselected_owner_bytes: 0,
+        verified_payload_bytes: prepared.verified_payload_bytes,
+        decoded_compact_bytes: Some(prepared.decoded_compact_bytes),
         full_archive_verified: false,
     })
 }

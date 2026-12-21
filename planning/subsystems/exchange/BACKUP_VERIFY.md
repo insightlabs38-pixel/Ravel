@@ -309,13 +309,27 @@ serve an exact historical Snapshot as well as a tip. Repeat `--path` for
 more files. The result is a fresh plain directory, not a repository,
 Project installation, or dependency checkout.
 
+Omit `--component` to use paths relative to the Project Snapshot's mount
+layout. This can recover selected files from independent repositories
+into one fresh directory. Use an exact mount name to request that
+component's full plain tree; do not select the same mount and files
+inside it in one operation. The workspace is published atomically,
+not one directory at a time.
+
+```sh
+ravel project recover-bundle-paths BACKUP \
+  --expect-project PROJECT_UUID --expect-snapshot FULL_SNAPSHOT_ID \
+  --path app/src/main.rs --path support/schema.json --into NEW_DIRECTORY
+```
+
 The receiver verifies the requested native Commit, its pinned Tree,
 visited subtrees and every returned file before publishing. With a raw
 archive it scans bounded record headers and seeks past unrelated bodies.
 A compact archive is a single compressed frame: the first bounded
 forward pass keeps planning metadata, and the second keeps only the
 verified distinct requested Blobs in a private temporary file. It does
-not stage a decoded archive, source repository, or sibling content.
+not stage a decoded archive, source repository, or unselected sibling content.
+The two compact passes and all budgets are shared across selected mounts.
 A compact projection can decode much more data than it verifies.
 [Zstandard's seekable format](https://github.com/facebook/zstd/blob/dev/contrib/seekable_format/zstd_seekable_compression_format.md)
 uses independent frames and a seek table. Ravel does not emit that format:
@@ -352,3 +366,9 @@ occupied 15.81 MB. Both passes decoded 253.82 MB in total, but the
 receiver verified the same 169,961 selected body bytes and returned
 the same three Git digests. Re-run the full-history holdout with
 `--compact`; this is a scratch/verification tradeoff, not random access.
+
+The [mounted recovery holdout](../../research/exchange/PROJECT_ARCHIVE_WORKSPACE_PATHS_RAVEL_QOI.json)
+returned the same four Git files from two independent histories in each
+of the raw and compact forms after the original repositories were removed.
+Both verified 188,925 selected body bytes; compact decoded 259.88 MB
+across two passes. Reproduce with `--mounted`, with and without `--compact`.

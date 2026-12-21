@@ -437,6 +437,7 @@ pub(crate) fn materialize_private_paths(
 pub(crate) struct PrivatePathPlan {
     commit: ObjectId,
     manifest: Manifest,
+    root: MaterializeRoot,
 }
 
 pub(crate) fn private_path_plan(
@@ -447,7 +448,11 @@ pub(crate) fn private_path_plan(
 ) -> io::Result<PrivatePathPlan> {
     let picks = selected_paths(paths)?;
     let manifest = Manifest::collect_from(tree, Some(&picks), tree_reader)?;
-    Ok(PrivatePathPlan { commit, manifest })
+    Ok(PrivatePathPlan {
+        commit,
+        manifest,
+        root: MaterializeRoot::Private,
+    })
 }
 
 impl PrivatePathPlan {
@@ -468,7 +473,7 @@ impl PrivatePathPlan {
             self.manifest,
             private,
             true,
-            MaterializeRoot::Private,
+            self.root,
             blob_writer,
         )
     }
@@ -482,15 +487,21 @@ pub(crate) fn materialize_private_tree(
     tree_reader: impl FnMut(ObjectId) -> io::Result<MetadataObject>,
     blob_writer: impl FnMut(ObjectId, &mut fs::File) -> io::Result<()>,
 ) -> io::Result<Materialized> {
+    private_tree_plan(commit, tree, readable, tree_reader)?.materialize(private, blob_writer)
+}
+
+pub(crate) fn private_tree_plan(
+    commit: ObjectId,
+    tree: ObjectId,
+    readable: bool,
+    tree_reader: impl FnMut(ObjectId) -> io::Result<MetadataObject>,
+) -> io::Result<PrivatePathPlan> {
     let manifest = Manifest::collect_from(tree, None, tree_reader)?;
-    write_materialized(
+    Ok(PrivatePathPlan {
         commit,
         manifest,
-        private,
-        true,
-        MaterializeRoot::PrivateTree { readable },
-        blob_writer,
-    )
+        root: MaterializeRoot::PrivateTree { readable },
+    })
 }
 
 #[derive(Clone, Copy)]
