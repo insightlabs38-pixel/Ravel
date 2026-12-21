@@ -180,6 +180,9 @@ impl Repository {
             replay_choices,
             rebase,
         };
+        if let Some((source, kind)) = plan.reversal {
+            self.verify_reversal_intent(&plan, source, kind)?;
+        }
         plan.changes = plan.derived_changes(self)?;
         self.preflight_changes(&plan.changes, Some(plan.new_tip))?;
         #[cfg(windows)]

@@ -10,6 +10,8 @@ on:
       - 'src/checkout.rs'
       - 'src/checkout/topology.rs'
       - 'src/workspace.rs'
+      - 'src/journal.rs'
+      - 'src/operations.rs'
       - 'src/transition.rs'
       - 'tests/checkout_portable.rs'
       - '.github/workflows/windows-native-rename-probe.yml'
@@ -43,3 +45,5 @@ jobs:
         run: cargo +1.85.1 test --locked --test checkout_portable
       - name: Recover a checked 5,003-file topology in both directions
         run: cargo +1.85.1 test --locked --lib wide_topology_reuses_the_existing_bounded_plan -- --ignored
+      - name: Undo and redo topology without rewriting ancestry
+        run: cargo +1.85.1 test --locked --lib verified_undo_and_redo_preserve_history_across_topology_process_cuts

@@ -24,7 +24,7 @@ pub fn between(old: &Files, new: &Files) -> io::Result<Vec<(RepoPath, Transition
 }
 
 /// A worktree transition without file/directory topology groups, as used by
-/// replay, rebase and reversal journals. Checked links are admitted on Linux
+/// replay and rebase journals. Checked links are admitted on Linux
 /// and macOS exactly as in an ordinary checkout.
 pub(crate) fn worktree_between(
     old: &Files,
@@ -34,6 +34,23 @@ pub(crate) fn worktree_between(
         old,
         new,
         false,
+        false,
+        cfg!(any(target_os = "linux", target_os = "macos")),
+    )
+}
+
+/// A recorded undo/redo has an independently checked operation receipt
+/// and two complete immutable Trees, so its exact directory groups can
+/// use the same journal as a switch. It does not introduce leaf aliases
+/// or change the narrower replay and rebase rules.
+pub(crate) fn reversal_between(
+    old: &Files,
+    new: &Files,
+) -> io::Result<Vec<(RepoPath, Transition)>> {
+    between_inner(
+        old,
+        new,
+        cfg!(any(target_os = "linux", target_os = "macos", windows)),
         false,
         cfg!(any(target_os = "linux", target_os = "macos")),
     )

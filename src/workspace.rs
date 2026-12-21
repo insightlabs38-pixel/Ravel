@@ -79,8 +79,8 @@ impl SwitchPlan {
 
     fn allows_topology(&self) -> bool {
         // Ordinary switches change branch name; ordinary merges and pulls
-        // instead advance the active branch. Specialized replay/reversal
-        // operation proofs are still regular-file-only.
+        // instead advance the active branch. Specialized reversal groups
+        // also bind a recorded operation and do not allow leaf aliases.
         let ordinary_target = if self.advance {
             self.origin == self.destination
         } else {
@@ -99,7 +99,15 @@ impl SwitchPlan {
         &self,
         repo: &Repository,
     ) -> io::Result<Vec<(RepoPath, Transition)>> {
-        let planner = if self.allows_topology() {
+        let planner = if self.reversal.is_some()
+            && self.advance
+            && self.origin == self.destination
+            && !self.stage_remove
+            && self.replay.is_none()
+            && self.rebase.is_none()
+        {
+            crate::transition::reversal_between
+        } else if self.allows_topology() {
             crate::transition::checkout_between
         } else {
             crate::transition::worktree_between

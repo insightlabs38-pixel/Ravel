@@ -881,12 +881,111 @@ mod topology_test_fixture {
         panic!("wide topology did not reach the requested process cut");
     }
 
+    use std::process::Command;
+
+    fn cut_topology(root: &Path, operation: Uuid, event: &str, row: usize) {
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "checkout::topology_test_fixture::wide_topology_cut_child",
+            ])
+            .env("RAVEL_WIDE_TOPOLOGY_ROOT", root)
+            .env("RAVEL_WIDE_TOPOLOGY_OPERATION", operation.to_string())
+            .env("RAVEL_WIDE_TOPOLOGY_EVENT", event)
+            .env("RAVEL_WIDE_TOPOLOGY_INDEX", row.to_string())
+            .output()
+            .unwrap();
+        assert_eq!(child.status.code(), Some(74), "{event}: {child:?}");
+    }
+
+    #[test]
+    fn verified_undo_and_redo_preserve_history_across_topology_process_cuts() {
+        use crate::{operations::OperationKind, selector::Revision};
+
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path();
+        let (repo, source, before, merged) = expansion_fixture(root);
+        let main = "main".parse().unwrap();
+        let author = Identity {
+            name: b"Fixture".to_vec(),
+            email: b"fixture@example.test".to_vec(),
+            seconds: 2,
+            offset_minutes: 0,
+        };
+        let forward = repo
+            .prepare_merge(&Revision::Commit(merged), None)
+            .unwrap()
+            .operation
+            .unwrap();
+        repo.apply_pending_switch(forward).unwrap();
+        assert_eq!(
+            repo.operation(forward).unwrap().unwrap().kind,
+            OperationKind::Merge
+        );
+        assert_eq!(repo.read_branch(&main).unwrap(), Some(merged));
+
+        let extra = root.join("shape/keep me");
+        fs::write(&extra, b"untracked").unwrap();
+        assert!(
+            repo.prepare_reversal(forward, false, author.clone())
+                .is_err()
+        );
+        assert_eq!(fs::read(&extra).unwrap(), b"untracked");
+        assert!(repo.pending_switch().unwrap().is_none());
+        fs::remove_file(extra).unwrap();
+
+        let undo = repo
+            .prepare_reversal(forward, false, author.clone())
+            .unwrap();
+        cut_topology(root, undo.operation, "directory-backup", 0);
+        let resumed = Repository::open(root).unwrap();
+        assert_eq!(resumed.read_branch(&main).unwrap(), Some(merged));
+        assert_eq!(
+            resumed.verify(true).unwrap().pending_worktree,
+            Some(undo.operation)
+        );
+        resumed.apply_pending_switch(undo.operation).unwrap();
+        assert_eq!(fs::read(root.join("shape")).unwrap(), b"old file");
+        let before_commit = crate::history::load_commit(&resumed, before).unwrap();
+        let undone = crate::history::load_commit(&resumed, undo.commit).unwrap();
+        assert_eq!(undone.root, before_commit.root);
+        assert_eq!(undone.parents, [merged]);
+        assert_eq!(resumed.read_branch(&main).unwrap(), Some(undo.commit));
+        let proof = resumed.operation(undo.operation).unwrap().unwrap();
+        assert_eq!(proof.kind, OperationKind::Undo);
+        assert_eq!(proof.related, Some(forward));
+
+        let redo = resumed
+            .prepare_reversal(undo.operation, true, author)
+            .unwrap();
+        cut_topology(root, redo.operation, "directory-install", 0);
+        assert_eq!(resumed.read_branch(&main).unwrap(), Some(undo.commit));
+        assert_eq!(
+            resumed.verify(true).unwrap().pending_worktree,
+            Some(redo.operation)
+        );
+        resumed.apply_pending_switch(redo.operation).unwrap();
+        let original = crate::history::load_commit(&resumed, merged).unwrap();
+        let redone = crate::history::load_commit(&resumed, redo.commit).unwrap();
+        assert_eq!(redone.root, original.root);
+        assert_eq!(redone.parents, [undo.commit]);
+        assert_eq!(resumed.read_branch(&main).unwrap(), Some(redo.commit));
+        assert_eq!(resumed.read_branch(&source).unwrap(), Some(merged));
+        assert_eq!(fs::read(root.join("shape/a")).unwrap(), b"exact text");
+        assert_eq!(fs::read(root.join("untouched")).unwrap(), b"keep");
+        let proof = resumed.operation(redo.operation).unwrap().unwrap();
+        assert_eq!(proof.kind, OperationKind::Redo);
+        assert_eq!(proof.related, Some(undo.operation));
+        assert!(resumed.verify(true).unwrap().pending_worktree.is_none());
+        for op in [undo.operation, redo.operation] {
+            assert!(!root.join(format!(".ravel/switch-{op}")).exists());
+        }
+    }
+
     #[test]
     #[ignore = "dedicated 5,003-file topology and restart workload"]
     fn wide_topology_reuses_the_existing_bounded_plan_in_both_directions() {
         use crate::format::{Commit, MetadataObject, TreeEntry};
-        use std::process::Command;
-
         const FILES: usize = 5003;
         let scratch = tempfile::tempdir().unwrap();
         let root = scratch.path();
@@ -963,25 +1062,10 @@ mod topology_test_fixture {
             assert!(repo.pending_switch().unwrap().is_none());
             assert_eq!(fs::read(root.join("manual")).unwrap(), b"one tracked file");
         }
-        let cut = |operation: Uuid, event: &str, row: usize| {
-            let child = Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "checkout::topology_test_fixture::wide_topology_cut_child",
-                ])
-                .env("RAVEL_WIDE_TOPOLOGY_ROOT", root)
-                .env("RAVEL_WIDE_TOPOLOGY_OPERATION", operation.to_string())
-                .env("RAVEL_WIDE_TOPOLOGY_EVENT", event)
-                .env("RAVEL_WIDE_TOPOLOGY_INDEX", row.to_string())
-                .output()
-                .unwrap();
-            assert_eq!(child.status.code(), Some(74), "{event}: {child:?}");
-        };
-
         let expand = repo.record_switch_intent(&documentation).unwrap();
         let expanded = repo.pending_switch().unwrap().unwrap();
         assert_eq!(expanded.plan.changes.len(), FILES + 1);
-        cut(expand, "directory-stage-entry", FILES / 2);
+        cut_topology(root, expand, "directory-stage-entry", FILES / 2);
         assert_eq!(fs::read(root.join("manual")).unwrap(), b"one tracked file");
         assert_eq!(repo.verify(true).unwrap().pending_worktree, Some(expand));
         repo.apply_pending_switch(expand).unwrap();
@@ -996,7 +1080,7 @@ mod topology_test_fixture {
         assert!(repo.workspace_status(false).unwrap().is_empty());
 
         let collapse = repo.record_switch_intent(&main).unwrap();
-        cut(collapse, "directory-backup", 0);
+        cut_topology(root, collapse, "directory-backup", 0);
         assert_eq!(repo.current_branch().unwrap(), documentation);
         assert_eq!(repo.verify(true).unwrap().pending_worktree, Some(collapse));
         repo.apply_pending_switch(collapse).unwrap();

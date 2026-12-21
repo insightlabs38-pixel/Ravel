@@ -1,0 +1,22 @@
+{
+  "base": "ddf6e46473bd75ccef4eb7c07b52eb96d9a4a379c145847da43f1334cd9fbfda",
+  "change": "Append a compensating Commit on the current branch for a recorded file-to-directory or directory-to-file operation. Ordinary exact checkout topology rules still apply; recovery re-derives the reversal receipt before publishing.",
+  "holdout": {
+    "before_shape": "149f0e6db8e6fcbd8b8ebbe209d7b13c553e07d962eaf3649b2f6f16ef34da0d",
+    "exact_tree_and_ancestry_proof": true,
+    "native_initial": "f8cc0ffc12b48fda6ce09199f9de3af6729f32b6ff51841bb0660d34b74e6c7e",
+    "prior_baseline_refused_without_replacing_working_files": true,
+    "redo_commit": "66ae38a44b9533c34608be71ccab0687bf39fef759b5ef84e7d36f120e17ea74",
+    "source_git": "4f3229a684bb37d8e3199dda6edb552123de33da720477d13dad545b56852e1c",
+    "tree_shape": "5eaee69cd5d0db341dfa4131de1e4c8894508e6a834ac31b2dda0899f95e81e5",
+    "undo_commit": "f8e2c0c55bf2fac65ad63420a6125b2ea36fa5e94cdf690d875525d5cc0f01d8",
+    "unrelated_worktree_edit_preserved": true,
+    "verified_files": 35
+  },
+  "reproduce": "python3 scripts/reverse-worktree-topology-ravel-holdout.py BEFORE CANDIDATE RAVEL_GIT 4f3229a684bb37d8e3199dda6edb552123de33da720477d13dad545b56852e1c",
+  "qualification": {
+    "native_linux": "34 checkout library tests, focused checkout, merge and operation integration tests, the 1 MiB stack gate and both strict lint profiles passed. The process-cut case checked both shapes, unknown-file refusal and removal of staged state.",
+    "windows_x64": "MinGW cross-compilation passed. Native Windows qualification is separate."
+  },
+  "scope": "No arbitrary repository view rewind, history rewrite, submodule or in-place link support. Process interruption is not a power-loss guarantee."
+}
