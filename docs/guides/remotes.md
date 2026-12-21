@@ -41,9 +41,13 @@ savings keeps the ordinary loose path. Use `--loose` when the
 destination must remain compatible with a reader without the packed
 layout.
 
-Use `remote clone --packed --no-checkout` for a fresh verified
-history without working files. `--packed --reuse-pack` explicitly
-requests exact pack reuse when possible instead of re-encoding it.
+Use `remote clone --no-checkout` or `remote s3 … clone --no-checkout`
+for a fresh verified repository without working files. This also
+recovers histories whose pinned tree is not a supported working checkout,
+such as an unbound Git submodule pin. Storage selection is independent:
+choose `--loose` or `--packed` for a filesystem receiver when appropriate.
+`--packed --reuse-pack` explicitly requests exact pack reuse when
+possible instead of re-encoding it.
 All modes verify the receiving repository before it becomes visible.
 They retain the same revision and do not change the source storage.
 

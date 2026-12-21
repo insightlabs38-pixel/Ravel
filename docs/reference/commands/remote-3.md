@@ -2,6 +2,36 @@
 
 [All `remote` reference sections](remote.md)
 
+## `ravel remote zeros3 pin-backup-import-all`
+
+```text
+Verify and restore a whole offsite pin set without staging an encoded pack
+
+Usage: ravel remote zeros3 --program <PROGRAM> --endpoint <ENDPOINT> --bucket <BUCKET> --prefix <PREFIX> pin-backup-import-all [OPTIONS] <ID>
+
+Arguments:
+  <ID>  Exact independently recorded backup identity
+
+Options:
+      --at <AT>
+          Directory from which to resolve repository and project context
+      --prefix <PREFIX>
+          Optional local namespace for every imported pin
+      --json
+          Emit versioned JSON instead of human-readable output
+      --project
+          
+      --artifact-budget <ARTIFACT_BUDGET>
+          Aggregate distinct decoded bytes across the complete pin set
+      --transfer-byte-budget <TRANSFER_BYTE_BUDGET>
+          Complete encoded pack plus manifest budget, before any part request
+      --resume-read-only
+          Reuse an existing exact --resume-dir without writing to it
+  -h, --help
+          Print help
+```
+
+
 ## `ravel remote zeros3 pin-backup-seed`
 
 ```text
@@ -730,24 +760,5 @@ Options:
           Reuse an existing exact --resume-dir without writing to it
   -h, --help
           Print help
-```
-
-
-## `ravel remote zeros3 blob-range-witness`
-
-```text
-Write a narrow-read witness from an exact local Blob and its verified remote layout
-
-Usage: ravel remote zeros3 --program <PROGRAM> --endpoint <ENDPOINT> --bucket <BUCKET> --prefix <PREFIX> blob-range-witness [OPTIONS] --into <INTO> <ID>
-
-Arguments:
-  <ID>  
-
-Options:
-      --at <AT>           Directory from which to resolve repository and project context
-      --into <INTO>       
-      --json              Emit versioned JSON instead of human-readable output
-      --resume-read-only  Reuse an existing exact --resume-dir without writing to it
-  -h, --help              Print help
 ```
 

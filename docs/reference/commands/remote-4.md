@@ -2,6 +2,25 @@
 
 [All `remote` reference sections](remote.md)
 
+## `ravel remote zeros3 blob-range-witness`
+
+```text
+Write a narrow-read witness from an exact local Blob and its verified remote layout
+
+Usage: ravel remote zeros3 --program <PROGRAM> --endpoint <ENDPOINT> --bucket <BUCKET> --prefix <PREFIX> blob-range-witness [OPTIONS] --into <INTO> <ID>
+
+Arguments:
+  <ID>  
+
+Options:
+      --at <AT>           Directory from which to resolve repository and project context
+      --into <INTO>       
+      --json              Emit versioned JSON instead of human-readable output
+      --resume-read-only  Reuse an existing exact --resume-dir without writing to it
+  -h, --help              Print help
+```
+
+
 ## `ravel remote zeros3 blob-range`
 
 ```text
@@ -106,14 +125,16 @@ Options:
           Emit versioned JSON instead of human-readable output
       --into <INTO>
           
+      --no-checkout
+          Verify and publish repository history without materializing working files
       --resume-dir <RESUME_DIR>
           Save checked large-Blob parts in a private exact-ref Unix directory
       --resume-byte-budget <RESUME_BYTE_BUDGET>
           Limit verified part cache storage; defaults to 512 MiB
-      --byte-budget <BYTE_BUDGET>
-          Admit this many standalone repository object bytes instead of 2 GiB
       --resume-read-only
           Reuse an existing exact --resume-dir without writing to it
+      --byte-budget <BYTE_BUDGET>
+          Admit this many standalone repository object bytes instead of 2 GiB
   -h, --help
           Print help
 ```

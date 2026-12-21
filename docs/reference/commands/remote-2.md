@@ -415,12 +415,14 @@ Options:
           Emit versioned JSON instead of human-readable output
       --into <INTO>
           
+      --no-checkout
+          Verify and publish repository history without materializing working files
       --resume-dir <RESUME_DIR>
           Save checked large-Blob parts in a private exact-ref Unix directory
-      --resume-byte-budget <RESUME_BYTE_BUDGET>
-          Limit verified part cache storage; defaults to 512 MiB
       --resume-read-only
           Reuse an existing exact --resume-dir without writing to it
+      --resume-byte-budget <RESUME_BYTE_BUDGET>
+          Limit verified part cache storage; defaults to 512 MiB
       --byte-budget <BYTE_BUDGET>
           Admit this many standalone repository object bytes instead of 2 GiB
   -h, --help
@@ -701,36 +703,6 @@ Options:
           Reuse an existing exact --resume-dir without writing to it
       --transfer-byte-budget <TRANSFER_BYTE_BUDGET>
           Maximum manifest plus verified part bytes read, not the whole backup size
-  -h, --help
-          Print help
-```
-
-
-## `ravel remote zeros3 pin-backup-import-all`
-
-```text
-Verify and restore a whole offsite pin set without staging an encoded pack
-
-Usage: ravel remote zeros3 --program <PROGRAM> --endpoint <ENDPOINT> --bucket <BUCKET> --prefix <PREFIX> pin-backup-import-all [OPTIONS] <ID>
-
-Arguments:
-  <ID>  Exact independently recorded backup identity
-
-Options:
-      --at <AT>
-          Directory from which to resolve repository and project context
-      --prefix <PREFIX>
-          Optional local namespace for every imported pin
-      --json
-          Emit versioned JSON instead of human-readable output
-      --project
-          
-      --artifact-budget <ARTIFACT_BUDGET>
-          Aggregate distinct decoded bytes across the complete pin set
-      --transfer-byte-budget <TRANSFER_BYTE_BUDGET>
-          Complete encoded pack plus manifest budget, before any part request
-      --resume-read-only
-          Reuse an existing exact --resume-dir without writing to it
   -h, --help
           Print help
 ```

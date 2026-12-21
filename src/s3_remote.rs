@@ -1314,7 +1314,9 @@ impl S3Remote {
         expected: Option<ObjectId>,
         into: &Path,
     ) -> io::Result<BundleReceipt> {
-        Ok(self.clone_to_with_stage(branch, expected, into, None)?.0)
+        Ok(self
+            .clone_to_with_stage(branch, expected, into, None, true)?
+            .0)
     }
 
     /// Reuse only independently checked segmented parts from the exact
@@ -1336,21 +1338,26 @@ impl S3Remote {
         into: &Path,
         stage: &Path,
     ) -> io::Result<(BundleReceipt, ResumePartStats)> {
-        let (receipt, stats) = self.clone_to_with_stage(branch, expected, into, Some(stage))?;
+        let (receipt, stats) =
+            self.clone_to_with_stage(branch, expected, into, Some(stage), true)?;
         Ok((
             receipt,
             stats.ok_or_else(|| invalid("repository clone lost its resume stage"))?,
         ))
     }
 
-    fn clone_to_with_stage(
+    /// Publish verified history, optionally as a checked working checkout.
+    /// Supplying a resume directory does not change the selected object graph.
+    pub fn clone_to_with_stage(
         &self,
         branch: &BranchName,
         expected: Option<ObjectId>,
         into: &Path,
         resume: Option<&Path>,
+        checkout: bool,
     ) -> io::Result<(BundleReceipt, Option<ResumePartStats>)> {
         use resume::{PartStage, RepositoryResumePin, require_independent_paths};
+        crate::local_remote::require_clone_profile(checkout)?;
         if let Some(stage) = resume {
             require_independent_paths(into, stage)?;
         }
@@ -1376,7 +1383,14 @@ impl S3Remote {
             None,
             tip.head,
         )?;
-        crate::local_remote::publish_complete_clone(repo, tip.head, &scratch, into, || {})?;
+        crate::local_remote::publish_complete_clone(
+            repo,
+            tip.head,
+            &scratch,
+            into,
+            checkout,
+            || {},
+        )?;
         Ok((downloaded, stage.as_ref().map(PartStage::stats)))
     }
     #[cfg(any(unix, windows))]

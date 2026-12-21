@@ -1,0 +1,12 @@
+{
+  "original_ripgrep_pin": "3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f",
+  "git_commit_with_qoi_gitlink": "8e0f8000b036b5b72dc86eec3e58f35ee94b0f30",
+  "native_commit": "681dc2dc7377a3e3b9e80a6391e21d9222de8492cff1e6f7cdbf11f1c062c577",
+  "exact_qoi_gitlink": "ffb2d2cb74a1de60819b21b939f7209aa53e91c1",
+  "materialized_clone_correctly_refused": true,
+  "no_worktree_published_on_refusal": true,
+  "sender_offline": true,
+  "filesystem_loose_automatic_and_packed": true,
+  "resumed_and_unstaged_s3_history": true,
+  "git_fsck_strict": true
+}

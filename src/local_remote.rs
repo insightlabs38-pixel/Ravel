@@ -79,6 +79,12 @@ pub enum LocalCloneOutcome {
 
 type CloneInventory = BTreeMap<ObjectId, Kind>;
 
+#[derive(Clone, Copy)]
+struct LooseCloneAdmission {
+    byte_budget: Option<u64>,
+    checkout: bool,
+}
+
 pub struct LocalRemote {
     root: PathBuf,
     store: Repository,
@@ -369,6 +375,30 @@ impl LocalRemote {
         self.clone_with(branch, expected, into, budget, || {}, || {})
     }
 
+    /// Receive exact history without requiring materializable working paths.
+    pub fn clone_history_at_with_budget(
+        &self,
+        branch: &BranchName,
+        expected: Option<ObjectId>,
+        into: &Path,
+        budget: Option<u64>,
+    ) -> io::Result<BundleReceipt> {
+        require_clone_profile(false)?;
+        let tip = self.tip(branch)?;
+        require_remote_commit(tip, expected)?;
+        self.clone_loose_at_tip(
+            tip,
+            into,
+            LooseCloneAdmission {
+                byte_budget: budget,
+                checkout: false,
+            },
+            None,
+            || {},
+            || {},
+        )
+    }
+
     /// Choose packed only if an exact cover of complete source packs materially beats the
     /// raw logical Blob bodies and no selected Blob prefers a loose record.
     /// Either receiver publishes the same independently verified closure.
@@ -379,7 +409,24 @@ impl LocalRemote {
         into: &Path,
         budget: Option<u64>,
     ) -> io::Result<LocalCloneOutcome> {
+        self.clone_adaptively_with_checkout(branch, expected, into, budget, true)
+    }
+
+    /// Preserve automatic placement even for history-only clones.
+    pub fn clone_adaptively_with_checkout(
+        &self,
+        branch: &BranchName,
+        expected: Option<ObjectId>,
+        into: &Path,
+        budget: Option<u64>,
+        checkout: bool,
+    ) -> io::Result<LocalCloneOutcome> {
+        require_clone_profile(checkout)?;
         let tip = self.tip(branch)?;
+        let admission = LooseCloneAdmission {
+            byte_budget: budget,
+            checkout,
+        };
         require_remote_commit(tip, expected)?;
         match fs::symlink_metadata(into) {
             Ok(_) => {
@@ -397,7 +444,7 @@ impl LocalRemote {
             || !fs::symlink_metadata(catalog).is_ok_and(|meta| meta.is_file())
         {
             return self
-                .clone_loose_at_tip(tip, into, budget, None, || {}, || {})
+                .clone_loose_at_tip(tip, into, admission, None, || {}, || {})
                 .map(LocalCloneOutcome::Loose);
         }
         let records = bundle::closure_for_full_emission(&self.store, &[tip])?;
@@ -420,6 +467,7 @@ impl LocalRemote {
             if !prefers_loose {
                 let options = PackedCloneOptions {
                     byte_budget: budget,
+                    checkout,
                     ..PackedCloneOptions::default()
                 };
                 let receipt =
@@ -427,7 +475,7 @@ impl LocalRemote {
                 return Ok(LocalCloneOutcome::Packed(Box::new(receipt)));
             }
         }
-        self.clone_loose_at_tip(tip, into, budget, Some(&records), || {}, || {})
+        self.clone_loose_at_tip(tip, into, admission, Some(&records), || {}, || {})
             .map(LocalCloneOutcome::Loose)
     }
 
@@ -542,7 +590,7 @@ impl LocalRemote {
         let native = scratch.path().join("native");
         fs::create_dir(&native)?;
         let (repo, receipt) = build(&native)?;
-        publish_complete_clone(repo, tip, &scratch, into, || {
+        publish_complete_clone(repo, tip, &scratch, into, true, || {
             bundle::restore_cut("packed-clone-before-visible");
         })?;
         Ok(receipt)
@@ -559,14 +607,24 @@ impl LocalRemote {
     ) -> io::Result<BundleReceipt> {
         let tip = self.tip(branch)?;
         require_remote_commit(tip, expected)?;
-        self.clone_loose_at_tip(tip, into, budget, None, before_ref, before_visible)
+        self.clone_loose_at_tip(
+            tip,
+            into,
+            LooseCloneAdmission {
+                byte_budget: budget,
+                checkout: true,
+            },
+            None,
+            before_ref,
+            before_visible,
+        )
     }
 
     fn clone_loose_at_tip(
         &self,
         tip: ObjectId,
         into: &Path,
-        budget: Option<u64>,
+        admission: LooseCloneAdmission,
         inventory: Option<&CloneInventory>,
         before_ref: impl FnOnce(),
         before_visible: impl FnOnce(),
@@ -577,14 +635,32 @@ impl LocalRemote {
         let mut receipt = None;
         let repo = Repository::initialize_restored(&native, uuid::Uuid::new_v4(), |repo| {
             receipt = Some(if let Some(inventory) = inventory {
-                bundle::copy_provisional_clone_inventory(&self.store, repo, tip, inventory, budget)?
+                bundle::copy_provisional_clone_inventory(
+                    &self.store,
+                    repo,
+                    tip,
+                    inventory,
+                    admission.byte_budget,
+                )?
             } else {
-                bundle::copy_provisional_clone_objects_budgeted(&self.store, repo, tip, budget)?
+                bundle::copy_provisional_clone_objects_budgeted(
+                    &self.store,
+                    repo,
+                    tip,
+                    admission.byte_budget,
+                )?
             });
             before_ref();
             bundle::publish(repo, &"main".parse().map_err(io::Error::other)?, None, tip)
         })?;
-        publish_complete_clone(repo, tip, &scratch, into, before_visible)?;
+        publish_complete_clone(
+            repo,
+            tip,
+            &scratch,
+            into,
+            admission.checkout,
+            before_visible,
+        )?;
         receipt.ok_or_else(|| invalid("clone completed without a transfer receipt"))
     }
     #[cfg(any(unix, windows))]
@@ -900,17 +976,38 @@ fn clone_parent(into: &Path) -> &Path {
         .unwrap_or_else(|| Path::new("."))
 }
 
+pub(crate) fn require_clone_profile(checkout: bool) -> io::Result<()> {
+    if !checkout && !cfg!(any(target_os = "linux", target_os = "macos", windows)) {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "history-only clone requires atomic new-directory publication",
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn publish_complete_clone(
     repo: Repository,
     tip: ObjectId,
     scratch: &tempfile::TempDir,
     into: &Path,
+    checkout: bool,
     before_visible: impl FnOnce(),
 ) -> io::Result<()> {
+    require_clone_profile(checkout)?;
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     {
-        let prepared = repo.materialize_atomic_clone_stage(tip, scratch)?;
-        move_clone_metadata(repo, &prepared)?;
+        let prepared = if checkout {
+            let prepared = repo.materialize_atomic_clone_stage(tip, scratch)?;
+            move_clone_metadata(repo, &prepared)?;
+            prepared
+        } else {
+            // The fully verified repository is already a private root.
+            // Close the object/catalog handles before its one final rename.
+            let prepared = repo.info().root.clone();
+            drop(repo);
+            prepared
+        };
         before_visible();
         crate::io::move_directory_new(&prepared, into)?;
         #[cfg(unix)]
@@ -2155,7 +2252,7 @@ mod transfer_interruption_tests {
             .join(&bad[..2])
             .join(&bad[2..]);
         fs::write(object, b"bad native record in the private staging fixture").unwrap();
-        let attempt = publish_complete_clone(repo, tip, &scratch, &output, || {
+        let attempt = publish_complete_clone(repo, tip, &scratch, &output, true, || {
             panic!("a bad Blob must not get to the publication barrier")
         });
         assert!(attempt.is_err());

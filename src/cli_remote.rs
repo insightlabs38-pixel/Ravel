@@ -71,7 +71,7 @@ pub(super) struct RemoteCloneArgs {
     #[arg(long)]
     byte_budget: Option<u64>,
     /// Verify and publish repository history without materializing working files.
-    #[arg(long, requires = "packed")]
+    #[arg(long)]
     no_checkout: bool,
     /// Copy an exact verified source pack instead of encoding it a second time when possible.
     #[arg(long, requires = "packed")]
@@ -548,10 +548,10 @@ pub(super) fn run(cli: &crate::Cli, c: &RemoteCommand) -> io::Result<()> {
             no_checkout,
             reuse_pack,
         }) => {
-            if (!*packed && (*no_checkout || *reuse_pack)) || (*loose && *packed) {
+            if (!*packed && *reuse_pack) || (*loose && *packed) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    "--no-checkout and --reuse-pack require --packed; --loose excludes --packed",
+                    "--reuse-pack requires --packed; --loose excludes --packed",
                 ));
             }
             let remote = LocalRemote::open(path)?;
@@ -568,10 +568,21 @@ pub(super) fn run(cli: &crate::Cli, c: &RemoteCommand) -> io::Result<()> {
                 )?;
                 packed_local_clone(result, *reuse_pack, false)
             } else if *loose {
-                json!({"schema":1,"transfer":remote.clone_to_at_with_budget(branch,*expect_head,into,*byte_budget)?})
+                let transfer = if *no_checkout {
+                    remote.clone_history_at_with_budget(branch, *expect_head, into, *byte_budget)?
+                } else {
+                    remote.clone_to_at_with_budget(branch, *expect_head, into, *byte_budget)?
+                };
+                json!({"schema":1,"transfer":transfer})
             } else {
                 use ravel::local_remote::LocalCloneOutcome::{Loose, Packed};
-                match remote.clone_adaptively(branch, *expect_head, into, *byte_budget)? {
+                match remote.clone_adaptively_with_checkout(
+                    branch,
+                    *expect_head,
+                    into,
+                    *byte_budget,
+                    !*no_checkout,
+                )? {
                     Loose(result) => json!({"schema":1,"transfer":result}),
                     Packed(result) => packed_local_clone(*result, true, true),
                 }
@@ -794,6 +805,9 @@ struct S3RepositoryCloneArgs {
     expect_head: Option<ObjectId>,
     #[arg(long)]
     into: PathBuf,
+    /// Verify and publish repository history without materializing working files.
+    #[arg(long)]
+    no_checkout: bool,
     /// Save checked large-Blob parts in a private exact-ref Unix directory.
     #[arg(long)]
     resume_dir: Option<PathBuf>,
@@ -2263,14 +2277,20 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
             expect_head,
             into,
             resume_dir,
+            no_checkout,
             ..
         }) => {
-            if let Some(stage) = resume_dir {
-                let (transfer, stats) =
-                    remote.clone_to_resuming_at(branch, *expect_head, into, stage)?;
+            let (transfer, stats) = remote.clone_to_with_stage(
+                branch,
+                *expect_head,
+                into,
+                resume_dir.as_deref(),
+                !*no_checkout,
+            )?;
+            if let Some(stats) = stats {
                 json!({"schema":1,"transfer":transfer,"resume_parts":stats})
             } else {
-                json!({"schema":1, "transfer":remote.clone_to_at(branch,*expect_head,into)?})
+                json!({"schema":1,"transfer":transfer})
             }
         }
         S3Command::ExportPaths {

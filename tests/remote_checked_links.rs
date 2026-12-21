@@ -140,6 +140,26 @@ fn ordinary_and_packed_filesystem_clones_restore_only_checked_links() {
     let absent = root.join("missing-target");
     assert!(remote.clone_to_at(&main, Some(dangling), &absent).is_err());
     assert!(!absent.exists());
+    for profile in ["automatic", "loose", "packed"] {
+        let into = root.join(format!("history-{profile}"));
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_ravel"));
+        command.args(["remote", "clone"]).arg(&remote_path).args([
+            "--branch",
+            "main",
+            "--expect-head",
+            &dangling.to_string(),
+            "--no-checkout",
+        ]);
+        if profile != "automatic" {
+            command.arg(format!("--{profile}"));
+        }
+        let result = command.arg("--into").arg(&into).output().unwrap();
+        assert!(result.status.success(), "{profile}: {result:?}");
+        assert_eq!(fs::read_dir(&into).unwrap().count(), 1);
+        let verified = Repository::open(&into).unwrap();
+        assert_eq!(verified.read_branch(&main).unwrap(), Some(dangling));
+        verified.verify(true).unwrap();
+    }
     assert_eq!(remote.branches().unwrap(), vec![(main, dangling)]);
     assert_eq!(
         fs::read(source_dir.join("linked/config")).unwrap(),
@@ -195,4 +215,15 @@ fn real_s3_checked_link_checkout_reuses_exact_resumed_parts() {
     assert!(after.reused_parts > 0);
     assert_checkout(&second, tip);
     assert_eq!(fs::read(second.join("payload")).unwrap(), payload);
+    let history = root.join("history");
+    let (_, stats) = remote
+        .clone_to_with_stage(&branch, Some(tip), &history, Some(&stage), false)
+        .unwrap();
+    let stats = stats.unwrap();
+    assert_eq!(stats.fetched_parts, 0);
+    assert!(stats.reused_parts > 0);
+    assert_eq!(fs::read_dir(&history).unwrap().count(), 1);
+    let verified = Repository::open(&history).unwrap();
+    assert_eq!(verified.read_branch(&branch).unwrap(), Some(tip));
+    verified.verify(true).unwrap();
 }
