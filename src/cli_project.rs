@@ -312,6 +312,70 @@ pub(super) struct ProjectRecoverBundlePathsArgs {
     metadata_budget: Option<u64>,
 }
 
+#[derive(clap::Args)]
+pub(super) struct ArtifactLineageArgs {
+    id: ObjectId,
+    #[arg(long, default_value_t = 20)]
+    limit: usize,
+    /// Also consider inactive retained rollout generations, within a bounded scan.
+    #[arg(long)]
+    history: bool,
+}
+
+#[derive(clap::Args)]
+pub(super) struct CheckBundleArgs {
+    archive: PathBuf,
+    #[arg(long)]
+    byte_budget: Option<u64>,
+    #[arg(long)]
+    object_budget: Option<usize>,
+    /// Bound retained record metadata per independent repository, excluding the header and typed index.
+    #[arg(long)]
+    metadata_budget: Option<u64>,
+}
+
+#[derive(clap::Args)]
+pub(super) struct RestoreReleaseSourceArgs {
+    archive: PathBuf,
+    #[arg(long)]
+    expect: ObjectId,
+    #[arg(long)]
+    into: PathBuf,
+    #[arg(long)]
+    packed_source: bool,
+    #[command(flatten)]
+    source_admission: ReleaseSourceAdmission,
+}
+
+#[derive(clap::Args)]
+pub(super) struct VerifyReleaseArchiveArgs {
+    archive: PathBuf,
+    #[arg(long)]
+    expect: Option<ObjectId>,
+    #[arg(long)]
+    restore_project: Option<PathBuf>,
+    /// Stream verified source directly into packed independent repository pools.
+    #[arg(long)]
+    packed_source: bool,
+    /// Explicit logical artifact admission for a large archive.
+    #[arg(long)]
+    artifact_budget: Option<u64>,
+    #[command(flatten)]
+    source_admission: ReleaseSourceAdmission,
+}
+
+#[derive(clap::Args)]
+pub(super) struct ReleasePlanArgs {
+    input: PathBuf,
+    #[arg(long)]
+    snapshot: ravel::snapshots::SnapshotSelector,
+    #[arg(long)]
+    run: uuid::Uuid,
+    /// Admit this aggregate logical artifact count before reading release bodies.
+    #[arg(long)]
+    artifact_budget: Option<u64>,
+}
+
 #[derive(Subcommand)]
 pub(super) enum ProjectCommand {
     /// Initialize a Project without converting any repository.
@@ -356,27 +420,11 @@ pub(super) enum ProjectCommand {
     #[cfg(any(unix, all(windows, feature = "windows-host")))]
     BisectComposition(ProjectBisectCompositionArgs),
     /// Follow exact artifact content backwards through recorded Project evidence.
-    ArtifactLineage {
-        id: ObjectId,
-        #[arg(long, default_value_t = 20)]
-        limit: usize,
-        /// Also consider inactive retained rollout generations, within a bounded scan.
-        #[arg(long)]
-        history: bool,
-    },
+    ArtifactLineage(ArtifactLineageArgs),
     /// Inspect declared Project bundle refs, Snapshots and scope without a restore.
     InspectBundle { archive: PathBuf },
     /// Check every object and exact Snapshot pin without creating recovery repositories.
-    CheckBundle {
-        archive: PathBuf,
-        #[arg(long)]
-        byte_budget: Option<u64>,
-        #[arg(long)]
-        object_budget: Option<usize>,
-        /// Bound retained record metadata per independent repository, excluding the header and typed index.
-        #[arg(long)]
-        metadata_budget: Option<u64>,
-    },
+    CheckBundle(CheckBundleArgs),
     /// Recover exact files from one component without restoring an entire Project bundle.
     RecoverBundlePaths(ProjectRecoverBundlePathsArgs),
     /// Read an offline release manifest and estimate required budgets without opening its payloads.
@@ -386,33 +434,9 @@ pub(super) enum ProjectCommand {
         expect: Option<ObjectId>,
     },
     /// Recover pinned native source without requiring or verifying archived outputs.
-    RestoreReleaseSource {
-        archive: PathBuf,
-        #[arg(long)]
-        expect: ObjectId,
-        #[arg(long)]
-        into: PathBuf,
-        #[arg(long)]
-        packed_source: bool,
-        #[command(flatten)]
-        source_admission: ReleaseSourceAdmission,
-    },
+    RestoreReleaseSource(RestoreReleaseSourceArgs),
     /// Verify a static release archive offline and optionally restore only its native source.
-    VerifyReleaseArchive {
-        archive: PathBuf,
-        #[arg(long)]
-        expect: Option<ObjectId>,
-        #[arg(long)]
-        restore_project: Option<PathBuf>,
-        /// Stream verified source directly into packed independent repository pools.
-        #[arg(long)]
-        packed_source: bool,
-        /// Explicit logical artifact admission for a large archive.
-        #[arg(long)]
-        artifact_budget: Option<u64>,
-        #[command(flatten)]
-        source_admission: ReleaseSourceAdmission,
-    },
+    VerifyReleaseArchive(VerifyReleaseArchiveArgs),
     /// Restore exact selected output files from a release content bank, without a Runtime.
     ExportReleaseOutputs(ProjectExportReleaseOutputsArgs),
     /// Serve verified outputs from an exact offline release, without loading its source.
@@ -428,16 +452,7 @@ pub(super) enum ProjectCommand {
     /// Verify one published Snapshot ancestry, its bindings and exact native retention.
     Doctor(ProjectDoctorArgs),
     /// Verify one full Run and show a coherent multi-service release plan without deploying.
-    ReleasePlan {
-        input: PathBuf,
-        #[arg(long)]
-        snapshot: ravel::snapshots::SnapshotSelector,
-        #[arg(long)]
-        run: uuid::Uuid,
-        /// Admit this aggregate logical artifact count before reading release bodies.
-        #[arg(long)]
-        artifact_budget: Option<u64>,
-    },
+    ReleasePlan(ReleasePlanArgs),
     /// Compare recorded release inputs and service dependencies without starting anything.
     ReleaseCompare(ProjectReleaseCompareArgs),
     /// Exercise exact trusted backend startup without activating a rollout.
@@ -856,12 +871,12 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
         drop(out);
         return crate::cli_rollout::run(cli, &at, command);
     }
-    if let ProjectCommand::CheckBundle {
+    if let ProjectCommand::CheckBundle(CheckBundleArgs {
         archive,
         byte_budget,
         object_budget,
         metadata_budget,
-    } = command
+    }) = command
     {
         let proof = ravel::project_exchange::check_project_archive_streamed(
             archive,
@@ -960,13 +975,13 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
             "Manifest only. No payload, decoded source size, or source object count was verified."
         );
     }
-    if let ProjectCommand::RestoreReleaseSource {
+    if let ProjectCommand::RestoreReleaseSource(RestoreReleaseSourceArgs {
         archive,
         expect,
         into,
         packed_source,
         source_admission,
-    } = command
+    }) = command
     {
         let proof = ravel::release_archive::restore_release_source(
             archive,
@@ -984,14 +999,14 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
             proof.source.snapshot
         );
     }
-    if let ProjectCommand::VerifyReleaseArchive {
+    if let ProjectCommand::VerifyReleaseArchive(VerifyReleaseArchiveArgs {
         archive,
         expect,
         restore_project,
         packed_source,
         artifact_budget,
         source_admission,
-    } = command
+    }) = command
     {
         let receipt = ravel::release_archive::verify_static_generation_archive_profile(
             archive,
@@ -1255,7 +1270,7 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
             "No artifact payload was read and nothing was deployed."
         );
     }
-    if let ProjectCommand::ArtifactLineage { id, limit, history } = command {
+    if let ProjectCommand::ArtifactLineage(ArtifactLineageArgs { id, limit, history }) = command {
         let root = Roots::discover_project(&at)?
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no enclosing Ravel Project"))?;
         let trace = Project::open_read_only(&root)?.artifact_lineage(*id, *limit, *history)?;
@@ -1314,16 +1329,18 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
         | ProjectCommand::Archive(ArchiveCommand::RestoreRefs { .. })
         | ProjectCommand::Archive(ArchiveCommand::VerifyBundleRefs { .. })
         | ProjectCommand::Archive(ArchiveCommand::VerifyBundle { .. })
-        | ProjectCommand::VerifyReleaseArchive { .. }
+        | ProjectCommand::VerifyReleaseArchive(VerifyReleaseArchiveArgs { .. })
         | ProjectCommand::InspectReleaseArchive { .. }
         | ProjectCommand::InspectBundle { .. }
-        | ProjectCommand::CheckBundle { .. }
+        | ProjectCommand::CheckBundle(CheckBundleArgs { .. })
         | ProjectCommand::RecoverBundlePaths(_)
-        | ProjectCommand::RestoreReleaseSource { .. }
+        | ProjectCommand::RestoreReleaseSource(RestoreReleaseSourceArgs { .. })
         | ProjectCommand::ExportReleaseOutputs(ProjectExportReleaseOutputsArgs { .. })
         | ProjectCommand::PreviewReleaseArchive(ProjectPreviewReleaseArchiveArgs { .. })
         | ProjectCommand::PreviewRolloutBackup(ProjectPreviewRolloutBackupArgs { .. })
-        | ProjectCommand::ArtifactLineage { .. } => Err(invalid("expected an existing Project")),
+        | ProjectCommand::ArtifactLineage(ArtifactLineageArgs { .. }) => {
+            Err(invalid("expected an existing Project"))
+        }
         #[cfg(any(unix, all(windows, feature = "windows-host")))]
         ProjectCommand::BisectComposition(ProjectBisectCompositionArgs {
             good,
@@ -1689,12 +1706,12 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
             }
         }
         ProjectCommand::ReleaseCompare(_) => Err(invalid("release comparison was not dispatched")),
-        ProjectCommand::ReleasePlan {
+        ProjectCommand::ReleasePlan(ReleasePlanArgs {
             input,
             snapshot,
             run,
             artifact_budget,
-        } => {
+        }) => {
             let bytes = ravel::io::read_bounded(File::open(input)?, 64 << 10)?;
             let text = std::str::from_utf8(&bytes).map_err(io::Error::other)?;
             let spec = ravel::project_release::ReleaseSpec::parse(text)?;

@@ -86,6 +86,125 @@ pub(super) struct RunGitlinksArgs {
     output_byte_budget: Option<u64>,
 }
 
+// Separate argument builders keep native debug CLI stack use bounded.
+#[derive(Args)]
+pub(super) struct RunArgs {
+    #[command(flatten)]
+    source: SourceArgs,
+    #[arg(long, conflicts_with = "docker")]
+    trusted_host: bool,
+    #[arg(long)]
+    docker: bool,
+    /// Run a pinned local static helper with explicit Linux filesystem/socket restrictions.
+    #[arg(long, conflicts_with_all = ["trusted_host", "docker", "proposal", "focus_from", "retry_of"])]
+    restricted_static: bool,
+    /// Maximum logical bytes per captured task output. Defaults to 512 MiB.
+    #[arg(long, conflicts_with_all = ["reuse", "reuse_scoped", "host_cache_scope"])]
+    output_budget: Option<u64>,
+    /// Run the conservative impact set only; never creates full validation evidence.
+    #[arg(long, conflicts_with = "proposal")]
+    focus_from: Option<String>,
+    /// Widen a focused Run using this exact fresh baseline Run's compiler outputs.
+    #[arg(long, requires_all = ["focus_from", "depfile"])]
+    observed_from: Option<Uuid>,
+    /// Use one declared compiler dependency output per selected task.
+    #[arg(long, requires = "observed_from", value_name = "TASK=OUTPUT")]
+    depfile: Vec<String>,
+    /// Reuse verified outputs only for an explicitly deterministic single OCI task.
+    #[arg(long, requires = "docker", conflicts_with_all = ["focus_from", "proposal"])]
+    reuse: bool,
+    /// Run a deterministic OCI task with only its declared inputs mounted.
+    #[arg(long = "reuse-scoped", requires = "docker", conflicts_with_all = ["reuse", "focus_from", "proposal", "retry_of"])]
+    reuse_scoped: bool,
+    /// Reuse verified outputs under a local operator's explicit toolchain scope, not as validation.
+    #[arg(long, requires = "trusted_host", conflicts_with_all = ["focus_from", "proposal", "retry_of"])]
+    host_cache_scope: Option<String>,
+    /// Retain best-effort cache-miss reasons for an isolated trusted-host Run.
+    #[arg(long, requires = "host_cache_scope")]
+    host_cache_observe: bool,
+    /// Read eligible fresh outputs from one other explicitly trusted local Project.
+    #[arg(long, requires = "host_cache_scope")]
+    host_cache_from_project: Option<std::path::PathBuf>,
+    /// Use trusted signed isolated-action capsules from another Project (repeatable).
+    #[cfg(all(unix, feature = "signing"))]
+    #[arg(long, requires_all = ["host_cache_scope", "host_cache_capsule_key", "host_cache_capsule_project", "snapshot"], conflicts_with = "host_cache_from_project")]
+    host_cache_capsule: Vec<std::path::PathBuf>,
+    /// Public key independently trusted to sign the selected capsule.
+    #[cfg(all(unix, feature = "signing"))]
+    #[arg(long, requires = "host_cache_capsule")]
+    host_cache_capsule_key: Option<std::path::PathBuf>,
+    /// Exact producer Project UUID trusted for this capsule.
+    #[cfg(all(unix, feature = "signing"))]
+    #[arg(long, requires = "host_cache_capsule")]
+    host_cache_capsule_project: Option<Uuid>,
+    /// Start a fresh full Run from the exact inputs of a failed, interrupted or cancelled Run.
+    #[arg(long, conflicts_with_all = ["focus_from", "proposal", "reuse"])]
+    retry_of: Option<Uuid>,
+}
+
+#[derive(Args)]
+pub(super) struct ImpactArgs {
+    #[command(flatten)]
+    source: SourceArgs,
+    /// Required for published sources; a prepared proposal always uses its recorded parent.
+    #[arg(
+        long,
+        conflicts_with = "proposal",
+        required_unless_present = "proposal"
+    )]
+    baseline: Option<String>,
+    /// Use one fresh successful exact baseline Run as positive dependency evidence.
+    #[arg(long, requires = "depfile", conflicts_with = "proposal")]
+    observed_from: Option<Uuid>,
+    /// Observe this declared task output as a supported compiler depfile.
+    #[arg(long, requires = "observed_from", value_name = "TASK=OUTPUT")]
+    depfile: Vec<String>,
+}
+
+#[derive(Args)]
+pub(super) struct BisectArgs {
+    #[arg(long)]
+    good: Revision,
+    #[arg(long)]
+    bad: Revision,
+    #[arg(long)]
+    task: String,
+    #[arg(long = "run", required = true)]
+    runs: Vec<Uuid>,
+    /// Execute additional exact probes under the provider recorded in the endpoint Runs.
+    #[arg(long, requires = "pipeline", value_enum)]
+    probe: Option<crate::cli_project::ProbeProvider>,
+    /// Tracked pipeline path, relative to the repository root.
+    #[arg(long, requires = "probe")]
+    pipeline: Option<RepoPath>,
+    /// Maximum additional Runs; default 4, maximum 12.
+    #[arg(long, requires = "probe", value_parser = clap::value_parser!(u8).range(1..=12))]
+    probe_budget: Option<u8>,
+}
+
+#[derive(Args)]
+pub(super) struct ArtifactCensusArgs {
+    #[arg(long)]
+    project: bool,
+    /// Also verify exact immutable payload bytes once per distinct Blob.
+    #[arg(long)]
+    deep: bool,
+    /// Maximum distinct payload bytes admitted before deep verification. Defaults to 4 GiB.
+    #[arg(long, requires = "deep")]
+    verify_budget: Option<u64>,
+}
+
+#[derive(Args)]
+pub(super) struct ArtifactPinArgs {
+    name: ravel::refs::BranchName,
+    id: ravel::object::ObjectId,
+    #[arg(long)]
+    project: bool,
+    /// Maximum logical bytes to verify. Defaults to 512 MiB.
+    #[arg(long)]
+    artifact_budget: Option<u64>,
+}
+
 #[derive(Subcommand)]
 pub(super) enum PipelineCommand {
     /// Run explicitly trusted host tasks using a pinned native source with offline Gitlink donors.
@@ -98,23 +217,7 @@ pub(super) enum PipelineCommand {
     /// Parse and validate a pinned pipeline without executing it.
     Validate(SourceArgs),
     /// Explain task impact from an exact immutable baseline, without running commands.
-    Impact {
-        #[command(flatten)]
-        source: SourceArgs,
-        /// Required for published sources; a prepared proposal always uses its recorded parent.
-        #[arg(
-            long,
-            conflicts_with = "proposal",
-            required_unless_present = "proposal"
-        )]
-        baseline: Option<String>,
-        /// Use one fresh successful exact baseline Run as positive dependency evidence.
-        #[arg(long, requires = "depfile", conflicts_with = "proposal")]
-        observed_from: Option<Uuid>,
-        /// Observe this declared task output as a supported compiler depfile.
-        #[arg(long, requires = "observed_from", value_name = "TASK=OUTPUT")]
-        depfile: Vec<String>,
-    },
+    Impact(ImpactArgs),
     /// Preview schema-aware three-way integration of a committed Ravel pipeline.
     MergePlan {
         path: RepoPath,
@@ -126,79 +229,9 @@ pub(super) enum PipelineCommand {
         theirs: Revision,
     },
     /// Locate an observed regression on one repository first-parent path.
-    Bisect {
-        #[arg(long)]
-        good: Revision,
-        #[arg(long)]
-        bad: Revision,
-        #[arg(long)]
-        task: String,
-        #[arg(long = "run", required = true)]
-        runs: Vec<Uuid>,
-        /// Execute additional exact probes under the provider recorded in the endpoint Runs.
-        #[arg(long, requires = "pipeline", value_enum)]
-        probe: Option<crate::cli_project::ProbeProvider>,
-        /// Tracked pipeline path, relative to the repository root.
-        #[arg(long, requires = "probe")]
-        pipeline: Option<RepoPath>,
-        /// Maximum additional Runs; default 4, maximum 12.
-        #[arg(long, requires = "probe", value_parser = clap::value_parser!(u8).range(1..=12))]
-        probe_budget: Option<u8>,
-    },
+    Bisect(BisectArgs),
     /// Run exact pinned source with an explicitly authorized provider.
-    Run {
-        #[command(flatten)]
-        source: SourceArgs,
-        #[arg(long, conflicts_with = "docker")]
-        trusted_host: bool,
-        #[arg(long)]
-        docker: bool,
-        /// Run a pinned local static helper with explicit Linux filesystem/socket restrictions.
-        #[arg(long, conflicts_with_all = ["trusted_host", "docker", "proposal", "focus_from", "retry_of"])]
-        restricted_static: bool,
-        /// Maximum logical bytes per captured task output. Defaults to 512 MiB.
-        #[arg(long, conflicts_with_all = ["reuse", "reuse_scoped", "host_cache_scope"])]
-        output_budget: Option<u64>,
-        /// Run the conservative impact set only; never creates full validation evidence.
-        #[arg(long, conflicts_with = "proposal")]
-        focus_from: Option<String>,
-        /// Widen a focused Run using this exact fresh baseline Run's compiler outputs.
-        #[arg(long, requires_all = ["focus_from", "depfile"])]
-        observed_from: Option<Uuid>,
-        /// Use one declared compiler dependency output per selected task.
-        #[arg(long, requires = "observed_from", value_name = "TASK=OUTPUT")]
-        depfile: Vec<String>,
-        /// Reuse verified outputs only for an explicitly deterministic single OCI task.
-        #[arg(long, requires = "docker", conflicts_with_all = ["focus_from", "proposal"])]
-        reuse: bool,
-        /// Run a deterministic OCI task with only its declared inputs mounted.
-        #[arg(long = "reuse-scoped", requires = "docker", conflicts_with_all = ["reuse", "focus_from", "proposal", "retry_of"])]
-        reuse_scoped: bool,
-        /// Reuse verified outputs under a local operator's explicit toolchain scope, not as validation.
-        #[arg(long, requires = "trusted_host", conflicts_with_all = ["focus_from", "proposal", "retry_of"])]
-        host_cache_scope: Option<String>,
-        /// Retain best-effort cache-miss reasons for an isolated trusted-host Run.
-        #[arg(long, requires = "host_cache_scope")]
-        host_cache_observe: bool,
-        /// Read eligible fresh outputs from one other explicitly trusted local Project.
-        #[arg(long, requires = "host_cache_scope")]
-        host_cache_from_project: Option<std::path::PathBuf>,
-        /// Use trusted signed isolated-action capsules from another Project (repeatable).
-        #[cfg(all(unix, feature = "signing"))]
-        #[arg(long, requires_all = ["host_cache_scope", "host_cache_capsule_key", "host_cache_capsule_project", "snapshot"], conflicts_with = "host_cache_from_project")]
-        host_cache_capsule: Vec<std::path::PathBuf>,
-        /// Public key independently trusted to sign the selected capsule.
-        #[cfg(all(unix, feature = "signing"))]
-        #[arg(long, requires = "host_cache_capsule")]
-        host_cache_capsule_key: Option<std::path::PathBuf>,
-        /// Exact producer Project UUID trusted for this capsule.
-        #[cfg(all(unix, feature = "signing"))]
-        #[arg(long, requires = "host_cache_capsule")]
-        host_cache_capsule_project: Option<Uuid>,
-        /// Start a fresh full Run from the exact inputs of a failed, interrupted or cancelled Run.
-        #[arg(long, conflicts_with_all = ["focus_from", "proposal", "reuse"])]
-        retry_of: Option<Uuid>,
-    },
+    Run(RunArgs),
     /// Run full CI for newly observed published Project tips under one exact pipeline.
     #[cfg(unix)]
     Watch {
@@ -291,26 +324,9 @@ pub(super) enum PipelineCommand {
         usage: bool,
     },
     /// Observe the local runtime artifact store without reclaiming anything.
-    ArtifactCensus {
-        #[arg(long)]
-        project: bool,
-        /// Also verify exact immutable payload bytes once per distinct Blob.
-        #[arg(long)]
-        deep: bool,
-        /// Maximum distinct payload bytes admitted before deep verification. Defaults to 4 GiB.
-        #[arg(long, requires = "deep")]
-        verify_budget: Option<u64>,
-    },
+    ArtifactCensus(ArtifactCensusArgs),
     /// Pin an exact verified artifact independently of its Run or deployment.
-    ArtifactPin {
-        name: ravel::refs::BranchName,
-        id: ravel::object::ObjectId,
-        #[arg(long)]
-        project: bool,
-        /// Maximum logical bytes to verify. Defaults to 512 MiB.
-        #[arg(long)]
-        artifact_budget: Option<u64>,
-    },
+    ArtifactPin(ArtifactPinArgs),
     /// Observe a page of explicit artifact retention pins.
     ArtifactPins {
         #[arg(long)]
@@ -690,7 +706,7 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
                 Ok(())
             }
         }
-        PipelineCommand::Bisect {
+        PipelineCommand::Bisect(BisectArgs {
             good,
             bad: bad_revision,
             task,
@@ -698,7 +714,7 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
             probe,
             pipeline,
             probe_budget,
-        } => {
+        }) => {
             let Source::Native(repo) = Source::context(cli, false)? else {
                 return Err(crate::cli_pipeline::bad(
                     "repository bisect requires a native repository",
@@ -776,12 +792,12 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
                 Ok(())
             }
         }
-        PipelineCommand::Impact {
+        PipelineCommand::Impact(ImpactArgs {
             source,
             baseline,
             observed_from,
             depfile,
-        } => {
+        }) => {
             let mode =
                 Source::context(cli, source.snapshot.is_some() || source.proposal.is_some())?;
             let observed_plan = observed_from.map(|_| mode.plan(source)).transpose()?;
@@ -877,7 +893,7 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
             }
             Ok(())
         }
-        PipelineCommand::Run {
+        PipelineCommand::Run(RunArgs {
             source,
             trusted_host,
             docker,
@@ -898,7 +914,7 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
             #[cfg(all(unix, feature = "signing"))]
             host_cache_capsule_project,
             retry_of,
-        } => {
+        }) => {
             if *restricted_static {
                 #[cfg(all(
                     target_os = "linux",
@@ -1377,12 +1393,12 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
                 Ok(())
             }
         }
-        PipelineCommand::ArtifactPin {
+        PipelineCommand::ArtifactPin(ArtifactPinArgs {
             name,
             id,
             project,
             artifact_budget,
-        } => {
+        }) => {
             let context = Source::context(cli, *project)?;
             let changed = RunStore::open(&context.metadata(), false)?
                 .with_artifact_byte_budget(*artifact_budget)
@@ -1513,11 +1529,11 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
                 )
             }
         }
-        PipelineCommand::ArtifactCensus {
+        PipelineCommand::ArtifactCensus(ArtifactCensusArgs {
             project,
             deep,
             verify_budget,
-        } => {
+        }) => {
             let context = Source::context(cli, *project)?;
             let report = RunStore::open_read_only(&context.metadata())?
                 .artifact_census_with_budget(*deep, *verify_budget)?;

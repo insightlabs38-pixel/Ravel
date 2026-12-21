@@ -12,6 +12,38 @@ use std::{
     io::{self, Write},
 };
 
+#[derive(clap::Args)]
+pub(super) struct ExposureArgs {
+    repository: uuid::Uuid,
+    #[arg(long)]
+    contains: ravel::object::ObjectId,
+    /// Also report ancestry of this named fix, without inferring behavior.
+    #[arg(long)]
+    fix: Option<ravel::object::ObjectId>,
+    #[arg(long)]
+    before: Option<uuid::Uuid>,
+    #[arg(long, default_value_t = 128)]
+    scan: usize,
+    #[arg(long, default_value_t = 20)]
+    limit: usize,
+}
+
+#[derive(clap::Args)]
+pub(super) struct PrepareRestackArgs {
+    change_set: String,
+    #[arg(long = "ref", default_value = "main")]
+    reference: BranchName,
+    #[arg(long)]
+    expect: ravel::object::ObjectId,
+    #[arg(long)]
+    committer_name: Option<String>,
+    #[arg(long)]
+    committer_email: Option<String>,
+    /// Resolve an exact conflict as COMPONENT:PATH=ours|theirs|base.
+    #[arg(long)]
+    resolve: Vec<String>,
+}
+
 #[derive(Subcommand)]
 pub(super) enum ChangeSetCommand {
     /// Freeze exact Change revisions at a published Project Snapshot.
@@ -44,20 +76,7 @@ pub(super) enum ChangeSetCommand {
         retained: bool,
     },
     /// Find pending Change Sets whose exact candidate would contain the named Commit.
-    Exposure {
-        repository: uuid::Uuid,
-        #[arg(long)]
-        contains: ravel::object::ObjectId,
-        /// Also report ancestry of this named fix, without inferring behavior.
-        #[arg(long)]
-        fix: Option<ravel::object::ObjectId>,
-        #[arg(long)]
-        before: Option<uuid::Uuid>,
-        #[arg(long, default_value_t = 128)]
-        scan: usize,
-        #[arg(long, default_value_t = 20)]
-        limit: usize,
-    },
+    Exposure(ExposureArgs),
     /// Validate structure, source pins and object closure; does not run CI.
     Validate {
         change_set: String,
@@ -85,20 +104,7 @@ pub(super) enum ChangeSetCommand {
         onto: SnapshotSelector,
     },
     /// Prepare, but do not publish, an exact coordinated restack proposal.
-    PrepareRestack {
-        change_set: String,
-        #[arg(long = "ref", default_value = "main")]
-        reference: BranchName,
-        #[arg(long)]
-        expect: ravel::object::ObjectId,
-        #[arg(long)]
-        committer_name: Option<String>,
-        #[arg(long)]
-        committer_email: Option<String>,
-        /// Resolve an exact conflict as COMPONENT:PATH=ours|theirs|base.
-        #[arg(long)]
-        resolve: Vec<String>,
-    },
+    PrepareRestack(PrepareRestackArgs),
     /// Read the persisted source and decisions of a restacked Snapshot intent.
     RestackStatus {
         operation: uuid::Uuid,
@@ -537,14 +543,14 @@ pub(super) fn run(
                 &p.create_change_set(name, description, base, &choices)?,
             )
         }
-        ChangeSetCommand::Exposure {
+        ChangeSetCommand::Exposure(ExposureArgs {
             repository,
             contains,
             fix,
             before,
             scan,
             limit,
-        } => {
+        }) => {
             let page = p.change_set_exposure(ravel::project_history::ChangeSetExposureQuery {
                 repository: *repository,
                 target: *contains,
@@ -740,14 +746,14 @@ pub(super) fn run(
                 Ok(())
             }
         }
-        ChangeSetCommand::PrepareRestack {
+        ChangeSetCommand::PrepareRestack(PrepareRestackArgs {
             change_set,
             reference,
             expect,
             committer_name,
             committer_email,
             resolve,
-        } => {
+        }) => {
             let committer = crate::identity(committer_name.as_deref(), committer_email.as_deref())?;
             let mut choices = BTreeMap::<String, ravel::replay::ReplayChoices>::new();
             for rule in resolve {

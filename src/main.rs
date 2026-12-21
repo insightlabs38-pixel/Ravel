@@ -49,6 +49,8 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     #[command(flatten)]
+    RepositorySetup(RepositorySetupCommand),
+    #[command(flatten)]
     Local(LocalCommand),
     #[command(flatten)]
     Product(ProductCommand),
@@ -57,7 +59,7 @@ enum Command {
 }
 
 #[derive(Subcommand)]
-enum LocalCommand {
+enum RepositorySetupCommand {
     /// Show this executable's compiled profile and optional package source revision.
     BuildInfo,
     /// Write a static completion script for this executable. Does not load a repository.
@@ -117,6 +119,10 @@ enum LocalCommand {
         #[command(subcommand)]
         command: cli_pack::PackCommand,
     },
+}
+
+#[derive(Subcommand)]
+enum LocalCommand {
     /// Stage explicit root-relative files, or scan named directories.
     Add {
         /// Scan ordinary files under named directories; use "." for the root.
@@ -398,107 +404,237 @@ enum ExchangeCommand {
     },
 }
 
+// Keep bulk Git argument construction off the shared debug CLI stack frame.
+#[derive(clap::Args)]
+struct GitImportBorrowedArgs {
+    source: PathBuf,
+    #[arg(long, required_unless_present = "ref_set", conflicts_with = "ref_set")]
+    from_commit: Option<String>,
+    /// Restore the exact reviewed branch and tag pins instead of one Commit.
+    #[arg(long)]
+    ref_set: Option<PathBuf>,
+    /// Bound the number of reviewed refs.
+    #[arg(long, requires = "ref_set")]
+    ref_budget: Option<u32>,
+    /// An approved independent local object store; repeat for multiple donors.
+    #[arg(long, required = true)]
+    donor: Vec<PathBuf>,
+    #[arg(long)]
+    into: PathBuf,
+    /// Materialize the exact result as an ordinary native working tree.
+    #[arg(long)]
+    checkout: bool,
+    /// Maximum stored bytes copied from the clone's own object database.
+    #[arg(long, default_value_t = 512 << 20)]
+    primary_copy_budget: u64,
+    /// Independently bound decoded Git object bytes across the local stores.
+    #[arg(long)]
+    decoded_byte_budget: Option<u64>,
+    /// Admit trusted local Git streaming of oversized selected Blobs.
+    #[arg(long)]
+    large_blob_budget: Option<u64>,
+}
+
+#[derive(clap::Args)]
+struct GitImportArgs {
+    source: PathBuf,
+    #[arg(long)]
+    into: PathBuf,
+    /// Import just this exact local branch and its ancestry, without tags.
+    #[arg(long)]
+    branch: Option<ravel::refs::BranchName>,
+    /// Import the exact complete Git Commit ID as native main, independent of source refs.
+    #[arg(long, conflicts_with_all = ["branch", "complete_donor"])]
+    from_commit: Option<String>,
+    /// Restore a manifest of exact local Git branch and tag object IDs.
+    #[arg(long, conflicts_with_all = ["branch", "from_commit", "linked_common", "complete_donor", "reftable"])]
+    ref_set: Option<PathBuf>,
+    /// Also materialize the imported active branch before publishing the new repository.
+    #[arg(long)]
+    checkout: bool,
+    /// On Linux and macOS, create only relative links contained in the exact imported tree.
+    #[arg(long, requires = "checkout")]
+    checkout_safe_links: bool,
+    /// Preserve opaque Git commit and tag signatures for exact same-format export.
+    #[arg(long)]
+    preserve_signed: bool,
+    /// Explicit common Git repository; detached linked worktrees require --from-commit.
+    #[arg(long)]
+    linked_common: Option<PathBuf>,
+    /// Complete offline Git object store for reconstructing a shallow branch.
+    #[arg(long, conflicts_with = "linked_common")]
+    complete_donor: Option<PathBuf>,
+    /// Read an approved local Git reftable with the trusted Git executable.
+    #[arg(long, conflicts_with = "complete_donor")]
+    reftable: bool,
+    /// Stream oversized Blobs through trusted local Git, up to this total byte budget.
+    #[arg(long)]
+    large_blob_budget: Option<u64>,
+    /// Preserve exact submodule pins. Checkout still refuses a tip containing a Gitlink.
+    #[arg(long)]
+    preserve_gitlinks: bool,
+    /// Preserve annotated Git tags of Blobs, Trees and other Tags.
+    #[arg(long)]
+    preserve_object_tags: bool,
+    /// Retain an exact legacy message encoding declaration and original bytes.
+    #[arg(long)]
+    preserve_encoding: bool,
+    /// Preserve Windows device basenames as history only, never working files.
+    #[arg(long, conflicts_with = "checkout")]
+    preserve_device_names: bool,
+    /// Store ordinary history Blobs directly in verified compact packs.
+    #[arg(long)]
+    compact_blobs: bool,
+    /// Group a bounded cohort of history Trees and Commits before publication.
+    #[arg(long)]
+    group_metadata: bool,
+    /// Read shallow or partial local history offline. Missing objects are never fetched.
+    #[arg(long, conflicts_with_all = ["linked_common", "complete_donor", "from_commit"])]
+    local_partial: bool,
+    /// Supply missing exact objects from approved offline repositories. Repeat to add donors in order.
+    #[arg(long, requires = "local_partial")]
+    missing_from: Vec<PathBuf>,
+    /// Explicit ref-row admission; the default remains 10,000.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=1_000_000))]
+    ref_budget: Option<u32>,
+    /// Explicit typed object and dependency-frontier budget (default: one million).
+    #[arg(long)]
+    object_budget: Option<usize>,
+    /// Write migration phases as newline-separated JSON to stderr.
+    #[arg(long)]
+    progress: bool,
+}
+
+#[derive(clap::Args)]
+struct GitExportArgs {
+    #[arg(long)]
+    into: PathBuf,
+    /// Export only the selected Commit and its ancestors.
+    #[arg(long)]
+    from: Option<ravel::selector::Revision>,
+    /// Name the single exported branch (defaults to main).
+    #[arg(long, requires = "from")]
+    branch: Option<ravel::refs::BranchName>,
+    /// Git object format of the new repository (sha1 or sha256).
+    #[arg(long, default_value = "sha1")]
+    algorithm: ravel::git_exchange::GitAlgorithm,
+    /// Stream objects into an indexed Git pack in the new repository.
+    #[arg(long)]
+    packed: bool,
+    /// Also flush all exported payload files before publishing (slower).
+    #[arg(long)]
+    durable: bool,
+    /// Use trusted local Git to publish a bare repository with reftable refs.
+    #[arg(long)]
+    reftable: bool,
+    /// Export retained Windows device names into bare Git tree objects only.
+    #[arg(long)]
+    preserve_device_names: bool,
+    /// Write oversized Blobs with bounded native streaming, up to this total byte budget.
+    #[arg(long)]
+    large_blob_budget: Option<u64>,
+    /// Explicit ref-row admission; the default remains 10,000.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=1_000_000))]
+    ref_budget: Option<u32>,
+    /// Explicit typed object and dependency-frontier budget (default: one million).
+    #[arg(long)]
+    object_budget: Option<usize>,
+    /// Write exact export phases as newline-separated JSON to stderr.
+    #[arg(long)]
+    progress: bool,
+}
+
+#[derive(clap::Args)]
+struct GitBridgeFetchArgs {
+    source: PathBuf,
+    #[arg(long)]
+    branch: ravel::refs::BranchName,
+    #[arg(long)]
+    expect_git: String,
+    #[arg(long)]
+    into: ravel::refs::BranchName,
+    #[arg(long)]
+    expect_local: Option<ravel::object::ObjectId>,
+    #[arg(long)]
+    preserve_signed: bool,
+    /// Retain typed submodule pins without opening their repositories.
+    #[arg(long)]
+    preserve_gitlinks: bool,
+    /// Verify the proposed transfer in scratch without changing the receiver.
+    #[arg(long)]
+    plan: bool,
+    /// Reuse the prior exact native tracking tip, then verify the whole new closure.
+    #[arg(long, conflicts_with = "plan")]
+    reuse_boundary: bool,
+    /// Admit this many decoded bytes of oversized Blobs in the exact retained source.
+    #[arg(long)]
+    large_blob_budget: Option<u64>,
+    /// Admit this many decoded bytes of newly translated Git objects.
+    #[arg(long)]
+    decoded_byte_budget: Option<u64>,
+    /// Bound Git graph translation and exact native closure verification.
+    #[arg(long)]
+    object_budget: Option<usize>,
+    /// Put new bounded Blob bodies in packs on an already fenced receiver.
+    #[arg(long)]
+    packed: bool,
+    /// Approve a local fallback object store for a shallow or partial source.
+    #[arg(long)]
+    missing_from: Vec<PathBuf>,
+    /// Copy at most this many primary stored bytes from a shared Git clone.
+    #[arg(long, requires = "missing_from", conflicts_with = "reftable")]
+    borrowed_primary_budget: Option<u64>,
+    /// Approve the common Git object store of this linked source worktree.
+    #[arg(long)]
+    linked_common: Option<PathBuf>,
+    /// Read the exact branch from a local Git reftable, without writing Git refs.
+    #[arg(long)]
+    reftable: bool,
+}
+
+#[derive(clap::Args)]
+struct GitBridgePushArgs {
+    target: PathBuf,
+    /// Name of the branch in a bare Git repository.
+    #[arg(long, required_unless_present = "review_ref")]
+    branch: Option<ravel::refs::BranchName>,
+    /// Name beneath refs/ravel/review; never moves a local Git branch.
+    #[arg(long, conflicts_with_all = ["branch", "reftable", "preserve_device_names"])]
+    review_ref: Option<ravel::refs::BranchName>,
+    #[arg(long, default_value = "@")]
+    from: ravel::selector::Revision,
+    #[arg(long)]
+    expect_native: ravel::object::ObjectId,
+    #[arg(long, required_unless_present = "expect_absent")]
+    expect_git: Option<String>,
+    #[arg(long, conflicts_with = "expect_git")]
+    expect_absent: bool,
+    #[arg(long)]
+    plan: bool,
+    /// Explicit typed object budget for verification and translation of the source closure.
+    #[arg(long)]
+    object_budget: Option<usize>,
+    /// Install the exact missing Git objects as an immutable pack and index.
+    #[arg(long)]
+    packed: bool,
+    /// Preserve Windows device names only in bare Git objects; no checkout is performed.
+    #[arg(long)]
+    preserve_device_names: bool,
+    /// Maximum total decoded bytes of oversized Blobs in the published closure.
+    #[arg(long)]
+    large_blob_budget: Option<u64>,
+    /// Require a local bare Git reftable and use its checked ref transaction.
+    #[arg(long)]
+    reftable: bool,
+}
+
 #[derive(Subcommand)]
 enum GitCommand {
     /// Import an exact Commit from a shared Git clone using only approved local donors.
-    ImportBorrowed {
-        source: PathBuf,
-        #[arg(long, required_unless_present = "ref_set", conflicts_with = "ref_set")]
-        from_commit: Option<String>,
-        /// Restore the exact reviewed branch and tag pins instead of one Commit.
-        #[arg(long)]
-        ref_set: Option<PathBuf>,
-        /// Bound the number of reviewed refs.
-        #[arg(long, requires = "ref_set")]
-        ref_budget: Option<u32>,
-        /// An approved independent local object store; repeat for multiple donors.
-        #[arg(long, required = true)]
-        donor: Vec<PathBuf>,
-        #[arg(long)]
-        into: PathBuf,
-        /// Materialize the exact result as an ordinary native working tree.
-        #[arg(long)]
-        checkout: bool,
-        /// Maximum stored bytes copied from the clone's own object database.
-        #[arg(long, default_value_t = 512 << 20)]
-        primary_copy_budget: u64,
-        /// Independently bound decoded Git object bytes across the local stores.
-        #[arg(long)]
-        decoded_byte_budget: Option<u64>,
-        /// Admit trusted local Git streaming of oversized selected Blobs.
-        #[arg(long)]
-        large_blob_budget: Option<u64>,
-    },
+    ImportBorrowed(GitImportBorrowedArgs),
 
     /// Import complete local SHA-1 or SHA-256 history into a new native repository.
-    Import {
-        source: PathBuf,
-        #[arg(long)]
-        into: PathBuf,
-        /// Import just this exact local branch and its ancestry, without tags.
-        #[arg(long)]
-        branch: Option<ravel::refs::BranchName>,
-        /// Import the exact complete Git Commit ID as native main, independent of source refs.
-        #[arg(long, conflicts_with_all = ["branch", "complete_donor"])]
-        from_commit: Option<String>,
-        /// Restore a manifest of exact local Git branch and tag object IDs.
-        #[arg(long, conflicts_with_all = ["branch", "from_commit", "linked_common", "complete_donor", "reftable"])]
-        ref_set: Option<PathBuf>,
-        /// Also materialize the imported active branch before publishing the new repository.
-        #[arg(long)]
-        checkout: bool,
-        /// On Linux and macOS, create only relative links contained in the exact imported tree.
-        #[arg(long, requires = "checkout")]
-        checkout_safe_links: bool,
-        /// Preserve opaque Git commit and tag signatures for exact same-format export.
-        #[arg(long)]
-        preserve_signed: bool,
-        /// Explicit common Git repository; detached linked worktrees require --from-commit.
-        #[arg(long)]
-        linked_common: Option<PathBuf>,
-        /// Complete offline Git object store for reconstructing a shallow branch.
-        #[arg(long, conflicts_with = "linked_common")]
-        complete_donor: Option<PathBuf>,
-        /// Read an approved local Git reftable with the trusted Git executable.
-        #[arg(long, conflicts_with = "complete_donor")]
-        reftable: bool,
-        /// Stream oversized Blobs through trusted local Git, up to this total byte budget.
-        #[arg(long)]
-        large_blob_budget: Option<u64>,
-        /// Preserve exact submodule pins. Checkout still refuses a tip containing a Gitlink.
-        #[arg(long)]
-        preserve_gitlinks: bool,
-        /// Preserve annotated Git tags of Blobs, Trees and other Tags.
-        #[arg(long)]
-        preserve_object_tags: bool,
-        /// Retain an exact legacy message encoding declaration and original bytes.
-        #[arg(long)]
-        preserve_encoding: bool,
-        /// Preserve Windows device basenames as history only, never working files.
-        #[arg(long, conflicts_with = "checkout")]
-        preserve_device_names: bool,
-        /// Store ordinary history Blobs directly in verified compact packs.
-        #[arg(long)]
-        compact_blobs: bool,
-        /// Group a bounded cohort of history Trees and Commits before publication.
-        #[arg(long)]
-        group_metadata: bool,
-        /// Read shallow or partial local history offline. Missing objects are never fetched.
-        #[arg(long, conflicts_with_all = ["linked_common", "complete_donor", "from_commit"])]
-        local_partial: bool,
-        /// Supply missing exact objects from approved offline repositories. Repeat to add donors in order.
-        #[arg(long, requires = "local_partial")]
-        missing_from: Vec<PathBuf>,
-        /// Explicit ref-row admission; the default remains 10,000.
-        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=1_000_000))]
-        ref_budget: Option<u32>,
-        /// Explicit typed object and dependency-frontier budget (default: one million).
-        #[arg(long)]
-        object_budget: Option<usize>,
-        /// Write migration phases as newline-separated JSON to stderr.
-        #[arg(long)]
-        progress: bool,
-    },
+    Import(GitImportArgs),
     /// Write a JSON manifest of explicitly selected local Git branch and tag object IDs.
     CaptureRefSet {
         source: PathBuf,
@@ -666,125 +802,11 @@ enum GitCommand {
         scratch: Option<PathBuf>,
     },
     /// Export native branches and tags, or one exact revision, to a new bare Git repository.
-    Export {
-        #[arg(long)]
-        into: PathBuf,
-        /// Export only the selected Commit and its ancestors.
-        #[arg(long)]
-        from: Option<ravel::selector::Revision>,
-        /// Name the single exported branch (defaults to main).
-        #[arg(long, requires = "from")]
-        branch: Option<ravel::refs::BranchName>,
-        /// Git object format of the new repository (sha1 or sha256).
-        #[arg(long, default_value = "sha1")]
-        algorithm: ravel::git_exchange::GitAlgorithm,
-        /// Stream objects into an indexed Git pack in the new repository.
-        #[arg(long)]
-        packed: bool,
-        /// Also flush all exported payload files before publishing (slower).
-        #[arg(long)]
-        durable: bool,
-        /// Use trusted local Git to publish a bare repository with reftable refs.
-        #[arg(long)]
-        reftable: bool,
-        /// Export retained Windows device names into bare Git tree objects only.
-        #[arg(long)]
-        preserve_device_names: bool,
-        /// Write oversized Blobs with bounded native streaming, up to this total byte budget.
-        #[arg(long)]
-        large_blob_budget: Option<u64>,
-        /// Explicit ref-row admission; the default remains 10,000.
-        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=1_000_000))]
-        ref_budget: Option<u32>,
-        /// Explicit typed object and dependency-frontier budget (default: one million).
-        #[arg(long)]
-        object_budget: Option<usize>,
-        /// Write exact export phases as newline-separated JSON to stderr.
-        #[arg(long)]
-        progress: bool,
-    },
+    Export(GitExportArgs),
     /// Preview or fetch a pinned local Git branch into an inactive native branch.
-    BridgeFetch {
-        source: PathBuf,
-        #[arg(long)]
-        branch: ravel::refs::BranchName,
-        #[arg(long)]
-        expect_git: String,
-        #[arg(long)]
-        into: ravel::refs::BranchName,
-        #[arg(long)]
-        expect_local: Option<ravel::object::ObjectId>,
-        #[arg(long)]
-        preserve_signed: bool,
-        /// Retain typed submodule pins without opening their repositories.
-        #[arg(long)]
-        preserve_gitlinks: bool,
-        /// Verify the proposed transfer in scratch without changing the receiver.
-        #[arg(long)]
-        plan: bool,
-        /// Reuse the prior exact native tracking tip, then verify the whole new closure.
-        #[arg(long, conflicts_with = "plan")]
-        reuse_boundary: bool,
-        /// Admit this many decoded bytes of oversized Blobs in the exact retained source.
-        #[arg(long)]
-        large_blob_budget: Option<u64>,
-        /// Admit this many decoded bytes of newly translated Git objects.
-        #[arg(long)]
-        decoded_byte_budget: Option<u64>,
-        /// Bound Git graph translation and exact native closure verification.
-        #[arg(long)]
-        object_budget: Option<usize>,
-        /// Put new bounded Blob bodies in packs on an already fenced receiver.
-        #[arg(long)]
-        packed: bool,
-        /// Approve a local fallback object store for a shallow or partial source.
-        #[arg(long)]
-        missing_from: Vec<PathBuf>,
-        /// Copy at most this many primary stored bytes from a shared Git clone.
-        #[arg(long, requires = "missing_from", conflicts_with = "reftable")]
-        borrowed_primary_budget: Option<u64>,
-        /// Approve the common Git object store of this linked source worktree.
-        #[arg(long)]
-        linked_common: Option<PathBuf>,
-        /// Read the exact branch from a local Git reftable, without writing Git refs.
-        #[arg(long)]
-        reftable: bool,
-    },
+    BridgeFetch(GitBridgeFetchArgs),
     /// Publish an exact native revision to a local Git branch or isolated review ref.
-    BridgePush {
-        target: PathBuf,
-        /// Name of the branch in a bare Git repository.
-        #[arg(long, required_unless_present = "review_ref")]
-        branch: Option<ravel::refs::BranchName>,
-        /// Name beneath refs/ravel/review; never moves a local Git branch.
-        #[arg(long, conflicts_with_all = ["branch", "reftable", "preserve_device_names"])]
-        review_ref: Option<ravel::refs::BranchName>,
-        #[arg(long, default_value = "@")]
-        from: ravel::selector::Revision,
-        #[arg(long)]
-        expect_native: ravel::object::ObjectId,
-        #[arg(long, required_unless_present = "expect_absent")]
-        expect_git: Option<String>,
-        #[arg(long, conflicts_with = "expect_git")]
-        expect_absent: bool,
-        #[arg(long)]
-        plan: bool,
-        /// Explicit typed object budget for verification and translation of the source closure.
-        #[arg(long)]
-        object_budget: Option<usize>,
-        /// Install the exact missing Git objects as an immutable pack and index.
-        #[arg(long)]
-        packed: bool,
-        /// Preserve Windows device names only in bare Git objects; no checkout is performed.
-        #[arg(long)]
-        preserve_device_names: bool,
-        /// Maximum total decoded bytes of oversized Blobs in the published closure.
-        #[arg(long)]
-        large_blob_budget: Option<u64>,
-        /// Require a local bare Git reftable and use its checked ref transaction.
-        #[arg(long)]
-        reftable: bool,
-    },
+    BridgePush(GitBridgePushArgs),
     /// Look up a full SHA-1 or SHA-256 Git object ID from import.
     Map { id: String },
     /// Show original Git IDs actually recorded for a native object.
@@ -1036,13 +1058,21 @@ fn main() -> ExitCode {
     ravel::windows_pipeline::dispatch_worker();
     let cli = Cli::parse();
     let result = match &cli.command {
-        Command::Local(LocalCommand::BuildInfo) => build_info(&cli),
-        Command::Local(LocalCommand::Completion { shell }) => completions(&cli, *shell),
-        Command::Local(LocalCommand::Root) => print_roots(&cli),
-        Command::Local(LocalCommand::Init { pool }) => init(&cli, pool.as_deref()),
-        Command::Local(LocalCommand::Pool { command }) => cli_pool::run(&cli, command),
-        Command::Local(LocalCommand::Pack { command }) => cli_pack::run(&cli, command),
-        Command::Local(LocalCommand::Verify {
+        Command::RepositorySetup(RepositorySetupCommand::BuildInfo) => build_info(&cli),
+        Command::RepositorySetup(RepositorySetupCommand::Completion { shell }) => {
+            completions(&cli, *shell)
+        }
+        Command::RepositorySetup(RepositorySetupCommand::Root) => print_roots(&cli),
+        Command::RepositorySetup(RepositorySetupCommand::Init { pool }) => {
+            init(&cli, pool.as_deref())
+        }
+        Command::RepositorySetup(RepositorySetupCommand::Pool { command }) => {
+            cli_pool::run(&cli, command)
+        }
+        Command::RepositorySetup(RepositorySetupCommand::Pack { command }) => {
+            cli_pack::run(&cli, command)
+        }
+        Command::RepositorySetup(RepositorySetupCommand::Verify {
             deep,
             revision,
             tree_only,
@@ -1062,13 +1092,13 @@ fn main() -> ExitCode {
                 verify(&cli, *deep, false, *object_budget)
             }
         }
-        Command::Local(LocalCommand::Doctor {
+        Command::RepositorySetup(RepositorySetupCommand::Doctor {
             deep,
             runtime: false,
             storage,
             ..
         }) => verify(&cli, *deep, *storage, None),
-        Command::Local(LocalCommand::Doctor {
+        Command::RepositorySetup(RepositorySetupCommand::Doctor {
             runtime: true,
             artifact_storage,
             artifact_deep,
@@ -1230,14 +1260,14 @@ fn main() -> ExitCode {
         ),
     };
     let code = match cli.command {
-        Command::Local(LocalCommand::Root) => "ROOT_DISCOVERY",
-        Command::Local(LocalCommand::BuildInfo) => "BUILD_INFO",
-        Command::Local(LocalCommand::Completion { .. }) => "COMPLETION",
-        Command::Local(LocalCommand::Init { .. }) => "REPOSITORY_INIT",
-        Command::Local(LocalCommand::Pool { .. }) => "SHARED_POOL",
-        Command::Local(LocalCommand::Pack { .. }) => "BLOB_PACK",
-        Command::Local(LocalCommand::Verify { .. }) => "VERIFY",
-        Command::Local(LocalCommand::Doctor { .. }) => "DOCTOR",
+        Command::RepositorySetup(RepositorySetupCommand::Root) => "ROOT_DISCOVERY",
+        Command::RepositorySetup(RepositorySetupCommand::BuildInfo) => "BUILD_INFO",
+        Command::RepositorySetup(RepositorySetupCommand::Completion { .. }) => "COMPLETION",
+        Command::RepositorySetup(RepositorySetupCommand::Init { .. }) => "REPOSITORY_INIT",
+        Command::RepositorySetup(RepositorySetupCommand::Pool { .. }) => "SHARED_POOL",
+        Command::RepositorySetup(RepositorySetupCommand::Pack { .. }) => "BLOB_PACK",
+        Command::RepositorySetup(RepositorySetupCommand::Verify { .. }) => "VERIFY",
+        Command::RepositorySetup(RepositorySetupCommand::Doctor { .. }) => "DOCTOR",
         Command::Local(LocalCommand::Add { .. }) => "INDEX_ADD",
         Command::Local(LocalCommand::Rm { .. }) => "INDEX_REMOVE",
         Command::Local(LocalCommand::Unstage { .. }) => "INDEX_UNSTAGE",
@@ -2164,7 +2194,7 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
     use ravel::git_exchange;
     let mut out = io::stdout().lock();
     match command {
-        GitCommand::ImportBorrowed {
+        GitCommand::ImportBorrowed(GitImportBorrowedArgs {
             source,
             from_commit,
             ref_set,
@@ -2175,7 +2205,7 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
             primary_copy_budget,
             decoded_byte_budget,
             large_blob_budget,
-        } => {
+        }) => {
             let donors: Vec<_> = donor.iter().map(PathBuf::as_path).collect();
             let selection = borrowed_selection(from_commit.as_deref(), ref_set.as_deref())?;
             let result = git_exchange::import_borrowed_selection(
@@ -2207,7 +2237,7 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
                 )
             }
         }
-        GitCommand::Import {
+        GitCommand::Import(GitImportArgs {
             source,
             into,
             branch,
@@ -2231,7 +2261,7 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
             ref_budget,
             object_budget,
             progress,
-        } => {
+        }) => {
             let options = git_exchange::GitImportOptions {
                 checkout: *checkout,
                 checkout_safe_links: *checkout_safe_links,
@@ -2741,7 +2771,7 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
                 Ok(())
             }
         }
-        GitCommand::Export {
+        GitCommand::Export(GitExportArgs {
             into,
             from,
             branch,
@@ -2754,7 +2784,7 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
             ref_budget,
             object_budget,
             progress,
-        } => {
+        }) => {
             let repo = repository_at(cli)?;
             let options = git_exchange::GitExportOptions {
                 durable: *durable,
@@ -2807,7 +2837,7 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
                 )
             }
         }
-        GitCommand::BridgeFetch {
+        GitCommand::BridgeFetch(GitBridgeFetchArgs {
             source,
             branch,
             expect_git,
@@ -2825,7 +2855,7 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
             borrowed_primary_budget,
             linked_common,
             reftable,
-        } => {
+        }) => {
             let repo = repository_at(cli)?;
             let request = git_exchange::GitBridgeRequest {
                 source,
@@ -2875,7 +2905,7 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
                 )
             }
         }
-        GitCommand::BridgePush {
+        GitCommand::BridgePush(GitBridgePushArgs {
             target,
             branch,
             review_ref,
@@ -2889,7 +2919,7 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
             preserve_device_names,
             large_blob_budget,
             reftable,
-        } => {
+        }) => {
             let result = git_exchange::push_bridge_with_options(
                 &repository_at(cli)?,
                 &git_exchange::GitBridgePushRequest {
