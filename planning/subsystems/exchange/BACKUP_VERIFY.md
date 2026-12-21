@@ -325,3 +325,10 @@ Path recovery verified 18,964 body bytes after scanning 937 record headers;
 the full restore verified 37.94 MB. One local run took 15 ms versus 453 ms
 for full packed restore, which provides a different verification scope.
 Reproduce with `scripts/project-archive-path-recovery-holdout.py`.
+
+A [separate full-history input](../../research/exchange/PROJECT_ARCHIVE_PATH_REAL_HISTORY.json)
+combined Ravel SHA-256 and QOI SHA-1 histories in a 145.92 MB raw archive
+with 12,616 objects. Three ordinary paths, including a nested production
+file, all matched the pinned Git bytes after the source Project copies
+were removed. The receiver checked 169,961 body bytes. Run
+`scripts/project-archive-path-history-holdout.py` with the two exact pins.
