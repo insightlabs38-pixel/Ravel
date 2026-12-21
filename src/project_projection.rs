@@ -39,16 +39,16 @@ struct MountSelection {
 }
 
 impl Project {
-    /// Isolated deterministic host tasks already receive only their declared
-    /// files/directories before dependency overlays. A common capture can be the
-    /// union of those inputs without widening or narrowing any admitted task.
+    /// Scoped fresh and deterministic isolated tasks already receive only
+    /// declared files before dependency overlays. A common capture can be
+    /// the union without widening or narrowing any admitted task.
     pub(crate) fn capture_declared_source(
         &self,
         plan: &crate::pipeline::PipelinePlan,
         selection: Option<&crate::impact::Impact>,
-    ) -> Option<(ProjectInputs, crate::pipeline::SourceProjection)> {
+    ) -> io::Result<Option<(ProjectInputs, crate::pipeline::SourceProjection)>> {
         if plan.definition.isolated_jobs.is_none() || plan.definition.uses_oci() {
-            return None;
+            return Ok(None);
         }
         let selected: Option<BTreeSet<&str>> = selection.map(|impact| {
             impact
@@ -59,6 +59,7 @@ impl Project {
                 .collect()
         });
         let mut paths = BTreeSet::new();
+        let mut tasks = 0u64;
         for task in &plan.definition.tasks {
             if selected
                 .as_ref()
@@ -66,33 +67,56 @@ impl Project {
             {
                 continue;
             }
-            if !task.deterministic_host_cache || task.inputs.is_empty() {
-                return None;
+            if !(task.deterministic_host_cache || task.inputs_only) {
+                return Ok(None);
             }
+            tasks += 1;
             for input in &task.inputs {
                 let path = task
                     .directory
                     .as_ref()
                     .map_or_else(|| input.clone(), |dir| format!("{dir}/{input}"));
-                paths.insert(path.parse::<RepoPath>().ok()?);
+                let Ok(path) = path.parse::<RepoPath>() else {
+                    return Ok(None);
+                };
+                paths.insert(path);
             }
         }
         if !(1..=128).contains(&paths.len()) {
-            return None;
+            return Ok(None);
         }
         let paths: Vec<_> = paths.into_iter().collect();
         // Missing or unsupported selections retain ordinary capture and its
         // existing independent-task diagnostics. The caller records the scope;
         // this helper never authorizes absent or unchecked ordinary inputs.
-        let capture = self.scoped_project_inputs(plan.history, &paths).ok()?;
-        let mut remaining = u64::MAX;
-        capture.admit_source_bytes(&mut remaining).ok()?;
+        let Ok(capture) = self.scoped_project_inputs(plan.history, &paths) else {
+            return Ok(None);
+        };
+        // Every path in the union belongs to at least one selected task.
+        // If the union cannot fit the sum of the existing task budgets,
+        // at least one task cannot run. Refuse before writing source files
+        // instead of falling back to a full Project checkout.
+        let byte_limit = plan
+            .definition
+            .isolated_checkout
+            .unwrap_or_default()
+            .bytes
+            .saturating_mul(tasks);
+        let mut remaining = byte_limit;
+        capture
+            .admit_source_bytes(&mut remaining)
+            .map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!("cannot admit focused source before checkout: {error}"),
+                )
+            })?;
         let receipt = crate::pipeline::SourceProjection {
             input_view: capture.identity.to_string(),
             declared_paths: paths.iter().map(|path| path.as_str().to_owned()).collect(),
-            source_bytes: u64::MAX - remaining,
+            source_bytes: byte_limit - remaining,
         };
-        Some((capture, receipt))
+        Ok(Some((capture, receipt)))
     }
 
     pub(crate) fn scoped_project_inputs(

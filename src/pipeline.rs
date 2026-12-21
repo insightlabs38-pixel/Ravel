@@ -73,6 +73,9 @@ pub struct Task {
     pub outputs: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inputs: Vec<String>,
+    /// Project only the declared ordinary inputs into a fresh trusted task checkout.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub inputs_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -225,6 +228,13 @@ impl Pipeline {
                 strings(&mut h, &task.inputs);
             }
         }
+        if model.tasks.iter().any(|task| task.inputs_only) {
+            h.update(b"RAVEL\0FRESH-DECLARED-TASK-INPUTS\0v1\0");
+            for task in &model.tasks {
+                field(&mut h, &task.name);
+                h.update(&[u8::from(task.inputs_only)]);
+            }
+        }
         if model.tasks.iter().any(|task| task.deterministic_cache) {
             h.update(b"RAVEL\0DECLARED-OCI-CACHE\0v1\0");
             for task in &model.tasks {
@@ -335,6 +345,17 @@ impl Pipeline {
         {
             return Err(invalid(
                 "deterministic cache requires a single OCI task with declared outputs",
+            ));
+        }
+        if self.tasks.iter().any(|task| {
+            task.inputs_only
+                && (self.isolated_jobs.is_none()
+                    || self.uses_oci()
+                    || (task.directory.is_some() && task.inputs.is_empty())
+                    || task.deterministic_host_cache)
+        }) {
+            return Err(invalid(
+                "inputs_only requires a fresh isolated native task without cache reuse; a task directory needs a declared input",
             ));
         }
         for task in self

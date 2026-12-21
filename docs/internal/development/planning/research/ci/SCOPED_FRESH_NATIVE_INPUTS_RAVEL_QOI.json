@@ -1,0 +1,28 @@
+{
+  "assertions": "Both independent Runs produced the exact same checked output. Dirty owner edits, 32 MiB of unrelated committed source and an entirely offline omitted owner were not inputs. A full checkout could not fit the declared budget and an oversized focused union was refused before creating a Run.",
+  "codec_git": "ffb2d2cb74a1de60819b21b939f7209aa53e91c1",
+  "dirty_source_bytes_not_used": true,
+  "distinct_fresh_runs": [
+    "2570c66b-0427-4105-8123-5b5083936992",
+    "bc9bf0cd-4ec9-475d-bb67-6ccbdd4a5abd"
+  ],
+  "engine_git": "4f3229a684bb37d8e3199dda6edb552123de33da720477d13dad545b56852e1c",
+  "excluded_component_owner_offline_during_focused_capture": true,
+  "excluded_tracked_body_bytes": 33554432,
+  "focused_capture": {
+    "declared_paths": [
+      "codec/qoi.h",
+      "engine/README.md"
+    ],
+    "input_view": "ea5e88d3d5b8facd62693087748ff3d15d7b226a60d898f2ce3ae72bbebdea03",
+    "source_bytes": 18355
+  },
+  "full_checkout_budget_control_refused": true,
+  "oversize_union_rejected_before_task_checkout_or_run_creation": true,
+  "per_task_checkout_budget_bytes": 131072,
+  "pinned_snapshot": "a17945dcb24b597b91d3fa200912e29022ab541ea40bf12450935c34b5c76d47",
+  "platform": "native Linux x86-64; native Windows has its own dedicated recipe and run evidence",
+  "proven_exact_project_artifact_sha256": "2538ec77ccaf604f41fbcfaadbced4b5d749d113c3a3f308c1f06ac1bc4b841f",
+  "reproduce": "python3 scripts/scoped-native-inputs-holdout.py RAVEL RAVEL_GIT RAVEL_COMMIT QOI_GIT QOI_COMMIT",
+  "scope": "Fresh isolated native tasks can receive explicitly declared pinned source paths and verified direct-dependency artifacts without enabling cache reuse. Unix focused exact capture does not open an omitted component. Normal full Runs still initially capture the full Snapshot."
+}

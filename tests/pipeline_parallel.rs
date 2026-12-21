@@ -66,6 +66,56 @@ impl Fixture {
 }
 
 #[test]
+fn fresh_native_tasks_with_platform_programs_can_receive_declared_inputs_only() {
+    let spec = r#"schema=1
+name="fresh-inputs"
+isolated_jobs=2
+[isolated_checkout]
+entries=30
+bytes=80
+[[tasks]]
+name="build"
+argv=["/bin/sh","-c","test ! -e pipeline.toml && cp source tmp.out"]
+argv_by_platform={windows=['C:\Windows\System32\cmd.exe','/c','exit /b 1']}
+inputs=["source"]
+inputs_only=true
+outputs=["tmp.out"]
+[[tasks]]
+name="join"
+needs=["build"]
+argv=["/bin/sh","-c","test ! -e pipeline.toml && test ! -e source && cat tmp.out > result"]
+inputs_only=true
+outputs=["result"]
+"#;
+    let enabled = Pipeline::parse(spec).unwrap();
+    let disabled = spec.replace("inputs_only=true", "inputs_only=false");
+    assert_ne!(
+        enabled.identity().unwrap(),
+        Pipeline::parse(&disabled).unwrap().identity().unwrap()
+    );
+    assert!(Pipeline::parse(&spec.replace("isolated_jobs=2\n", "")).is_err());
+    let fixture = Fixture::new(spec);
+    let report = fixture.run();
+    assert_eq!(report.state, "succeeded", "{:?}", report.attempts);
+    assert!(report.full_coverage && report.task_replays.is_empty());
+    let result = fixture
+        .store
+        .run_artifacts(report.id)
+        .unwrap()
+        .into_iter()
+        .find(|(name, _)| name == "join")
+        .unwrap()
+        .1;
+    let out = fixture._temp.path().join("final");
+    fixture
+        .store
+        .materialize_artifact(result.id.parse().unwrap(), &out)
+        .unwrap();
+    assert_eq!(fs::read(out.join("result")).unwrap(), b"pinned source");
+    assert_eq!(Fixture::new(&disabled).run().state, "failed");
+}
+
+#[test]
 fn isolated_pipeline_runs_real_independent_tasks_together_and_hands_off_only_artifacts() {
     let sync = tempfile::tempdir().unwrap();
     let a = serde_json::to_string(sync.path().join("a").to_str().unwrap()).unwrap();

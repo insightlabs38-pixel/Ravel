@@ -736,15 +736,53 @@ fn windows_project_probes_and_compositions_are_exact_and_non_authoritative() {
 
 #[test]
 fn windows_project_run_checks_exact_two_component_snapshot_without_release_authority() {
-    windows_project_scope(false);
+    windows_project_scope(false, false);
 }
 
 #[test]
 fn windows_isolated_project_run_keeps_the_same_nonauthoritative_scope() {
-    windows_project_scope(true);
+    windows_project_scope(true, false);
 }
 
-fn windows_project_scope(isolated: bool) {
+#[test]
+fn windows_fresh_project_run_projects_declared_inputs_only() {
+    windows_project_scope(true, true);
+}
+
+#[test]
+fn windows_declared_native_input_does_not_substitute_a_case_alias() {
+    let temp = tempfile::tempdir().unwrap();
+    let exe = fixture(temp.path());
+    let root = temp.path().join("alias-scope");
+    fs::create_dir(&root).unwrap();
+    let repo = Repository::initialize(&root).unwrap();
+    fs::write(root.join("Actual.txt"), b"only this spelling exists").unwrap();
+    repo.stage_files(vec!["Actual.txt".parse().unwrap()])
+        .unwrap();
+    write_plan(
+        &repo,
+        &root,
+        &format!(
+            "schema=1\nname='exact-spelling'\nisolated_jobs=2\n[[tasks]]\nname='build'\nargv=[{exe},'focused-copy','actual.txt']\ninputs=['actual.txt']\ninputs_only=true\noutputs=['result.txt']\n"
+        ),
+    );
+    let receipt = run(&root, false);
+    assert_eq!(receipt["state"], "failed");
+    let attempt = &receipt["attempts"][0];
+    assert!(
+        attempt["reason"].as_str().unwrap().contains("casing"),
+        "{attempt}"
+    );
+    let store = ravel::run_store::RunStore::open_read_only(&root.join(".ravel")).unwrap();
+    assert!(
+        store
+            .run_artifacts(receipt["id"].as_str().unwrap().parse().unwrap())
+            .unwrap()
+            .is_empty()
+    );
+}
+
+fn windows_project_scope(isolated: bool, projected: bool) {
     use ravel::{
         project::{ComponentSpec, Project},
         snapshots::SnapshotSelector,
@@ -756,19 +794,39 @@ fn windows_project_scope(isolated: bool) {
     fs::create_dir(&project_dir).unwrap();
     let project = Project::initialize(&project_dir, "windows-project").unwrap();
     let main = "main".parse().unwrap();
-    let mode = if isolated { "isolated_jobs=2\n" } else { "" };
+    let mode = if projected {
+        "isolated_jobs=2\n[isolated_checkout]\nentries=30\nbytes=96\n"
+    } else if isolated {
+        "isolated_jobs=2\n"
+    } else {
+        ""
+    };
+    let inputs = if projected {
+        "inputs=['app/input.txt','lib/input.txt']\ninputs_only=true\n"
+    } else {
+        ""
+    };
+    let program_mode = if projected {
+        "compose-projected"
+    } else {
+        "compose"
+    };
     for name in ["app", "lib"] {
         let local = root.path().join(name);
         fs::create_dir(&local).unwrap();
         let repo = Repository::initialize(&local).unwrap();
         fs::write(local.join("input.txt"), format!("pinned {name}\r\n")).unwrap();
-        repo.stage_files(vec!["input.txt".parse().unwrap()])
-            .unwrap();
+        let mut paths = vec!["input.txt".parse().unwrap()];
+        if projected {
+            fs::write(local.join("omitted.bin"), vec![b'x'; 2 << 20]).unwrap();
+            paths.push("omitted.bin".parse().unwrap());
+        }
+        repo.stage_files(paths).unwrap();
         write_plan(
             &repo,
             &local,
             &format!(
-                "schema=1\nname='windows-project'\n{mode}[[tasks]]\nname='build'\nargv=[{exe},'compose']\noutputs=['result.txt']\n"
+                "schema=1\nname='windows-project'\n{mode}[[tasks]]\nname='build'\nargv=[{exe},'{program_mode}']\n{inputs}outputs=['result.txt']\n"
             ),
         );
         project

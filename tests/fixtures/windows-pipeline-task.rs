@@ -51,7 +51,16 @@ fn main() -> io::Result<()> {
             fs::write("index.html", b"native Windows spooled site")?;
             fs::File::create("wide.bin")?.set_len(34 << 20)
         }
-        Some("compose") => {
+        Some("compose" | "compose-projected") => {
+            if env::args().nth(1).as_deref() == Some("compose-projected")
+                && ["app/pipeline.toml", "app/omitted.bin", "lib/omitted.bin"]
+                    .iter()
+                    .any(|path| fs::exists(path).unwrap_or(true))
+            {
+                return Err(io::Error::other(
+                    "an unselected input entered the native task",
+                ));
+            }
             let mut bytes = fs::read("app/input.txt")?;
             bytes.extend(fs::read("lib/input.txt")?);
             fs::write("result.txt", bytes)

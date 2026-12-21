@@ -219,7 +219,7 @@ impl RunStore {
         observed: &[CompilerObservation],
         local_docker: bool,
     ) -> io::Result<RunReceipt> {
-        let source = project.capture_declared_source(plan, Some(impact));
+        let source = project.capture_declared_source(plan, Some(impact))?;
         match source {
             Some((capture, proof)) => self.run_focused_capture(
                 plan,

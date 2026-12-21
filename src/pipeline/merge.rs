@@ -234,6 +234,7 @@ fn same_task_shape(base: &Task, side: &Task) -> bool {
         environment: _,
         outputs,
         inputs,
+        inputs_only,
         image,
         deterministic_cache,
         deterministic_host_cache,
@@ -246,6 +247,7 @@ fn same_task_shape(base: &Task, side: &Task) -> bool {
         && *resource_weight == side.resource_weight
         && outputs == &side.outputs
         && inputs == &side.inputs
+        && *inputs_only == side.inputs_only
         && image == &side.image
         && *deterministic_cache == side.deterministic_cache
         && *deterministic_host_cache == side.deterministic_host_cache

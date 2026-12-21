@@ -256,7 +256,7 @@ pub fn rebuild_static_generation_archive(
     let store = RunStore::open(&ledger, true)?.with_artifact_byte_budget(spec.output_budget);
     #[cfg(unix)]
     let (projection, source_projection) = project
-        .capture_declared_source(&plan, selection.as_ref())
+        .capture_declared_source(&plan, selection.as_ref())?
         .map_or((None, None), |(capture, receipt)| {
             (Some(capture), Some(receipt))
         });

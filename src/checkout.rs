@@ -695,6 +695,30 @@ fn windows_exact_path(
     device: u64,
     spelling: &mut WindowsSpelling,
 ) -> io::Result<()> {
+    windows_exact_path_for(root, path, device, spelling, true)
+}
+
+#[cfg(all(windows, feature = "windows-host"))]
+pub(crate) fn verify_windows_projection_spelling(
+    root: &Dir,
+    paths: &std::collections::BTreeSet<RepoPath>,
+) -> io::Result<()> {
+    let device = root.dir_metadata()?.dev();
+    let mut spelling = WindowsSpelling::new();
+    for path in paths {
+        windows_exact_path_for(root, path, device, &mut spelling, false)?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn windows_exact_path_for(
+    root: &Dir,
+    path: &RepoPath,
+    device: u64,
+    spelling: &mut WindowsSpelling,
+    writable: bool,
+) -> io::Result<()> {
     use cap_std::fs::OpenOptionsExt;
     use std::collections::hash_map::Entry;
     let mut cursor = root.try_clone()?;
@@ -768,7 +792,7 @@ fn windows_exact_path(
             ));
         }
         if parts.peek().is_none() {
-            if child.permissions().readonly() {
+            if writable && child.permissions().readonly() {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     "read-only Windows worktree file was left untouched",

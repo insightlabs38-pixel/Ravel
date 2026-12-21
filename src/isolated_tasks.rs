@@ -60,24 +60,24 @@ pub(crate) fn prepare(
         }
         Ok(())
     };
-    #[cfg(unix)]
-    let projection = if task.deterministic_host_cache {
+    #[cfg(windows)]
+    if task.deterministic_host_cache {
+        return Err(invalid(
+            "Windows isolated tasks do not claim trusted cache identities",
+        ));
+    }
+    if task.deterministic_host_cache || task.inputs_only {
         project_sources(task, &exact, &output, &mut bounds, &mut buffer, &mut check)?;
-        Some(projection_identity(&output, &mut buffer, &mut check)?)
     } else {
         copy_full_sources(&exact, &output, &mut bounds, &mut buffer, &mut check)?;
-        None
-    };
+    }
+    #[cfg(unix)]
+    let projection = task
+        .deterministic_host_cache
+        .then(|| projection_identity(&output, &mut buffer, &mut check))
+        .transpose()?;
     #[cfg(windows)]
-    let projection = {
-        if task.deterministic_host_cache {
-            return Err(invalid(
-                "Windows isolated tasks do not claim trusted cache identities",
-            ));
-        }
-        copy_full_sources(&exact, &output, &mut bounds, &mut buffer, &mut check)?;
-        None
-    };
+    let projection = None;
     apply_dependencies(store, &output, deps, &mut bounds, &mut check)?;
     Ok((local, projection))
 }
@@ -233,7 +233,6 @@ fn copy_regular(
     Ok(())
 }
 
-#[cfg(unix)]
 fn project_sources(
     task: &Task,
     source: &Dir,
@@ -253,6 +252,8 @@ fn project_sources(
             path.parse::<RepoPath>().map_err(io::Error::other)
         })
         .collect::<io::Result<_>>()?;
+    #[cfg(windows)]
+    crate::checkout::verify_windows_projection_spelling(source, &paths)?;
     for path in &paths {
         check()?;
         let path = path.as_str();
