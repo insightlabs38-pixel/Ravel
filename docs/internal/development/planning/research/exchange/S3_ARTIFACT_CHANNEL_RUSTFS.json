@@ -1,0 +1,54 @@
+{
+  "base": "d957a3d3c0d4debfae42ff5e352d04388e80aaf61d8ad7d9b03b9a2ca7059239",
+  "provider": "Real isolated RustFS 1.1.0 on loopback with a disposable bucket prefix.",
+  "protocol": "Verify all new immutable backup records before attempting the guarded name update. The name identifies an exact immutable backup, not a signature, release authorization or a full backup verification.",
+  "observation": "Concurrent guarded updates from the same previous backup chose one whole generation. Process exits after the immutable transfer but before the channel update, and after successful update but before responding, left only the appropriate complete named generation. Retrying the current backup uploaded zero bytes. The original immutable backup was still separately inspectable.",
+  "reproduction": "Run scripts/runtime-rotate-pins-holdout.py with --rustfs-channels and --channel-cut-test-binary set to the exact all-feature Rust library test binary from this source against a fresh isolated RustFS endpoint. Provide one verified Ravel binary package as the common captured output.",
+  "verification": "Native Linux four isolated pin-channel/layout tests and seven pin-archive cases, unrelaxed stack/strict lint checks; MinGW compilation with the native test hooks. Independent Project recovery matched exact captured file bodies after sender and local backups went offline.",
+  "protocol_reference": "https://docs.aws.amazon.com/us_en/AmazonS3/latest/userguide/conditional-writes.html",
+  "receipt": {
+    "archive": "6e6ddcc4fd27844e187a54ac119bd639314f5e8e9cb90faa8c05581e35b84ef8",
+    "archive_sample_bytes": 14122347,
+    "archive_sample_sha256": "4ce21c0aa1c61c19736056801caccaf02c47f62e57995aeba997d7f4e85538d4",
+    "distinct_backup_bytes": 14122399,
+    "distinct_payloads_verified": 3,
+    "inputs_retained_after_rotation": true,
+    "logical_bytes_admitted": 28244746,
+    "new_pins": {
+      "release/app": "9bb16a02e471596ccfdb1f1ee30d15bc51bb3ce121fc3e8766f504e73ea29748",
+      "release/codec": "95e27d49006cf5f5953e3d7943a0e13f7314dd36d281cffbbb0db73c35ac81fa"
+    },
+    "next_commit": "a0b81a8a574442a90b74bd05761027fe99135e106e263270e9297313a7abc266",
+    "next_run": "f3052843-67b2-401d-a26e-a616b1b8a583",
+    "offsite_channel": {
+      "distinct_payloads_recovered": 3,
+      "exactly_one_concurrent_transition": true,
+      "generation": "7bc91334-08fd-46d0-89d2-1154d1bd46e6",
+      "historic_backup_still_available": true,
+      "namespace": "releases/latest",
+      "new": "6e6ddcc4fd27844e187a54ac119bd639314f5e8e9cb90faa8c05581e35b84ef8",
+      "old": "394d56b7ca096d9610e775aa8daa9c79ca56fbbfde93dc7b8066cfd913106dd1",
+      "process_cuts": [
+        {
+          "boundary": "before-pin-backup-channel",
+          "visible_backup": "394d56b7ca096d9610e775aa8daa9c79ca56fbbfde93dc7b8066cfd913106dd1"
+        },
+        {
+          "boundary": "after-pin-backup-channel",
+          "visible_backup": "6e6ddcc4fd27844e187a54ac119bd639314f5e8e9cb90faa8c05581e35b84ef8"
+        }
+      ],
+      "race_winner": "6e6ddcc4fd27844e187a54ac119bd639314f5e8e9cb90faa8c05581e35b84ef8",
+      "restored_with_local_owners_and_archives_offline": true,
+      "retry_uploaded_bytes": 0,
+      "stale_head_refused": true
+    },
+    "old_pins": {
+      "release/app": "f5e3b7f67ab889e278773b4a947537530655e32477850ddfa9d0607c3088ae3e",
+      "release/codec": "d1a2ccaafde3b0c8f9081925fc68eb6cc6680b909c0c2223c6d4f644388603d6"
+    },
+    "original_commit": "911c41550c3852a1f76641ac060ba08206358b5f8bf37a5805c6c7e49885c842",
+    "original_run": "d9ecac26-25ef-4909-ad50-3662714ea2e8",
+    "sender_and_backup_offline": true
+  }
+}

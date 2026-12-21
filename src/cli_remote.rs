@@ -835,6 +835,12 @@ struct S3PinBackupPushArgs {
     backup: PathBuf,
     #[arg(long)]
     expect: ObjectId,
+    /// Optional recovery channel to advance only after full verified upload.
+    #[arg(long)]
+    channel: Option<BranchName>,
+    /// Prior exact backup ID. Omit this when creating a new channel.
+    #[arg(long, requires = "channel")]
+    expect_channel: Option<ObjectId>,
     #[command(flatten)]
     admission: S3PinBackupAdmission,
 }
@@ -1191,6 +1197,10 @@ enum S3Command {
     },
     /// Publish an exact portable artifact backup without moving any remote ref.
     PinBackupPush(S3PinBackupPushArgs),
+    /// Observe an offsite channel's exact backup ID without downloading it.
+    PinBackupChannel {
+        name: BranchName,
+    },
     /// Recover an exact portable artifact backup into a new directory.
     PinBackupFetch(S3PinBackupFetchArgs),
     /// Recover exact selected files without downloading a complete artifact backup.
@@ -1675,10 +1685,28 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
         | S3Command::ProjectArchiveCheck(_)
         | S3Command::ProjectArchivePush(_) => unreachable!(),
         S3Command::PinBackupPush(args) => {
-            json!({"schema":1,"pin_backup_transfer":remote.push_pin_backup(
-                &args.backup, args.expect, args.admission.artifact_budget,
+            let budgets = (
+                args.admission.artifact_budget,
                 args.admission.transfer_byte_budget,
-            )?})
+            );
+            if let Some(name) = &args.channel {
+                let report = remote.push_pin_backup_channel(
+                    &args.backup,
+                    args.expect,
+                    name,
+                    args.expect_channel,
+                    budgets,
+                )?;
+                json!({"schema":1,"pin_backup_transfer":report.transfer,
+                       "pin_backup_channel":report.channel, "channel_changed":report.channel_changed})
+            } else {
+                json!({"schema":1,"pin_backup_transfer":remote.push_pin_backup(
+                    &args.backup, args.expect, budgets.0, budgets.1,
+                )?})
+            }
+        }
+        S3Command::PinBackupChannel { name } => {
+            json!({"schema":1,"pin_backup_channel":remote.pin_backup_channel(name)?})
         }
         S3Command::PinBackupFetch(args) => {
             let (archive, resume) = remote.fetch_pin_backup_resuming(

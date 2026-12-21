@@ -41,7 +41,10 @@ pub use project_bank::ProjectFetchOptions;
 pub use provider_probe::ConditionalWriteProbe;
 mod pin_backup;
 mod pin_backup_project;
-pub use pin_backup::{PinBackupAdmission, PinBackupSeedReceipt, PinBackupTransfer};
+pub use pin_backup::{
+    PinBackupAdmission, PinBackupChannel, PinBackupChannelTransfer, PinBackupSeedReceipt,
+    PinBackupTransfer,
+};
 pub use pin_backup_project::{
     PinImportTarget, RemotePinBackupBatchImport, RemotePinBackupImport, RemotePinBackupProjection,
 };
