@@ -28,6 +28,11 @@ use std::{
     io,
 };
 
+mod compare;
+mod replay;
+pub use compare::{FragmentSummary, PatchComparison, ProposalPatch};
+pub use replay::{ReplayConflict, ReplayOutcome, ReplayPreview, needs_replay};
+
 pub const DEFAULT_TRACE_BUDGET: usize = 200_000;
 pub const MAX_TRACE_BUDGET: usize = 2_000_000;
 
@@ -467,6 +472,8 @@ pub struct HeadTrace {
     #[serde(flatten)]
     pub state: State,
     pub by_ancestry: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replay: Option<ReplayPreview>,
 }
 
 #[derive(Debug, Serialize)]
@@ -495,19 +502,33 @@ impl Repository {
         heads: &[(String, ObjectId)],
         relocated: bool,
         budget: usize,
+        plan: bool,
     ) -> io::Result<RepositoryTrace> {
         if heads.is_empty() || heads.len() > 10_000 {
             return Err(invalid("change trace needs 1–10,000 heads"));
         }
         let mut tracer = ChangeTracer::new(self, target, relocated, budget)?;
         let mut rows = Vec::new();
+        let mut previews: BTreeMap<ObjectId, ReplayPreview> = BTreeMap::new();
         for (label, head) in heads {
             let state = tracer.state(*head)?;
+            let replay = if plan && needs_replay(&state) {
+                let preview = match previews.entry(*head) {
+                    std::collections::btree_map::Entry::Occupied(found) => found.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(slot) => {
+                        slot.insert(self.preview_replay(tracer.target(), *head)?)
+                    }
+                };
+                Some(preview.copy())
+            } else {
+                None
+            };
             rows.push(HeadTrace {
                 label: label.clone(),
                 head: head.to_string(),
                 by_ancestry: state.by_ancestry(target),
                 state,
+                replay,
             });
         }
         let carriers = tracer.carriers()?;

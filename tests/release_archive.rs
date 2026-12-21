@@ -335,6 +335,26 @@ fn archive_fixture(use_s3: bool, wide: bool, body_bank: bool) {
         generations,
         std::collections::BTreeSet::from([historical.id, latest.id])
     );
+    // Exact patch identity agrees with ancestry when no copies exist.
+    let carried = project
+        .rollout_carries_change_evidence(&ravel::project_history::RolloutPinQuery {
+            repository: pin_query.repository,
+            commit: pin_query.commit,
+            retained: true,
+            after: None,
+            scan: 16,
+            limit: 4,
+        })
+        .unwrap();
+    assert!(carried.carries);
+    assert_eq!(
+        carried
+            .matches
+            .into_iter()
+            .map(|row| row.generation.id)
+            .collect::<std::collections::BTreeSet<_>>(),
+        generations
+    );
     let hidden = d.path().join("first-repo-offline-for-reverse-trace");
     fs::rename(&sources[0].1, &hidden).unwrap();
     let artifact = &active.runs[0].outputs[0].artifact;

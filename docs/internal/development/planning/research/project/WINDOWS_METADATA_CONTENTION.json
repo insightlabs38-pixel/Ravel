@@ -1,14 +1,23 @@
 {
+  "cold_cli_process_check": {
+    "failures": [],
+    "hosted_job": 156539916483,
+    "hosted_run": 50729513934,
+    "readers_per_round": 2,
+    "revision": "a5aea3a4b4988c4e43604b6733a4ca580abc40b1bf20d2b97d39bac0a6b858ef",
+    "rounds": 20,
+    "writers_per_round": 4
+  },
+  "failures": [],
   "hosted_job": 156536815271,
+  "interpretation": "The original intermittent SQLite failure was not reproduced. This does not establish a fix.",
   "native_os": "windows-2022",
-  "revision": "645795bce1cf2c2c5dfa9e7fc91792852ee9fddd233a32fa94f2b1cdc93dd57b",
-  "rounds": 40,
   "observations": {
     "concurrent_ref_cas": 40,
     "parallel_project_membership": 40,
     "supervisor_lease_and_abrupt_exit": 40
   },
-  "failures": [],
-  "sqlite_production_change": false,
-  "interpretation": "The original intermittent SQLite failure was not reproduced. This does not establish a fix."
+  "revision": "645795bce1cf2c2c5dfa9e7fc91792852ee9fddd233a32fa94f2b1cdc93dd57b",
+  "rounds": 40,
+  "sqlite_production_change": false
 }

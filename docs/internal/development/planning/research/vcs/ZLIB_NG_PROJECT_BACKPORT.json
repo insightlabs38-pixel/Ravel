@@ -1,0 +1,14 @@
+{
+    "project_counts": {
+        "copied": 67,
+        "missing": 1088,
+        "partial": 12
+    },
+    "project_seconds": 5.93,
+    "release_snapshot_presence": "absent",
+    "replay": {
+        "outcome": "clean",
+        "exact": true,
+        "changed_paths": 2
+    }
+}

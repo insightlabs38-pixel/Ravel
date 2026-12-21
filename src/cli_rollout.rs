@@ -37,6 +37,10 @@ pub(super) enum RolloutRead {
         /// Match if an exact component pin contains this native Commit in its history.
         #[arg(long)]
         contains: bool,
+        /// Also match exact copies of the Commit's change (cherry-picks,
+        /// squashes) not reverted afterwards, by patch identity.
+        #[arg(long, conflicts_with = "contains")]
+        carries: bool,
         /// Also inspect inactive retained generations.
         #[arg(long)]
         retained: bool,
@@ -382,6 +386,7 @@ fn run_read(cli: &crate::Cli, at: &Path, command: &RolloutRead) -> io::Result<()
         repository,
         commit,
         contains,
+        carries,
         retained,
         after,
         scan,
@@ -399,7 +404,9 @@ fn run_read(cli: &crate::Cli, at: &Path, command: &RolloutRead) -> io::Result<()
             scan: *scan,
             limit: *limit,
         };
-        let page = if *contains {
+        let page = if *carries {
+            project.rollout_carries_change_evidence(&query)?
+        } else if *contains {
             project.rollout_contains_commit_evidence(&query)?
         } else {
             project.rollout_pin_evidence(&query)?

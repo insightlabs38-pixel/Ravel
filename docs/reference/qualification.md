@@ -59,3 +59,8 @@ lease/process-exit cases 40 times each at the recorded revision without
 failures. That is evidence about those runs, not proof that the earlier
 intermittent SQLite error can never recur. The extended check also
 exercises simultaneous independent CLI processes against a cold Project.
+On [Windows Server 2022](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50729513934/job/156539916483),
+all 20 cold-Project rounds passed with four membership writers and two
+concurrent readers per round, in addition to the repeated cases above.
+No new database lock or retry policy was introduced on the strength of
+a failure that did not reproduce.

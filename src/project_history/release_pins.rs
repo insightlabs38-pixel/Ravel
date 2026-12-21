@@ -19,6 +19,13 @@ use super::{
     SnapshotGenerationEvidence, SnapshotServiceEvidence, invalid, native_pins::PinAncestry,
 };
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum PinMatch {
+    Exact,
+    Ancestry,
+    Carries,
+}
+
 pub struct RolloutPinQuery {
     pub repository: Uuid,
     pub commit: ObjectId,
@@ -36,6 +43,9 @@ pub struct RolloutPinPage {
     pub retained: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub ancestry: bool,
+    /// Matched by exact patch identity (ancestry or an exact copy).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub carries: bool,
     pub runtime_present: bool,
     pub scanned: usize,
     pub next: Option<Uuid>,
@@ -177,7 +187,17 @@ impl Generation {
 
 impl Project {
     pub fn rollout_pin_evidence(&self, query: &RolloutPinQuery) -> io::Result<RolloutPinPage> {
-        self.rollout_commit_evidence_inner(query, false)
+        self.rollout_commit_evidence_inner(query, PinMatch::Exact)
+    }
+
+    /// Find recorded deployments whose exact component pin carries the
+    /// Commit's change by ancestry or by an exact copy (cherry-pick, squash)
+    /// that was not reverted afterwards. See `change_trace`.
+    pub fn rollout_carries_change_evidence(
+        &self,
+        query: &RolloutPinQuery,
+    ) -> io::Result<RolloutPinPage> {
+        self.rollout_commit_evidence_inner(query, PinMatch::Carries)
     }
 
     /// Find recorded deployments whose exact component pin contains a
@@ -186,14 +206,15 @@ impl Project {
         &self,
         query: &RolloutPinQuery,
     ) -> io::Result<RolloutPinPage> {
-        self.rollout_commit_evidence_inner(query, true)
+        self.rollout_commit_evidence_inner(query, PinMatch::Ancestry)
     }
 
     fn rollout_commit_evidence_inner(
         &self,
         query: &RolloutPinQuery,
-        contains: bool,
+        mode: PinMatch,
     ) -> io::Result<RolloutPinPage> {
+        let contains = mode != PinMatch::Exact;
         if query.repository.is_nil() {
             return Err(invalid("rollout pin evidence requires an exact repository"));
         }
@@ -207,6 +228,31 @@ impl Project {
         };
         let mut graph = PinAncestry::new(&local);
         let mut graph_budget = 1_000_000usize;
+        let traced = if mode == PinMatch::Carries {
+            let component = local
+                .iter()
+                .find(|(_, (bound, _))| *bound == query.repository)
+                .map(|(component, _)| *component)
+                .ok_or_else(|| invalid("native repository is not bound in this Project"))?;
+            Some(crate::snapshots::bound_repository(
+                &local,
+                component,
+                query.repository,
+            )?)
+        } else {
+            None
+        };
+        let mut tracer = traced
+            .as_ref()
+            .map(|repo| {
+                crate::change_trace::ChangeTracer::new(
+                    repo,
+                    query.commit,
+                    false,
+                    crate::change_trace::DEFAULT_TRACE_BUDGET,
+                )
+            })
+            .transpose()?;
         let mut resolved = BTreeMap::<ObjectId, (ObjectId, Vec<Uuid>)>::new();
         let bounds = PageBounds {
             after: query.after,
@@ -236,7 +282,15 @@ impl Project {
                         .into_iter()
                         .filter(|pin| pin.repository == query.repository)
                     {
-                        let selected = if contains {
+                        let selected = if let Some(tracer) = tracer.as_mut() {
+                            tracer.verify_pin(pin.commit, pin.tree)?;
+                            matches!(
+                                tracer.state(pin.commit)?.presence,
+                                crate::change_trace::Presence::Carried
+                                    | crate::change_trace::Presence::PartiallyReverted
+                                    | crate::change_trace::Presence::Ambiguous
+                            )
+                        } else if contains {
                             let (found, used) = graph.contains(pin, query.commit, graph_budget)?;
                             graph_budget -= used;
                             found
@@ -263,6 +317,7 @@ impl Project {
             commit: query.commit.to_string(),
             retained: query.retained,
             ancestry: contains,
+            carries: mode == PinMatch::Carries,
             runtime_present: page.runtime_present,
             scanned: page.scanned,
             next: page.next,

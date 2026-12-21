@@ -17,6 +17,10 @@ pub(super) struct TraceChangeArgs {
     /// files). Computes a patch identity for every examined Commit.
     #[arg(long)]
     relocated: bool,
+    /// For each head without the whole change, preview an exact in-memory
+    /// replay onto it: clean, conflicted, or already present. Writes nothing.
+    #[arg(long)]
+    plan: bool,
     /// Distinct Commits the trace may examine.
     #[arg(long, default_value_t = DEFAULT_TRACE_BUDGET)]
     budget: usize,
@@ -36,7 +40,7 @@ pub(super) fn run(cli: &crate::Cli, args: &TraceChangeArgs) -> io::Result<()> {
             })
             .collect::<io::Result<Vec<_>>>()?
     };
-    let trace = repo.trace_change(target, &heads, args.relocated, args.budget)?;
+    let trace = repo.trace_change(target, &heads, args.relocated, args.budget, args.plan)?;
     let mut out = io::stdout().lock();
     if cli.json {
         return writeln!(
@@ -95,11 +99,36 @@ pub(super) fn human(out: &mut impl Write, trace: &RepositoryTrace) -> io::Result
             ),
             other => format!("{other:?}").to_lowercase(),
         };
-        writeln!(out, "{:<24} {how}", head.label.escape_debug().to_string())?;
+        let replay = head
+            .replay
+            .as_ref()
+            .map_or(String::new(), |r| format!("; replay {}", replay_text(r)));
+        writeln!(
+            out,
+            "{:<24} {how}{replay}",
+            head.label.escape_debug().to_string()
+        )?;
     }
     writeln!(
         out,
         "Examined {} Commit(s); {} patch identities computed, {} dismissed by exact path checks.",
         trace.stats.commits, trace.stats.signatures, trace.stats.prefiltered
     )
+}
+
+pub(super) fn replay_text(r: &ravel::change_trace::ReplayPreview) -> String {
+    use ravel::change_trace::ReplayOutcome;
+    match r.outcome {
+        ReplayOutcome::Clean if r.exact == Some(true) => "is clean and exact".to_owned(),
+        ReplayOutcome::Clean => format!("is clean but carries {}/{} fragments", r.matched, r.total),
+        ReplayOutcome::Conflicted => format!(
+            "conflicts in {}",
+            r.conflicts
+                .iter()
+                .map(|c| c.path.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        ReplayOutcome::NoChange => "would change nothing".to_owned(),
+    }
 }

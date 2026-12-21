@@ -1,5 +1,6 @@
 #[cfg(feature = "backend")]
 mod cli_backend;
+mod cli_backport;
 mod cli_bundle;
 mod cli_change;
 mod cli_change_set;
@@ -304,6 +305,8 @@ enum LocalCommand {
 enum ProductCommand {
     /// Trace an exact edit or its revert across branches and tags.
     TraceChange(cli_trace::TraceChangeArgs),
+    /// Classify upstream edits as copied, contained, reverted, partial or missing.
+    BackportStatus(cli_backport::BackportStatusArgs),
     /// Manage stable logical Changes independently of the staged index.
     Change {
         #[command(subcommand)]
@@ -1184,6 +1187,9 @@ fn main() -> ExitCode {
             query_history(&cli, expression, *limit)
         }
         Command::Product(ProductCommand::TraceChange(args)) => cli_trace::run(&cli, args),
+        Command::Product(ProductCommand::BackportStatus(args)) => {
+            cli_backport::backport_status(&cli, args)
+        }
         Command::Product(ProductCommand::Project { command }) => cli_project::run(&cli, command),
         #[cfg(feature = "backend")]
         Command::Product(ProductCommand::Backend { project, command }) => {
@@ -1292,6 +1298,7 @@ fn main() -> ExitCode {
         Command::Product(ProductCommand::Project { .. }) => "PROJECT",
         Command::Product(ProductCommand::Query { .. }) => "HISTORY_QUERY",
         Command::Product(ProductCommand::TraceChange(_)) => "HISTORY_QUERY",
+        Command::Product(ProductCommand::BackportStatus(_)) => "BACKPORT_STATUS",
         #[cfg(feature = "signing")]
         Command::Product(ProductCommand::Signature { .. }) => "SIGNATURE",
         Command::Product(ProductCommand::Pipeline { .. }) => "PIPELINE",

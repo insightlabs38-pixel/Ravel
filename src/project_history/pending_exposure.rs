@@ -2,6 +2,7 @@
 use super::{invalid, native_pins::PinAncestry};
 use crate::{
     change_sets::{self, ChangeSet, SetPhase},
+    change_trace::{ChangeTracer, DEFAULT_TRACE_BUDGET, Presence, State},
     object::ObjectId,
     project::{METADATA, Project, bindings},
     repository::{database_read_only, sql_error},
@@ -21,6 +22,9 @@ pub struct ChangeSetExposureQuery {
     pub before: Option<Uuid>,
     pub scan: usize,
     pub limit: usize,
+    /// Also count exact copies (cherry-picks, squashes) of the target and fix
+    /// under other Commit IDs, and report reverts, via patch identity.
+    pub equivalent: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -51,6 +55,11 @@ pub struct ExposedPin {
     pub tree: String,
     pub source: &'static str,
     pub contains_named_fix: Option<bool>,
+    /// Patch-identity presence of the target (only with `equivalent`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub presence: Option<State>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fix_presence: Option<State>,
 }
 
 impl Project {
@@ -118,6 +127,31 @@ impl Project {
         let mut graph = PinAncestry::new(&local);
         graph.verify_bound_targets(q.repository, q.target, q.fix)?;
         let mut budget = 1_000_000usize;
+        let traced = if q.equivalent {
+            let component = local
+                .iter()
+                .find(|(_, (bound, _))| *bound == q.repository)
+                .map(|(component, _)| *component)
+                .ok_or_else(|| invalid("native repository is not bound in this Project"))?;
+            Some(crate::snapshots::bound_repository(
+                &local,
+                component,
+                q.repository,
+            )?)
+        } else {
+            None
+        };
+        let mut tracers = traced
+            .as_ref()
+            .map(|repo| -> io::Result<_> {
+                Ok((
+                    ChangeTracer::new(repo, q.target, false, DEFAULT_TRACE_BUDGET)?,
+                    q.fix
+                        .map(|fix| ChangeTracer::new(repo, fix, false, DEFAULT_TRACE_BUDGET))
+                        .transpose()?,
+                ))
+            })
+            .transpose()?;
         for id in ids.iter().take(q.scan) {
             let set = change_sets::read(&tx, project, id)?;
             let (prepared_snapshot, pins) = if let Some(operation) = set.operation {
@@ -168,7 +202,22 @@ impl Project {
                     ));
                 }
                 budget -= work;
-                if !relevant {
+                let (presence, fix_presence) = match tracers.as_mut() {
+                    Some((target, fix)) => (
+                        Some(target.state(pin.commit)?),
+                        fix.as_mut().map(|fix| fix.state(pin.commit)).transpose()?,
+                    ),
+                    None => (None, None),
+                };
+                let carried = |state: &Option<State>| {
+                    state.is_some_and(|s| {
+                        matches!(
+                            s.presence,
+                            Presence::Carried | Presence::PartiallyReverted | Presence::Ambiguous
+                        )
+                    })
+                };
+                if !relevant && !carried(&presence) {
                     continue;
                 }
                 let contains_named_fix = q
@@ -176,7 +225,7 @@ impl Project {
                     .map(|fix| {
                         let (answer, work) = graph.contains(verified, fix, budget)?;
                         budget -= work;
-                        Ok::<_, io::Error>(answer)
+                        Ok::<_, io::Error>(answer || carried(&fix_presence))
                     })
                     .transpose()?;
                 exposed.push(ExposedPin {
@@ -185,6 +234,8 @@ impl Project {
                     tree: verified.tree.to_string(),
                     source: effective.source,
                     contains_named_fix,
+                    presence,
+                    fix_presence,
                 });
             }
             page.scanned += 1;
@@ -211,7 +262,11 @@ impl Project {
     }
 }
 
-fn select_ids(tx: &Connection, sql: &str, args: impl rusqlite::Params) -> io::Result<Vec<String>> {
+pub(super) fn select_ids(
+    tx: &Connection,
+    sql: &str,
+    args: impl rusqlite::Params,
+) -> io::Result<Vec<String>> {
     let mut query = tx.prepare(sql).map_err(sql_error)?;
     query
         .query_map(args, |row| row.get(0))
@@ -220,13 +275,17 @@ fn select_ids(tx: &Connection, sql: &str, args: impl rusqlite::Params) -> io::Re
         .map_err(sql_error)
 }
 
-struct Effective {
-    pin: Pin,
-    source: &'static str,
-    stored_tree: bool,
+pub(super) struct Effective {
+    pub(super) pin: Pin,
+    pub(super) source: &'static str,
+    pub(super) stored_tree: bool,
 }
 
-fn draft_pins(tx: &Connection, project: Uuid, set: &ChangeSet) -> io::Result<Vec<Effective>> {
+pub(super) fn draft_pins(
+    tx: &Connection,
+    project: Uuid,
+    set: &ChangeSet,
+) -> io::Result<Vec<Effective>> {
     let base =
         read_snapshot(tx, set.base)?.ok_or_else(|| invalid("draft Change Set base is absent"))?;
     if base.project != project {

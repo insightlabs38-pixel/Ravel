@@ -1,15 +1,22 @@
 use ravel::{
+    change_sets::ChangeSelection,
     change_trace::Presence,
+    changes::RevisionCapture,
     format::{Commit, Identity, MetadataObject, Mode, TreeEntry},
     object::ObjectId,
     patch_identity::Relation,
+    project::{ComponentSpec, Project},
+    project_history::{ChangeSetExposureQuery, SnapshotChangeQuery},
     repository::Repository,
     selector::Revision,
+    snapshots::SnapshotSelector,
 };
+use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::Path,
+    process::Command,
 };
 
 fn who() -> Identity {
@@ -197,7 +204,9 @@ fn repository_trace_names_exact_copies_squashes_reverts_and_adapted_copies() {
         ("release-fixed".to_owned(), h.picked_follow),
         ("base".to_owned(), h.root),
     ];
-    let trace = repo.trace_change(h.fix, &heads, false, 10_000).unwrap();
+    let trace = repo
+        .trace_change(h.fix, &heads, false, 10_000, false)
+        .unwrap();
     let presence: BTreeMap<_, _> = trace
         .heads
         .iter()
@@ -282,6 +291,238 @@ fn history_queries_select_carriers_equivalents_and_reverts() {
     );
 }
 
+fn cli(at: &Path, args: &[&str]) -> Value {
+    let out = Command::new(env!("CARGO_BIN_EXE_ravel"))
+        .arg("--at")
+        .arg(at)
+        .arg("--json")
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+#[test]
+fn project_snapshots_report_exposure_through_cherry_picked_copies_and_reverts() {
+    let family = tempfile::tempdir().unwrap();
+    let engine_dir = family.path().join("engine");
+    let project_dir = family.path().join("project");
+    fs::create_dir(&engine_dir).unwrap();
+    fs::create_dir(&project_dir).unwrap();
+    let engine = Repository::initialize(&engine_dir).unwrap();
+    let h = history(&engine);
+    let main = "main".parse().unwrap();
+    engine.compare_and_set_branch(&main, None, h.root).unwrap();
+    let project = Project::initialize(&project_dir, "release-trace").unwrap();
+    project
+        .add_component(
+            &engine,
+            ComponentSpec {
+                name: "engine".into(),
+                mount: "engine".into(),
+                role: "code".into(),
+                requires: vec![],
+            },
+        )
+        .unwrap();
+    // Published release train, oldest first.
+    let mut before = None;
+    let mut snapshots = Vec::new();
+    for selected in [h.root, h.pick, h.revert, h.main, h.picked_follow] {
+        let pending = project
+            .prepare_snapshot(
+                &main,
+                before,
+                &BTreeMap::from([("engine".into(), Revision::Commit(selected))]),
+            )
+            .unwrap();
+        let published = project.resume_snapshot(pending.operation).unwrap();
+        before = Some(published.id);
+        snapshots.push(published.id);
+    }
+    let trace = project
+        .trace_change_in_snapshots(SnapshotChangeQuery {
+            from: &SnapshotSelector::Ref(main.clone()),
+            component: "engine",
+            target: h.fix,
+            fix: Some(h.follow),
+            scan: 16,
+            budget: 10_000,
+            plan: false,
+        })
+        .unwrap();
+    assert_eq!(trace.examined, 5);
+    let rows: BTreeMap<_, _> = trace
+        .rows
+        .iter()
+        .map(|row| {
+            (
+                row.snapshot.clone(),
+                (
+                    row.change.unwrap().presence,
+                    row.by_ancestry,
+                    row.fix.unwrap().presence,
+                    row.exposed,
+                ),
+            )
+        })
+        .collect();
+    let at = |i: usize| rows[&snapshots[i].to_string()];
+    assert_eq!(at(0), (Presence::Absent, false, Presence::Absent, false));
+    assert_eq!(at(1), (Presence::Carried, false, Presence::Absent, true));
+    assert_eq!(at(2), (Presence::Reverted, false, Presence::Absent, false));
+    assert_eq!(at(3), (Presence::Carried, true, Presence::Carried, false));
+    assert_eq!(at(4), (Presence::Carried, false, Presence::Carried, false));
+    // Ancestry alone sees only the main Snapshot; the trace sees the copies.
+    let by_ancestry = project
+        .query_snapshot_set(
+            &format!("contains_commit(engine,{},ancestors(main))", h.fix),
+            20,
+        )
+        .unwrap();
+    assert_eq!(by_ancestry.total, 1);
+    let exposed = project
+        .query_snapshot_set(
+            &format!(
+                "minus(carries_change(engine,{},ancestors(main)),carries_change(engine,{},ancestors(main)))",
+                h.fix, h.follow
+            ),
+            20,
+        )
+        .unwrap();
+    assert_eq!(
+        exposed
+            .snapshots
+            .iter()
+            .map(|s| s.id.clone())
+            .collect::<Vec<_>>(),
+        vec![snapshots[1].to_string()]
+    );
+    // The CLI renders the same read-only report and moves nothing.
+    let json = cli(
+        &project_dir,
+        &[
+            "project",
+            "trace-change",
+            "--component",
+            "engine",
+            "--commit",
+            &h.fix.to_string(),
+            "--fix",
+            &h.follow.to_string(),
+        ],
+    );
+    let report = &json["snapshot_change_trace"];
+    assert_eq!(report["examined"], 5);
+    let exposed: Vec<_> = report["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["exposed"] == true)
+        .map(|r| r["snapshot"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(exposed, vec![snapshots[1].to_string()]);
+    assert_eq!(project.snapshot_ref(&main).unwrap(), Some(snapshots[4]));
+    assert_eq!(engine.read_branch(&main).unwrap(), Some(h.root));
+}
+
+#[test]
+fn change_set_exposure_counts_equivalent_backports_only_on_request() {
+    let tmp = tempfile::tempdir().unwrap();
+    let main = "main".parse().unwrap();
+    let app_dir = tmp.path().join("app");
+    fs::create_dir(&app_dir).unwrap();
+    let app = Repository::initialize(&app_dir).unwrap();
+    let original = lines("", &[]);
+    fs::write(app_dir.join("lib.rs"), &original).unwrap();
+    app.stage_files(vec!["lib.rs".parse().unwrap()]).unwrap();
+    let initial = app
+        .commit_staged(&main, who(), b"initial".to_vec())
+        .unwrap();
+    let project_dir = tmp.path().join("project");
+    fs::create_dir(&project_dir).unwrap();
+    let project = Project::initialize(&project_dir, "exposure").unwrap();
+    project
+        .add_component(
+            &app,
+            ComponentSpec {
+                name: "app".into(),
+                mount: "app".into(),
+                role: "source".into(),
+                requires: vec![],
+            },
+        )
+        .unwrap();
+    let pending = project
+        .prepare_snapshot(&main, None, &BTreeMap::new())
+        .unwrap();
+    let safe = project.resume_snapshot(pending.operation).unwrap().id;
+    // The fault lands on main after an unrelated header edit.
+    fs::write(app_dir.join("lib.rs"), lines("// header\n", &[])).unwrap();
+    app.stage_files(vec!["lib.rs".parse().unwrap()]).unwrap();
+    app.commit_staged(&main, who(), b"header".to_vec()).unwrap();
+    fs::write(app_dir.join("lib.rs"), lines("// header\n", &[(40, FIX)])).unwrap();
+    app.stage_files(vec!["lib.rs".parse().unwrap()]).unwrap();
+    let fault = app.commit_staged(&main, who(), b"fault".to_vec()).unwrap();
+    // A managed backport Change copies the same edit onto the safe base.
+    let change = app
+        .create_change("backport", "copy of the fault", &Revision::Commit(initial))
+        .unwrap();
+    fs::write(app_dir.join("lib.rs"), lines("", &[(40, FIX)])).unwrap();
+    let backport = app
+        .revise_change(
+            "backport",
+            RevisionCapture {
+                expected: change.current.id,
+                include: vec!["lib.rs".parse().unwrap()],
+                remove: vec![],
+                author: who(),
+                message: "backport".into(),
+            },
+        )
+        .unwrap();
+    let set = project
+        .create_change_set(
+            "release-backport",
+            "backport proposal",
+            &SnapshotSelector::Id(safe),
+            &BTreeMap::from([(
+                "app".to_owned(),
+                ChangeSelection {
+                    change: "backport".into(),
+                    revision: Some(backport.id),
+                },
+            )]),
+        )
+        .unwrap();
+    let query = |equivalent| ChangeSetExposureQuery {
+        repository: app.info().id,
+        target: fault,
+        fix: None,
+        before: None,
+        scan: 16,
+        limit: 16,
+        equivalent,
+    };
+    // Ancestry: the backport does not descend from the fault Commit.
+    assert!(
+        project
+            .change_set_exposure(query(false))
+            .unwrap()
+            .matches
+            .is_empty()
+    );
+    let page = project.change_set_exposure(query(true)).unwrap();
+    assert_eq!(page.matches.len(), 1);
+    assert_eq!(page.matches[0].id, set.id);
+    let pin = &page.matches[0].pins[0];
+    assert_eq!(pin.commit, backport.proposed.to_string());
+    let state = pin.presence.unwrap();
+    assert_eq!(state.presence, Presence::Carried);
+    assert_eq!(state.carrier, Some(backport.proposed));
+}
+
 /// Export every reachable Commit's patch identity for an independent
 /// comparison with `git patch-id` (see `scripts/patch-identity-git-baseline.py`).
 #[test]
@@ -324,4 +565,395 @@ fn export_patch_identities_for_git_baseline() {
         .unwrap();
     }
     eprintln!("{} commits in {:?}", seen.len(), started.elapsed());
+}
+
+#[test]
+fn backport_status_classifies_every_upstream_commit_against_release_histories() {
+    use ravel::backport_status::BackportStatus;
+    let t = tempfile::tempdir().unwrap();
+    let repo = Repository::initialize(t.path()).unwrap();
+    let h = history(&repo);
+    let status = |release: ObjectId| -> BTreeMap<String, (BackportStatus, Option<String>)> {
+        let report = repo
+            .backport_status(h.main, release, 10_000, false)
+            .unwrap();
+        report
+            .rows
+            .into_iter()
+            .map(|row| (row.subject, (row.status, row.via)))
+            .collect()
+    };
+    let fixed = status(h.picked_follow);
+    assert_eq!(
+        fixed["fix"],
+        (BackportStatus::Copied, Some(h.pick.to_string()))
+    );
+    assert_eq!(
+        fixed["follow-up fix"],
+        (BackportStatus::Copied, Some(h.picked_follow.to_string()))
+    );
+    assert_eq!(fixed["header"].0, BackportStatus::Missing);
+    assert_eq!(fixed["later"].0, BackportStatus::Missing);
+    assert_eq!(fixed.len(), 4);
+    assert_eq!(status(h.squash)["fix"].0, BackportStatus::Contained);
+    assert_eq!(status(h.revert)["fix"].0, BackportStatus::Reverted);
+    assert_eq!(status(h.adapted)["fix"].0, BackportStatus::Partial);
+    assert_eq!(status(h.root)["fix"].0, BackportStatus::Missing);
+    // A release that already descends from upstream has nothing to classify.
+    assert!(
+        repo.backport_status(h.root, h.main, 10_000, false)
+            .unwrap()
+            .rows
+            .is_empty()
+    );
+}
+
+#[test]
+fn project_backport_status_compares_each_changed_component_in_its_own_repository() {
+    let family = tempfile::tempdir().unwrap();
+    let make = |name: &str| {
+        let path = family.path().join(name);
+        fs::create_dir(&path).unwrap();
+        path
+    };
+    let engine_dir = make("engine");
+    let driver_dir = make("driver");
+    let project_dir = make("project");
+    let engine = Repository::initialize(&engine_dir).unwrap();
+    let driver = Repository::initialize(&driver_dir).unwrap();
+    let h = history(&engine);
+    let fixed_driver = commit(&driver, &[("driver.c", "int x;\n")], vec![], "driver root");
+    let main = "main".parse().unwrap();
+    engine.compare_and_set_branch(&main, None, h.root).unwrap();
+    driver
+        .compare_and_set_branch(&main, None, fixed_driver)
+        .unwrap();
+    let project = Project::initialize(&project_dir, "release-audit").unwrap();
+    for (name, repo) in [("engine", &engine), ("driver", &driver)] {
+        project
+            .add_component(
+                repo,
+                ComponentSpec {
+                    name: name.into(),
+                    mount: name.into(),
+                    role: "code".into(),
+                    requires: vec![],
+                },
+            )
+            .unwrap();
+    }
+    let publish = |branch: &str, before, engine_pin: ObjectId| {
+        let pending = project
+            .prepare_snapshot(
+                &branch.parse().unwrap(),
+                before,
+                &BTreeMap::from([("engine".into(), Revision::Commit(engine_pin))]),
+            )
+            .unwrap();
+        project.resume_snapshot(pending.operation).unwrap().id
+    };
+    let upstream = publish("main", None, h.main);
+    let release = publish("release", None, h.revert);
+    let json = cli(
+        &project_dir,
+        &[
+            "project",
+            "backport-status",
+            "--release",
+            &release.to_string(),
+            "--upstream",
+            "main",
+        ],
+    );
+    let status = &json["project_backport_status"];
+    assert_eq!(status["unchanged"], serde_json::json!(["driver"]));
+    let rows = status["components"][0]["report"]["rows"]
+        .as_array()
+        .unwrap();
+    let fix = rows.iter().find(|r| r["subject"] == "fix").unwrap();
+    assert_eq!(fix["status"], "reverted");
+    assert_eq!(fix["via"], h.pick.to_string());
+    assert_eq!(fix["reverted_by"], h.revert.to_string());
+    let missing = cli(
+        &project_dir,
+        &[
+            "project",
+            "backport-status",
+            "--release",
+            &release.to_string(),
+            "--upstream",
+            &upstream.to_string(),
+            "--only",
+            "missing",
+        ],
+    );
+    let rows = missing["project_backport_status"]["components"][0]["report"]["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["subject"].as_str().unwrap().to_owned())
+        .collect::<BTreeSet<_>>();
+    assert_eq!(
+        rows,
+        BTreeSet::from([
+            "header".to_owned(),
+            "later".to_owned(),
+            "follow-up fix".to_owned()
+        ])
+    );
+}
+
+#[test]
+fn replay_previews_say_where_a_missing_change_would_apply_without_writing() {
+    use ravel::change_trace::ReplayOutcome;
+    let t = tempfile::tempdir().unwrap();
+    let repo = Repository::initialize(t.path()).unwrap();
+    let h = history(&repo);
+    fn stored(dir: &Path) -> usize {
+        fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .map(|p| {
+                if p.is_dir() {
+                    stored(&p)
+                } else {
+                    usize::from(
+                        !p.to_string_lossy().ends_with("-wal")
+                            && !p.to_string_lossy().ends_with("-shm"),
+                    )
+                }
+            })
+            .sum()
+    }
+    let pool_before = stored(&t.path().join(".ravel"));
+    let heads = vec![
+        ("base".to_owned(), h.root),
+        ("release-revert".to_owned(), h.revert),
+        ("release-adapted".to_owned(), h.adapted),
+        ("release-pick".to_owned(), h.pick),
+    ];
+    let trace = repo
+        .trace_change(h.fix, &heads, false, 10_000, true)
+        .unwrap();
+    let replay: BTreeMap<_, _> = trace
+        .heads
+        .iter()
+        .map(|row| {
+            (
+                row.label.as_str(),
+                row.replay.as_ref().map(|r| (r.outcome, r.exact)),
+            )
+        })
+        .collect();
+    // The fix replays onto the old base as an exact copy despite the shift.
+    assert_eq!(replay["base"], Some((ReplayOutcome::Clean, Some(true))));
+    assert_eq!(
+        replay["release-revert"],
+        Some((ReplayOutcome::Clean, Some(true)))
+    );
+    // The adapted copy rewrote the same lines: a conflict, not a guess.
+    assert_eq!(
+        replay["release-adapted"].unwrap().0,
+        ReplayOutcome::Conflicted
+    );
+    // A history that already carries the change gets no preview.
+    assert_eq!(replay["release-pick"], None);
+    let report = repo
+        .backport_status(h.main, h.adapted, 10_000, true)
+        .unwrap();
+    let rows: BTreeMap<_, _> = report
+        .rows
+        .iter()
+        .map(|row| (row.subject.as_str(), row.replay.as_ref().map(|r| r.outcome)))
+        .collect();
+    assert_eq!(rows["fix"], Some(ReplayOutcome::Conflicted));
+    assert_eq!(rows["later"], Some(ReplayOutcome::Clean));
+    assert_eq!(rows["header"], Some(ReplayOutcome::Clean));
+    // Previews never publish objects or refs.
+    assert_eq!(stored(&t.path().join(".ravel")), pool_before);
+    assert!(repo.branches().unwrap().is_empty());
+}
+
+#[test]
+fn revision_patch_comparison_separates_rebases_from_content_changes() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    let repo = Repository::initialize(root).unwrap();
+    let main = "main".parse().unwrap();
+    fs::write(root.join("lib.rs"), lines("", &[])).unwrap();
+    repo.stage_files(vec!["lib.rs".parse().unwrap()]).unwrap();
+    let base_one = repo.commit_staged(&main, who(), b"base".to_vec()).unwrap();
+    let revise = |name: &str, base: ObjectId, text: String| {
+        let change = repo
+            .create_change(name, "overflow fix", &Revision::Commit(base))
+            .unwrap();
+        fs::write(root.join("lib.rs"), text).unwrap();
+        repo.revise_change(
+            name,
+            RevisionCapture {
+                expected: change.current.id,
+                include: vec!["lib.rs".parse().unwrap()],
+                remove: vec![],
+                author: who(),
+                message: name.into(),
+            },
+        )
+        .unwrap()
+    };
+    let original = revise("original", base_one, lines("", &[(40, FIX)]));
+    // The base moves on (an unrelated header), and the proposal is redone there.
+    fs::write(root.join("lib.rs"), lines("// header\n", &[])).unwrap();
+    repo.stage_files(vec!["lib.rs".parse().unwrap()]).unwrap();
+    let base_two = repo
+        .commit_staged(&main, who(), b"header".to_vec())
+        .unwrap();
+    let rebased = revise("rebased", base_two, lines("// header\n", &[(40, FIX)]));
+    let same = repo
+        .compare_revision_patches(original.id, rebased.id)
+        .unwrap();
+    assert!(same.same_patch && same.base_changed, "{same:?}");
+    assert_eq!((same.kept, same.added.len(), same.removed.len()), (1, 0, 0));
+    // A content change on top is visible as exact added fragments.
+    let grown = revise(
+        "grown",
+        base_two,
+        lines("// header\n", &[(40, FIX), (41, FOLLOW)]),
+    );
+    let diff = repo.compare_revision_patches(rebased.id, grown.id).unwrap();
+    assert!(!diff.same_patch && !diff.base_changed);
+    // Lines 40 and 41 are adjacent, so the grown edit is one new hunk.
+    assert_eq!((diff.kept, diff.added.len(), diff.removed.len()), (0, 1, 1));
+    // Tree comparison would report every proposal as different; the CLI
+    // keeps that default and offers the patch view explicitly.
+    let out = Command::new(env!("CARGO_BIN_EXE_ravel"))
+        .arg("--at")
+        .arg(root)
+        .args(["--json", "change", "compare", "--patch"])
+        .arg(original.id.to_string())
+        .arg(rebased.id.to_string())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["patch_comparison"]["same_patch"], true);
+}
+
+#[test]
+fn change_set_overlap_flags_already_landed_copies_and_duplicate_proposals() {
+    use ravel::backport_status::BackportStatus;
+    let tmp = tempfile::tempdir().unwrap();
+    let main = "main".parse().unwrap();
+    let app_dir = tmp.path().join("app");
+    fs::create_dir(&app_dir).unwrap();
+    let app = Repository::initialize(&app_dir).unwrap();
+    fs::write(app_dir.join("lib.rs"), lines("", &[])).unwrap();
+    app.stage_files(vec!["lib.rs".parse().unwrap()]).unwrap();
+    let initial = app
+        .commit_staged(&main, who(), b"initial".to_vec())
+        .unwrap();
+    let project_dir = tmp.path().join("project");
+    fs::create_dir(&project_dir).unwrap();
+    let project = Project::initialize(&project_dir, "queue-hygiene").unwrap();
+    project
+        .add_component(
+            &app,
+            ComponentSpec {
+                name: "app".into(),
+                mount: "app".into(),
+                role: "source".into(),
+                requires: vec![],
+            },
+        )
+        .unwrap();
+    let pending = project
+        .prepare_snapshot(&main, None, &BTreeMap::new())
+        .unwrap();
+    let safe = project.resume_snapshot(pending.operation).unwrap().id;
+    // main moves on and receives the fix directly.
+    fs::write(app_dir.join("lib.rs"), lines("// header\n", &[])).unwrap();
+    app.stage_files(vec!["lib.rs".parse().unwrap()]).unwrap();
+    app.commit_staged(&main, who(), b"header".to_vec()).unwrap();
+    fs::write(app_dir.join("lib.rs"), lines("// header\n", &[(40, FIX)])).unwrap();
+    app.stage_files(vec!["lib.rs".parse().unwrap()]).unwrap();
+    let fixed = app.commit_staged(&main, who(), b"fix".to_vec()).unwrap();
+    let pending = project
+        .prepare_snapshot(
+            &main,
+            Some(safe),
+            &BTreeMap::from([("app".to_owned(), Revision::Commit(fixed))]),
+        )
+        .unwrap();
+    project.resume_snapshot(pending.operation).unwrap();
+    // Three queued proposals on the old Snapshot: two copies of the fix
+    // made independently, and one genuinely new edit.
+    let propose = |change: &str, set: &str, text: String| {
+        let created = app
+            .create_change(change, "proposal", &Revision::Commit(initial))
+            .unwrap();
+        fs::write(app_dir.join("lib.rs"), text).unwrap();
+        let revision = app
+            .revise_change(
+                change,
+                RevisionCapture {
+                    expected: created.current.id,
+                    include: vec!["lib.rs".parse().unwrap()],
+                    remove: vec![],
+                    author: who(),
+                    message: change.into(),
+                },
+            )
+            .unwrap();
+        project
+            .create_change_set(
+                set,
+                "queued",
+                &SnapshotSelector::Id(safe),
+                &BTreeMap::from([(
+                    "app".to_owned(),
+                    ChangeSelection {
+                        change: change.into(),
+                        revision: Some(revision.id),
+                    },
+                )]),
+            )
+            .unwrap()
+    };
+    propose("fix-a", "backport-a", lines("", &[(40, FIX)]));
+    propose("fix-b", "backport-b", lines("", &[(40, FIX)]));
+    propose(
+        "feature",
+        "feature",
+        lines("", &[(10, "let value_10 = 11;\n")]),
+    );
+    let report = project
+        .change_set_overlap(&SnapshotSelector::Ref(main.clone()), 16, 10_000)
+        .unwrap();
+    let sets: BTreeMap<_, _> = report
+        .sets
+        .iter()
+        .map(|s| {
+            (
+                s.name.as_str(),
+                (s.fully_landed, s.components[0].report.rows[0].status),
+            )
+        })
+        .collect();
+    assert_eq!(sets["backport-a"], (true, BackportStatus::Copied));
+    assert_eq!(sets["backport-b"], (true, BackportStatus::Copied));
+    assert_eq!(sets["feature"], (false, BackportStatus::Missing));
+    assert_eq!(report.duplicates.len(), 1);
+    let names: BTreeSet<_> = report.duplicates[0]
+        .members
+        .iter()
+        .map(|m| m.change_set.as_str())
+        .collect();
+    assert_eq!(names, BTreeSet::from(["backport-a", "backport-b"]));
+    let json = cli(&project_dir, &["project", "change-set", "overlap"]);
+    assert_eq!(
+        json["change_set_overlap"]["duplicates"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
 }

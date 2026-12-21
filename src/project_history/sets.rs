@@ -2,6 +2,7 @@
 use super::{SourceProjection, component, invalid, native_pins::PinAncestry};
 use crate::{
     change_sets,
+    change_trace::{ChangeTracer, DEFAULT_TRACE_BUDGET, Presence, RepoRef},
     history_query::Parser,
     object::ObjectId,
     path::RepoPath,
@@ -28,6 +29,9 @@ enum Projection {
     Component(String),
     Pinned(String, ObjectId),
     ContainsCommit(String, ObjectId),
+    /// The component pin carries the Commit's exact change: by ancestry or
+    /// an exact copy (cherry-pick, squash), and not reverted afterwards.
+    CarriesChange(String, ObjectId),
     Path(RepoPath),
 }
 enum Binary {
@@ -79,7 +83,7 @@ impl Expr {
                 }
             }
             "content" => Self::Filter(Projection::Content, Box::new(Self::parse(p, next)?)),
-            "component" | "pinned" | "contains_commit" => {
+            "component" | "pinned" | "contains_commit" | "carries_change" => {
                 let selector = p.token()?;
                 if Uuid::parse_str(&selector).is_err()
                     && !crate::project_manifest::valid_name(&selector)
@@ -92,6 +96,8 @@ impl Expr {
                     p.expect(',')?;
                     if name == "pinned" {
                         Projection::Pinned(selector, commit)
+                    } else if name == "carries_change" {
+                        Projection::CarriesChange(selector, commit)
                     } else {
                         Projection::ContainsCommit(selector, commit)
                     }
@@ -115,7 +121,12 @@ impl Expr {
         match self {
             Self::Anchor(_) | Self::ChangeSetAnchor { .. } => false,
             Self::Combine(_, a, b) => a.reads_owners() || b.reads_owners(),
-            Self::Filter(Projection::Path(_) | Projection::ContainsCommit(_, _), _) => true,
+            Self::Filter(
+                Projection::Path(_)
+                | Projection::ContainsCommit(_, _)
+                | Projection::CarriesChange(_, _),
+                _,
+            ) => true,
             Self::Ancestors(e) | Self::Parents(e) | Self::Filter(_, e) => e.reads_owners(),
         }
     }
@@ -163,6 +174,8 @@ impl Project {
                 entries: BTreeMap::new(),
             },
             ancestry: PinAncestry::new(&local),
+            bindings: &local,
+            tracers: BTreeMap::new(),
             work: 0,
             pins: 0,
         };
@@ -192,6 +205,9 @@ struct Eval<'a> {
     snapshots: BTreeMap<ObjectId, Snapshot>,
     sources: SourceProjection<'a>,
     ancestry: PinAncestry<'a>,
+    bindings: &'a BTreeMap<Uuid, (Uuid, std::path::PathBuf)>,
+    /// One memoized tracer per (component, repository, target) in this query.
+    tracers: BTreeMap<(Uuid, Uuid, ObjectId), ChangeTracer<'static>>,
     work: usize,
     pins: usize,
 }
@@ -370,6 +386,40 @@ impl Eval<'_> {
             self.charge(used)?;
             return Ok(result);
         }
+        if let Projection::CarriesChange(selector, commit) = filter {
+            self.charge(1 + pin_count)?;
+            let here = &self.snapshots[&id];
+            let manifest = self.reader.manifest(here.manifest)?;
+            let Some(pin) = super::native_pins::component_pin(here, manifest, selector) else {
+                return Ok(false);
+            };
+            let key = (pin.component, pin.repository, *commit);
+            let tracer = match self.tracers.entry(key) {
+                std::collections::btree_map::Entry::Occupied(found) => found.into_mut(),
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    let repo = crate::snapshots::bound_repository(
+                        self.bindings,
+                        pin.component,
+                        pin.repository,
+                    )?;
+                    slot.insert(ChangeTracer::with_repository(
+                        RepoRef::Owned(Box::new(repo)),
+                        *commit,
+                        false,
+                        DEFAULT_TRACE_BUDGET,
+                    )?)
+                }
+            };
+            tracer.verify_pin(pin.commit, pin.tree)?;
+            let before = tracer.stats.commits;
+            let state = tracer.state(pin.commit)?;
+            let used = tracer.stats.commits - before;
+            self.charge(used)?;
+            return Ok(matches!(
+                state.presence,
+                Presence::Carried | Presence::PartiallyReverted | Presence::Ambiguous
+            ));
+        }
         let parent_id = self.snapshots[&id].parents.first().copied();
         if let Some(parent) = parent_id {
             self.ensure(parent)?;
@@ -383,7 +433,9 @@ impl Eval<'_> {
         let here = &self.snapshots[&id];
         let before = parent_id.map(|prior| &self.snapshots[&prior]);
         Ok(match filter {
-            Projection::Pinned(_, _) | Projection::ContainsCommit(_, _) => {
+            Projection::Pinned(_, _)
+            | Projection::ContainsCommit(_, _)
+            | Projection::CarriesChange(_, _) => {
                 unreachable!("handled pin predicate")
             }
             Projection::Content => before.is_none_or(|old| old.content != here.content),

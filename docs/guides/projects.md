@@ -43,3 +43,23 @@ relationships without combining all the histories into one Git-like
 monorepo. The [Project architecture notes](../internal/development/planning/subsystems/project/PROJECT_HISTORY.md)
 distinguish historical queries from mutation. See the protected two-owner
 example in [the integration script](../../scripts/dogfood.sh).
+
+## Review backports across owners
+
+`ravel project backport-status --release SNAPSHOT --upstream SNAPSHOT`
+compares the corresponding component histories independently. It reports
+exact copied or containing edits, inverses, partial matches, and missing
+changes. `--plan` adds an in-memory replay preview; it does not stage
+files, create a proposal or give approval. Preserve the exact inspected
+Snapshot IDs when sharing the result.
+
+`project trace-change --component NAME --commit ID --from SNAPSHOT`
+follows an edit through retained Project history. It can separately trace
+a known fix. `project change-set overlap` reports exact copies already
+landed and same-change pending proposals without publishing them.
+
+In the [real two-owner backport rehearsal](../internal/development/planning/research/vcs/ZLIB_NG_PROJECT_BACKPORT.json),
+the independent app was unchanged. The Project and standalone counts
+agreed on the zlib-ng component: 67 copied, 12 partial, and 1,088 missing.
+The tested absent edit had a clean, exact two-path replay preview, with
+no refs advanced. An exact edit comparison is not a behavioral proof.

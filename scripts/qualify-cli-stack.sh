@@ -27,6 +27,10 @@ ulimit -s 1024
 "$binary" pipeline import-artifact-pin --help >/dev/null
 "$binary" pipeline import-artifact-pins --help >/dev/null
 "$binary" trace-change --help >/dev/null
+"$binary" backport-status --help >/dev/null
+"$binary" project trace-change --help >/dev/null
+"$binary" project backport-status --help >/dev/null
+"$binary" project change-set overlap --help >/dev/null
 "$binary" pipeline preview --help >/dev/null
 "$binary" pipeline artifact-file --help >/dev/null
 "$binary" project preview-proposal --help >/dev/null

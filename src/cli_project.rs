@@ -33,6 +33,47 @@ impl From<ProbeProvider> for ravel::project_bisect::BisectProvider {
 // Keep the wire names and registration order flat while splitting builders.
 // Keep heavy argument builders in separate frames from the family builder.
 #[derive(clap::Args)]
+pub(super) struct ProjectTraceChangeArgs {
+    /// Component name or UUID whose repository holds the Commit.
+    #[arg(long)]
+    component: String,
+    /// Exact Commit whose change (difference from its first parent) to trace.
+    #[arg(long)]
+    commit: ObjectId,
+    /// Also trace a fix; a Snapshot is exposed when it carries the change but not the fix.
+    #[arg(long)]
+    fix: Option<ObjectId>,
+    /// First-parent Snapshot history to start from.
+    #[arg(long, default_value = "main")]
+    from: ravel::snapshots::SnapshotSelector,
+    #[arg(long, default_value_t = 256)]
+    scan: usize,
+    /// Preview an in-memory replay of the change onto each pin that lacks it.
+    #[arg(long)]
+    plan: bool,
+    /// Distinct component Commits the trace may examine.
+    #[arg(long, default_value_t = ravel::project_history::DEFAULT_SNAPSHOT_TRACE_BUDGET)]
+    budget: usize,
+}
+
+#[derive(clap::Args)]
+pub(super) struct ProjectBackportStatusArgs {
+    /// Snapshot whose component histories should carry the upstream changes.
+    #[arg(long)]
+    release: ravel::snapshots::SnapshotSelector,
+    #[arg(long, default_value = "main")]
+    upstream: ravel::snapshots::SnapshotSelector,
+    /// Show only rows with these statuses (copied, contained, reverted, partial, missing).
+    #[arg(long = "only")]
+    only: Vec<String>,
+    /// Preview an in-memory replay of each Commit that is not fully present.
+    #[arg(long)]
+    plan: bool,
+    #[arg(long, default_value_t = ravel::backport_status::DEFAULT_BACKPORT_BUDGET)]
+    budget: usize,
+}
+
+#[derive(clap::Args)]
 pub(super) struct ProjectBisectArgs {
     #[arg(long)]
     good: ravel::snapshots::SnapshotSelector,
@@ -487,6 +528,10 @@ pub(super) enum ProjectCommand {
     /// Test controlled combinations of published component pins in an independent ledger.
     #[cfg(any(unix, all(windows, feature = "windows-host")))]
     BisectComposition(ProjectBisectCompositionArgs),
+    /// Trace an exact component edit and its fix across retained Project Snapshots.
+    TraceChange(ProjectTraceChangeArgs),
+    /// Compare release and upstream component histories for exact backport copies.
+    BackportStatus(ProjectBackportStatusArgs),
     /// Follow exact artifact content backwards through recorded Project evidence.
     ArtifactLineage(ArtifactLineageArgs),
     /// Inspect declared Project bundle refs, Snapshots and scope without a restore.
@@ -1373,6 +1418,112 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
             "No artifact payload was read and nothing was deployed."
         );
     }
+    if let ProjectCommand::BackportStatus(args) = command {
+        let root = Roots::discover_project(&at)?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no enclosing Ravel Project"))?;
+        let mut status = Project::open_read_only(&root)?.backport_status(
+            &args.release,
+            &args.upstream,
+            args.budget,
+            args.plan,
+        )?;
+        for component in &mut status.components {
+            crate::cli_backport::filter_rows(&mut component.report, &args.only)?;
+        }
+        if cli.json {
+            return writeln!(
+                out,
+                "{}",
+                json!({"schema":1,"project_backport_status":status})
+            );
+        }
+        for component in &status.components {
+            writeln!(
+                out,
+                "{} ({}..{}):",
+                ravel::io::terminal_text(&component.name),
+                component.release_commit,
+                component.upstream_commit
+            )?;
+            crate::cli_backport::print_backports(&mut out, &component.report)?;
+        }
+        for skipped in &status.skipped {
+            writeln!(
+                out,
+                "{}: {}",
+                ravel::io::terminal_text(&skipped.name),
+                skipped.reason
+            )?;
+        }
+        return writeln!(
+            out,
+            "{} component(s) unchanged. No refs or Snapshots changed.",
+            status.unchanged.len()
+        );
+    }
+    if let ProjectCommand::TraceChange(args) = command {
+        let root = Roots::discover_project(&at)?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no enclosing Ravel Project"))?;
+        let trace = Project::open_read_only(&root)?.trace_change_in_snapshots(
+            ravel::project_history::SnapshotChangeQuery {
+                from: &args.from,
+                component: &args.component,
+                target: args.commit,
+                fix: args.fix,
+                scan: args.scan,
+                budget: args.budget,
+                plan: args.plan,
+            },
+        )?;
+        if cli.json {
+            return writeln!(out, "{}", json!({"schema":1,"snapshot_change_trace":trace}));
+        }
+        for carrier in &trace.carriers {
+            writeln!(
+                out,
+                "{:<16} {}  {}",
+                format!("{:?}", carrier.relation).to_lowercase(),
+                carrier.commit,
+                ravel::io::terminal_text(&carrier.subject)
+            )?;
+        }
+        for row in &trace.rows {
+            let state = match (&row.change, &row.commit) {
+                (Some(state), _) => {
+                    let mut text = format!("{:?}", state.presence).to_lowercase();
+                    if row.by_ancestry {
+                        text.push_str(" by ancestry");
+                    } else if let Some(carrier) = state.carrier {
+                        text.push_str(&format!(" via {carrier}"));
+                    }
+                    if let Some(fix) = &row.fix {
+                        text.push_str(&format!("; fix {:?}", fix.presence).to_lowercase());
+                    }
+                    text
+                }
+                (None, _) => "component not pinned".to_owned(),
+            };
+            writeln!(
+                out,
+                "{} {}{}{}",
+                row.snapshot,
+                state,
+                if row.exposed { "  EXPOSED" } else { "" },
+                row.replay.as_ref().map_or(String::new(), |r| format!(
+                    "; replay {}",
+                    crate::cli_trace::replay_text(r)
+                ))
+            )?;
+        }
+        if let Some(next) = &trace.next_anchor {
+            writeln!(out, "Continue with --from {next}.")?;
+        }
+        return writeln!(
+            out,
+            "Examined {} Snapshot(s) and {} Commit(s); no refs or Snapshots changed.",
+            trace.examined, trace.stats.commits
+        );
+    }
     if let ProjectCommand::ArtifactLineage(ArtifactLineageArgs { id, limit, history }) = command {
         let root = Roots::discover_project(&at)?
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no enclosing Ravel Project"))?;
@@ -1513,6 +1664,8 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
         | ProjectCommand::ExportReleaseOutputs(ProjectExportReleaseOutputsArgs { .. })
         | ProjectCommand::PreviewReleaseArchive(ProjectPreviewReleaseArchiveArgs { .. })
         | ProjectCommand::PreviewRolloutBackup(ProjectPreviewRolloutBackupArgs { .. })
+        | ProjectCommand::TraceChange(_)
+        | ProjectCommand::BackportStatus(_)
         | ProjectCommand::ArtifactLineage(ArtifactLineageArgs { .. }) => {
             Err(invalid("expected an existing Project"))
         }

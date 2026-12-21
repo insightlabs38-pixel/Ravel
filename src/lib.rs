@@ -4,6 +4,7 @@ pub mod artifacts;
 pub mod backend_config;
 #[cfg(all(feature = "backend", unix))]
 pub mod backend_runtime;
+pub mod backport_status;
 pub mod backup_verify;
 pub mod blame;
 pub mod blob_pack;

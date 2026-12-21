@@ -120,7 +120,15 @@ pub(super) enum ChangeCommand {
         revision: Option<ObjectId>,
     },
     /// Compare two immutable revisions in one logical Change.
-    Compare { left: ObjectId, right: ObjectId },
+    Compare {
+        left: ObjectId,
+        right: ObjectId,
+        /// Compare the proposed changes by patch identity instead of their
+        /// trees, so a rebased or restacked copy reads as the same patch.
+        /// The two revisions may belong to different Changes.
+        #[arg(long)]
+        patch: bool,
+    },
 }
 
 pub(super) fn run(cli: &crate::Cli, command: &ChangeCommand) -> io::Result<()> {
@@ -396,7 +404,47 @@ pub(super) fn run(cli: &crate::Cli, command: &ChangeCommand) -> io::Result<()> {
                 Ok(())
             }
         }
-        ChangeCommand::Compare { left, right } => {
+        ChangeCommand::Compare {
+            left,
+            right,
+            patch: true,
+        } => {
+            let report = repo.compare_revision_patches(*left, *right)?;
+            if cli.json {
+                return writeln!(out, "{}", json!({"schema":1,"patch_comparison":report}));
+            }
+            writeln!(
+                out,
+                "{}: {} kept, {} added, {} removed fragment(s){}",
+                if report.same_patch {
+                    "Same patch"
+                } else {
+                    "Different patch"
+                },
+                report.kept,
+                report.added.len(),
+                report.removed.len(),
+                if report.base_changed {
+                    "; the base changed"
+                } else {
+                    ""
+                }
+            )?;
+            for (sign, rows) in [("+", &report.added), ("-", &report.removed)] {
+                for row in rows.iter() {
+                    writeln!(
+                        out,
+                        "{sign} {:?} {} (-{} +{})",
+                        row.kind,
+                        row.path.escape_debug(),
+                        row.removed,
+                        row.added
+                    )?;
+                }
+            }
+            Ok(())
+        }
+        ChangeCommand::Compare { left, right, .. } => {
             let left = repo.change_revision(*left)?;
             let right = repo.change_revision(*right)?;
             if left.change != right.change {

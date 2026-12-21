@@ -1,8 +1,35 @@
 # Ravel execution state
 
-Code Olympics Endurance ends **21 December 2026 at 18:00 UTC**. Work from
-the exact remote `develop`, one writer. Preserve CI attempts; do not promote
-`main`, release, film, submit, or resume ZeroS3. H12 and H33 supplement v2.2.
+Code Olympics Endurance ends **21 December 2026 at 18:00 UTC**. Normal
+implementation stops at **17:45 UTC**; then verify the selected public
+source, exact milestone evidence, and downloadable release. The final
+directive authorizes non-destructive verified promotions to `main`
+and versioned GitHub Actions releases. It does not authorize submitting
+to the organizer, and there is no video requirement. Continue sequentially
+from exact remote `develop`; preserve CI attempts and do not resume ZeroS3.
+
+The [public documentation](../../../README.md) is separate from this
+historical execution archive. Check the active development and release
+refs rather than assuming that the contents of this note are a live manifest.
+
+## Exact release and portability checkpoints
+
+- Manual hosted [release-readiness milestone](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50728437004)
+  at public-docs revision `310fdc3` passed 829 tests, including both
+  separately run reftable cases, with zero failures, the unchanged 1 MiB
+  stack and protected/offline Project dogfoods.
+- The initial [publication run](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50728412612)
+  built and verified all six native packages, but its write-scoped
+  workflow token could not tag the older source. No asset was claimed
+  public. The release workflow now binds an untagged request to the exact
+  public main tip and does not overwrite an existing tag or asset.
+- Native Windows [repeated contention](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50728525295/job/156536815271)
+  passed 40 test rounds of the simultaneous membership/ref operations
+  and supervisor process exit, at `645795b`. At `a5aea3a` the
+  [extended hosted test](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50729513934/job/156539916483)
+  repeated those 120 cases and passed 20 cold-Project rounds with four
+  separate writers and two separate readers per round. The old SQLite
+  error did not reproduce; no production locking fix is asserted.
 
 ## Integrated paths
 

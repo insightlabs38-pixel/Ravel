@@ -26,6 +26,19 @@ pub(super) struct ExposureArgs {
     scan: usize,
     #[arg(long, default_value_t = 20)]
     limit: usize,
+    /// Include exact copied and reverted fragments, not just ancestry.
+    #[arg(long)]
+    equivalent: bool,
+}
+
+#[derive(clap::Args)]
+pub(super) struct OverlapArgs {
+    #[arg(long, default_value = "main")]
+    against: ravel::snapshots::SnapshotSelector,
+    #[arg(long, default_value_t = 64)]
+    scan: usize,
+    #[arg(long, default_value_t = ravel::backport_status::DEFAULT_BACKPORT_BUDGET)]
+    budget: usize,
 }
 
 #[derive(clap::Args)]
@@ -77,6 +90,8 @@ pub(super) enum ChangeSetCommand {
     },
     /// Find pending Change Sets whose exact candidate would contain the named Commit.
     Exposure(ExposureArgs),
+    /// Find copies already landed and exact duplicate pending changes.
+    Overlap(OverlapArgs),
     /// Validate structure, source pins and object closure; does not run CI.
     Validate {
         change_set: String,
@@ -543,6 +558,63 @@ pub(super) fn run(
                 &p.create_change_set(name, description, base, &choices)?,
             )
         }
+        ChangeSetCommand::Overlap(OverlapArgs {
+            against,
+            scan,
+            budget,
+        }) => {
+            let report = p.change_set_overlap(against, *scan, *budget)?;
+            if cli.json {
+                return writeln!(out, "{}", json!({"schema":1,"change_set_overlap":report}));
+            }
+            for set in &report.sets {
+                let mut counts = std::collections::BTreeMap::new();
+                for component in &set.components {
+                    for (status, n) in &component.report.counts {
+                        *counts
+                            .entry(format!("{status:?}").to_lowercase())
+                            .or_insert(0) += n;
+                    }
+                }
+                writeln!(
+                    out,
+                    "{} {:?}: {}{}",
+                    ravel::io::terminal_text(&set.name),
+                    set.phase,
+                    if counts.is_empty() {
+                        "no Commits beyond the target".to_owned()
+                    } else {
+                        counts
+                            .iter()
+                            .map(|(k, v)| format!("{v} {k}"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    },
+                    if set.fully_landed {
+                        " (every Commit already landed)"
+                    } else {
+                        ""
+                    }
+                )?;
+            }
+            for duplicate in &report.duplicates {
+                writeln!(out, "Same change {}:", duplicate.identity)?;
+                for member in &duplicate.members {
+                    writeln!(
+                        out,
+                        "  {} {} {}",
+                        ravel::io::terminal_text(&member.change_set),
+                        member.commit,
+                        ravel::io::terminal_text(&member.subject)
+                    )?;
+                }
+            }
+            writeln!(
+                out,
+                "Scanned {} pending Change Sets against {}. Nothing was prepared or published.",
+                report.scanned, report.against
+            )
+        }
         ChangeSetCommand::Exposure(ExposureArgs {
             repository,
             contains,
@@ -550,6 +622,7 @@ pub(super) fn run(
             before,
             scan,
             limit,
+            equivalent,
         }) => {
             let page = p.change_set_exposure(ravel::project_history::ChangeSetExposureQuery {
                 repository: *repository,
@@ -558,6 +631,7 @@ pub(super) fn run(
                 before: *before,
                 scan: *scan,
                 limit: *limit,
+                equivalent: *equivalent,
             })?;
             if cli.json {
                 writeln!(out, "{}", json!({"schema":1,"change_set_exposure":page}))
@@ -583,6 +657,17 @@ pub(super) fn run(
                                 None => "",
                             }
                         )?;
+                        if let Some(state) = pin.presence {
+                            writeln!(
+                                out,
+                                "    change {:?}{}",
+                                state.presence,
+                                state
+                                    .carrier
+                                    .map(|c| format!(" via {c}"))
+                                    .unwrap_or_default()
+                            )?;
+                        }
                     }
                 }
                 if let Some(next) = page.next_before {

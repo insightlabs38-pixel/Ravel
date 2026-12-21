@@ -9,6 +9,16 @@ pub use release_pins::{
     RolloutArtifactMatch, RolloutArtifactPage, RolloutArtifactQuery, RolloutChangeSetMatch,
     RolloutChangeSetPage, RolloutChangeSetQuery, RolloutPinMatch, RolloutPinPage, RolloutPinQuery,
 };
+mod backports;
+mod change_trace;
+mod overlap;
+pub use backports::{ComponentBackports, ComponentSkipped, ProjectBackportStatus};
+pub use change_trace::{
+    DEFAULT_SNAPSHOT_TRACE_BUDGET, SnapshotChangeQuery, SnapshotChangeRow, SnapshotChangeTrace,
+};
+pub use overlap::{
+    ChangeSetOverlap, DuplicateChange, DuplicateMember, SetComponentOverlap, SetOverlap,
+};
 mod native_pins;
 mod pending_exposure;
 pub use pending_exposure::{
