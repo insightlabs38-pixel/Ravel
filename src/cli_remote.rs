@@ -64,7 +64,7 @@ pub(super) struct RemoteCloneArgs {
     /// Publish a fresh packed layout that requires the packed repository reader.
     #[arg(long)]
     packed: bool,
-    /// Keep the compatibility loose receiver instead of selecting an exact compact source pack.
+    /// Keep the compatibility loose receiver instead of reusing complete compact source packs.
     #[arg(long, conflicts_with = "packed")]
     loose: bool,
     /// Admit this many decoded local transfer bytes instead of the usual 2 GiB.
@@ -94,8 +94,16 @@ fn packed_local_clone(
     if report_reuse {
         reply["reused_blob_pack"] = json!(packed.reused_blob_pack);
     }
+    let multiple = !packed.additional_packs.is_empty();
+    if multiple {
+        reply["additional_packs"] = json!(packed.additional_packs);
+    }
     if automatic {
-        reply["storage_selection"] = json!("exact_compact_source_pack");
+        reply["storage_selection"] = json!(if multiple {
+            "exact_compact_source_packs"
+        } else {
+            "exact_compact_source_pack"
+        });
     }
     reply
 }

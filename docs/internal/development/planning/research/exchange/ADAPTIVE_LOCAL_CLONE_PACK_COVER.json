@@ -1,0 +1,106 @@
+{
+  "all_source_owners_offline": true,
+  "engine_git": "4f3229a684bb37d8e3199dda6edb552123de33da720477d13dad545b56852e1c",
+  "exact_native_tip": "ea284be697cf4f84dfc81e9d60cd2722d572f0fe0bdaacea60ad1bf8c718db85",
+  "fixture_preparation": "Version 0.2 filesystem push at the baseline creates a redundant loose name. The runner removes only a known duplicate in its disposable fixture, after verifying recovery from the attached exact pack, to exercise a pack-only receiver.",
+  "independent_deep_verification": true,
+  "limits": "Only complete disjoint packs with the effective primary routes may be reused. Selected loose records, selected noncompact packs, supersets and insufficient savings retain the ordinary verified loose path.",
+  "medians_ms": {
+    "auto": 6379,
+    "before": 10631,
+    "loose": 11342
+  },
+  "omitted_pack_id": "ac9aa86907ef41bbc8c6f28c716cdd68c684a18ef2dc8e6a816b5e5ea753ff37",
+  "one_byte_short_no_destination": true,
+  "pairs": [
+    {
+      "allocated_pool_bytes": 223735808,
+      "decoded_bytes": 188612570,
+      "elapsed_ms": 9576,
+      "exact_worktree_receipt": "f3f91092e9502792efd80dd2fcf9095f21e9cbc9ce9f2d8828cfce0a244f7ea7",
+      "pack_ids": [],
+      "route": "before"
+    },
+    {
+      "allocated_pool_bytes": 57434112,
+      "decoded_bytes": 188612570,
+      "elapsed_ms": 5639,
+      "exact_worktree_receipt": "f3f91092e9502792efd80dd2fcf9095f21e9cbc9ce9f2d8828cfce0a244f7ea7",
+      "pack_ids": [
+        "6ab5a0a60a193d8264bc4ec2cd2ef6eeb0bb734d372c4340729e2557dbf42607",
+        "37f60f31abe2ca7e1739bf288f2efadc88a3e43c9153c61fa552e989c930a2e1"
+      ],
+      "route": "auto"
+    },
+    {
+      "allocated_pool_bytes": 223735808,
+      "decoded_bytes": 188612570,
+      "elapsed_ms": 11342,
+      "exact_worktree_receipt": "f3f91092e9502792efd80dd2fcf9095f21e9cbc9ce9f2d8828cfce0a244f7ea7",
+      "pack_ids": [],
+      "route": "loose"
+    },
+    {
+      "allocated_pool_bytes": 57434112,
+      "decoded_bytes": 188612570,
+      "elapsed_ms": 6447,
+      "exact_worktree_receipt": "f3f91092e9502792efd80dd2fcf9095f21e9cbc9ce9f2d8828cfce0a244f7ea7",
+      "pack_ids": [
+        "6ab5a0a60a193d8264bc4ec2cd2ef6eeb0bb734d372c4340729e2557dbf42607",
+        "37f60f31abe2ca7e1739bf288f2efadc88a3e43c9153c61fa552e989c930a2e1"
+      ],
+      "route": "auto"
+    },
+    {
+      "allocated_pool_bytes": 223735808,
+      "decoded_bytes": 188612570,
+      "elapsed_ms": 10631,
+      "exact_worktree_receipt": "f3f91092e9502792efd80dd2fcf9095f21e9cbc9ce9f2d8828cfce0a244f7ea7",
+      "pack_ids": [],
+      "route": "before"
+    },
+    {
+      "allocated_pool_bytes": 223735808,
+      "decoded_bytes": 188612570,
+      "elapsed_ms": 11122,
+      "exact_worktree_receipt": "f3f91092e9502792efd80dd2fcf9095f21e9cbc9ce9f2d8828cfce0a244f7ea7",
+      "pack_ids": [],
+      "route": "loose"
+    },
+    {
+      "allocated_pool_bytes": 57434112,
+      "decoded_bytes": 188612570,
+      "elapsed_ms": 6379,
+      "exact_worktree_receipt": "f3f91092e9502792efd80dd2fcf9095f21e9cbc9ce9f2d8828cfce0a244f7ea7",
+      "pack_ids": [
+        "6ab5a0a60a193d8264bc4ec2cd2ef6eeb0bb734d372c4340729e2557dbf42607",
+        "37f60f31abe2ca7e1739bf288f2efadc88a3e43c9153c61fa552e989c930a2e1"
+      ],
+      "route": "auto"
+    },
+    {
+      "allocated_pool_bytes": 223735808,
+      "decoded_bytes": 188612570,
+      "elapsed_ms": 11604,
+      "exact_worktree_receipt": "f3f91092e9502792efd80dd2fcf9095f21e9cbc9ce9f2d8828cfce0a244f7ea7",
+      "pack_ids": [],
+      "route": "before"
+    },
+    {
+      "allocated_pool_bytes": 223731712,
+      "decoded_bytes": 188612570,
+      "elapsed_ms": 11788,
+      "exact_worktree_receipt": "f3f91092e9502792efd80dd2fcf9095f21e9cbc9ce9f2d8828cfce0a244f7ea7",
+      "pack_ids": [],
+      "route": "loose"
+    }
+  ],
+  "platform": "native Linux x86-64 with allocated bytes from du; three interleaved runs per route",
+  "reproduce": "python3 scripts/adaptive-pack-forest-holdout.py BEFORE CANDIDATE RAVEL_GIT RAVEL_COMMIT QOI_GIT QOI_COMMIT",
+  "routing": "Prior ordinary clone rejected the multi-pack catalog. Candidate reused exactly the selected cover of two active compact packs and ignored the attached unrelated QOI history. A compatibility loose clone from the same candidate is the second baseline.",
+  "source_pack_ids": [
+    "6ab5a0a60a193d8264bc4ec2cd2ef6eeb0bb734d372c4340729e2557dbf42607",
+    "37f60f31abe2ca7e1739bf288f2efadc88a3e43c9153c61fa552e989c930a2e1"
+  ],
+  "unrelated_codec_git": "ffb2d2cb74a1de60819b21b939f7209aa53e91c1"
+}

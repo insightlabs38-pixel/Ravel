@@ -161,7 +161,7 @@ pub(crate) fn copy_and_publish_private_packed_inventory(
         tip,
         records,
         byte_budget,
-        reusable,
+        reusable.map(Into::into),
     )
 }
 
@@ -172,7 +172,7 @@ pub(crate) fn copy_and_publish_private_packed_inventory_with_pack(
     tip: ObjectId,
     records: &BTreeMap<ObjectId, Kind>,
     byte_budget: Option<u64>,
-    reusable: Option<crate::pack_catalog::ExactClonePack>,
+    reusable: Option<crate::pack_catalog::ExactClonePacks>,
 ) -> io::Result<PackedRestoreReceipt> {
     if records.is_empty() || records.len() > super::MAX_COUNT {
         return Err(invalid("packed clone object count exceeds bounds"));
@@ -235,8 +235,8 @@ pub(crate) fn copy_and_publish_private_packed_inventory_with_pack(
         )?;
     }
     let reused_blob_pack = reusable.is_some();
-    let attached = if let Some(pack) = reusable {
-        let installed = pack.install(into.pool().root())?;
+    let (attached, additional_packs) = if let Some(packs) = reusable {
+        let installed = packs.install(into.pool().root())?;
         for id in blobs() {
             charge_clone_bytes(
                 &mut actual_blobs,
@@ -257,7 +257,7 @@ pub(crate) fn copy_and_publish_private_packed_inventory_with_pack(
                 builder.push(&mut body, id, len)
             })?;
         }
-        builder.publish()?
+        (builder.publish()?, Vec::new())
     };
     if charge_expected && actual_blobs != reserved_blobs {
         return Err(invalid("packed clone Blob bytes changed after admission"));
@@ -278,7 +278,7 @@ pub(crate) fn copy_and_publish_private_packed_inventory_with_pack(
             payload_bytes: total,
         },
         pack: attached,
-        additional_packs: Vec::new(),
+        additional_packs,
         minimum_repository_schema,
         metadata_pack: metadata_pack.as_ref().map(|layout| layout.summary()),
         metadata_groups: metadata_pack

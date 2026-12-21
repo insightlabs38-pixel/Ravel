@@ -9,7 +9,7 @@ use serde::Serialize;
 use std::{
     collections::VecDeque,
     fs,
-    io::{self, Read, Seek, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -132,40 +132,44 @@ pub(crate) fn install(root: &Path, source: &Path) -> io::Result<Attachment> {
     publish_stage(&root, stage, expected, identity)
 }
 
-/// One committed compact pack whose index matches the whole selected Blob set.
+/// An exact committed compact pack. It is reopened one at a time on install:
+/// a source with many packs does not cost one live descriptor per pack.
 pub(crate) struct ExactClonePack {
-    input: fs::File,
+    path: PathBuf,
     identity: ObjectId,
     bytes: u64,
     entries: usize,
+}
+
+pub(crate) struct ExactClonePacks {
+    first: ExactClonePack,
+    rest: Vec<ExactClonePack>,
     pub(crate) decoded_bytes: Option<u64>,
 }
 
-/// Select a complete reusable pack, not a superset or an unlisted file.
-pub(crate) fn exact_clone_pack(
-    pool: &Path,
-    wanted: impl IntoIterator<Item = ObjectId>,
-    count: usize,
-) -> io::Result<Option<ExactClonePack>> {
-    exact_clone_pack_profile(pool, wanted, count, false)
+impl From<ExactClonePack> for ExactClonePacks {
+    fn from(first: ExactClonePack) -> Self {
+        Self {
+            first,
+            rest: Vec::new(),
+            decoded_bytes: None,
+        }
+    }
 }
 
-/// Select a pack only when its encoded size demonstrates a material
-/// reduction versus even the raw Blob bodies of a loose receiver.
-pub(crate) fn adaptive_clone_pack(
-    pool: &Path,
-    wanted: impl IntoIterator<Item = ObjectId>,
-    count: usize,
-) -> io::Result<Option<ExactClonePack>> {
-    exact_clone_pack_profile(pool, wanted, count, true)
+impl ExactClonePacks {
+    pub(crate) fn install(self, target_pool: &Path) -> io::Result<(Attachment, Vec<Attachment>)> {
+        let first = self.first.install(target_pool)?;
+        let mut rest = Vec::with_capacity(self.rest.len());
+        for pack in self.rest {
+            crate::bundle::restore_cut("packed-clone-between-reused-packs");
+            rest.push(pack.install(target_pool)?);
+        }
+        Ok((first, rest))
+    }
 }
 
-fn exact_clone_pack_profile(
-    pool: &Path,
-    wanted: impl IntoIterator<Item = ObjectId>,
-    count: usize,
-    adaptive: bool,
-) -> io::Result<Option<ExactClonePack>> {
+fn clone_catalog(pool: &Path) -> io::Result<Option<(PathBuf, Connection)>> {
     let Some(root) = directory(pool, false)? else {
         return Ok(None);
     };
@@ -177,10 +181,23 @@ fn exact_clone_pack_profile(
     }
     let db = database(&root, false)?;
     match version(&db)? {
-        0 => return Ok(None),
-        1 => (),
-        _ => return invalid("unknown packed Blob catalog version"),
+        0 => Ok(None),
+        1 => Ok(Some((root, db))),
+        _ => invalid("unknown packed Blob catalog version"),
     }
+}
+
+fn claim(root: &Path, row: &rusqlite::Row<'_>) -> rusqlite::Result<ExactClonePack> {
+    let identity = ObjectId(row.get::<_, [u8; 32]>(0)?);
+    Ok(ExactClonePack {
+        path: file(root, identity),
+        identity,
+        bytes: row.get(1)?,
+        entries: row.get(2)?,
+    })
+}
+
+fn first_pack(root: &Path, db: &Connection) -> io::Result<Option<(ExactClonePack, bool)>> {
     let mut query = db
         .prepare("SELECT identity,bytes,entries FROM packs ORDER BY seq LIMIT 2")
         .map_err(sql_error)?;
@@ -188,49 +205,168 @@ fn exact_clone_pack_profile(
     let Some(row) = rows.next().map_err(sql_error)? else {
         return Ok(None);
     };
-    let identity = ObjectId(row.get::<_, [u8; 32]>(0).map_err(sql_error)?);
-    let bytes: u64 = row.get(1).map_err(sql_error)?;
-    let entries: usize = row.get(2).map_err(sql_error)?;
-    if count != entries || rows.next().map_err(sql_error)?.is_some() {
+    let pack = claim(root, row).map_err(sql_error)?;
+    Ok(Some((pack, rows.next().map_err(sql_error)?.is_some())))
+}
+
+/// Select a complete reusable pack, not a superset or an unlisted file.
+pub(crate) fn exact_clone_pack(
+    pool: &Path,
+    wanted: impl IntoIterator<Item = ObjectId>,
+    count: usize,
+) -> io::Result<Option<ExactClonePack>> {
+    let Some((root, db)) = clone_catalog(pool)? else {
+        return Ok(None);
+    };
+    let Some((pack, false)) = first_pack(&root, &db)? else {
+        return Ok(None);
+    };
+    if pack.entries != count {
         return Ok(None);
     }
-    let mut input = open_pack_file(&file(&root, identity))?;
-    if physical_size(&input)? != bytes {
-        return invalid("reusable pack differs from the committed length");
-    }
-    let mut pack = BlobPack::open_inventory(input.try_clone()?)?;
-    if pack.len() != count {
-        return invalid("reusable pack differs from the committed count");
-    }
-    if pack.encoding() != PackEncoding::Compact || !pack.matches_ids(wanted) {
+    let index = pack.inventory()?;
+    Ok((index.encoding() == PackEncoding::Compact && index.matches_ids(wanted)).then_some(pack))
+}
+
+/// Reuse only a disjoint cover of complete compact packs. Discover each
+/// candidate from one selected Blob's primary locator instead of opening or
+/// enumerating the other packs in a shared bank.
+pub(crate) fn adaptive_clone_packs(
+    pool: &Path,
+    wanted: impl IntoIterator<Item = ObjectId>,
+    count: usize,
+) -> io::Result<Option<ExactClonePacks>> {
+    let Some((root, mut db)) = clone_catalog(pool)? else {
         return Ok(None);
-    }
-    let decoded_bytes = if adaptive {
-        let decoded = pack.decoded_bytes()?;
-        // Ignore filesystem block overhead and metadata savings. This
-        // requires a 20% win and at least 4 MiB even on the Blob payload.
-        if decoded.saturating_sub(bytes) < (4 << 20) || bytes > decoded - decoded.div_ceil(5) {
+    };
+    let tx = db.transaction().map_err(sql_error)?;
+    let Some((first, many)) = first_pack(&root, &tx)? else {
+        return Ok(None);
+    };
+    if !many {
+        if first.entries != count {
             return Ok(None);
         }
-        Some(decoded)
+        let mut index = first.inventory()?;
+        if index.encoding() != PackEncoding::Compact || !index.matches_ids(wanted) {
+            return Ok(None);
+        }
+        let decoded = index.decoded_bytes()?;
+        return Ok(
+            material_packed_gain(decoded, first.bytes).then_some(ExactClonePacks {
+                first,
+                rest: Vec::new(),
+                decoded_bytes: Some(decoded),
+            }),
+        );
+    }
+
+    let mut remaining: std::collections::BTreeSet<_> = wanted.into_iter().collect();
+    if remaining.len() != count {
+        return invalid("adaptive clone Blob inventory is not distinct");
+    }
+    let (locator, primary) = if relayout::has_routes(&tx)? {
+        (
+            "SELECT p.identity,p.bytes,p.entries,p.seq FROM packed_blobs b
+             LEFT JOIN packed_routes r USING(blob)
+             JOIN packs p ON p.seq=COALESCE(r.pack,b.pack) WHERE b.blob=?1",
+            "SELECT COALESCE(r.pack,b.pack) FROM packed_blobs b
+             LEFT JOIN packed_routes r USING(blob) WHERE b.blob=?1",
+        )
     } else {
-        None
+        (
+            "SELECT p.identity,p.bytes,p.entries,p.seq FROM packed_blobs b
+             JOIN packs p ON p.seq=b.pack WHERE b.blob=?1",
+            "SELECT pack FROM packed_blobs WHERE blob=?1",
+        )
     };
-    input.rewind()?;
-    Ok(Some(ExactClonePack {
-        input,
-        identity,
-        bytes,
-        entries,
-        decoded_bytes,
+    let mut locate = tx.prepare(locator).map_err(sql_error)?;
+    let mut owner = tx.prepare(primary).map_err(sql_error)?;
+    let mut packs = Vec::new();
+    let mut decoded = 0u64;
+    let mut encoded = 0u64;
+    while let Some(&pivot) = remaining.first() {
+        let Some((pack, sequence)) = locate
+            .query_row([&pivot.0[..]], |row| {
+                Ok((claim(&root, row)?, row.get::<_, i64>(3)?))
+            })
+            .optional()
+            .map_err(sql_error)?
+        else {
+            return Ok(None);
+        };
+        if pack.entries > remaining.len() {
+            return Ok(None);
+        }
+        let mut index = pack.inventory()?;
+        if index.encoding() != PackEncoding::Compact {
+            return Ok(None);
+        }
+        for (id, _) in index.indexed_spans() {
+            if !remaining.remove(&id)
+                || owner
+                    .query_row([&id.0[..]], |row| row.get::<_, i64>(0))
+                    .optional()
+                    .map_err(sql_error)?
+                    != Some(sequence)
+            {
+                // This pack contains unselected or overlapping records, or
+                // one selected record ordinarily resolves to a different pack.
+                return Ok(None);
+            }
+        }
+        if remaining.contains(&pivot) {
+            return invalid("adaptive clone locator does not name its indexed Blob");
+        }
+        decoded = decoded
+            .checked_add(index.decoded_bytes()?)
+            .ok_or_else(|| io::Error::other("adaptive clone decoded bytes overflow"))?;
+        encoded = encoded
+            .checked_add(pack.bytes)
+            .ok_or_else(|| io::Error::other("adaptive clone encoded bytes overflow"))?;
+        packs.push(pack);
+    }
+    if !material_packed_gain(decoded, encoded) {
+        return Ok(None);
+    }
+    let mut packs = packs.into_iter();
+    let first = packs
+        .next()
+        .ok_or_else(|| io::Error::other("adaptive clone lost its pack cover"))?;
+    Ok(Some(ExactClonePacks {
+        first,
+        rest: packs.collect(),
+        decoded_bytes: Some(decoded),
     }))
 }
 
+fn material_packed_gain(decoded: u64, encoded: u64) -> bool {
+    // Ignore filesystem block overhead and metadata savings. Require both a
+    // 20% win and at least 4 MiB against the loose receiver's raw Blob bodies.
+    decoded.saturating_sub(encoded) >= (4 << 20) && encoded <= decoded - decoded.div_ceil(5)
+}
+
 impl ExactClonePack {
-    pub(crate) fn install(mut self, target_pool: &Path) -> io::Result<Attachment> {
+    fn inventory(&self) -> io::Result<BlobPack> {
+        let input = open_pack_file(&self.path)?;
+        if physical_size(&input)? != self.bytes {
+            return invalid("reusable pack differs from the committed length");
+        }
+        let pack = BlobPack::open_inventory(input)?;
+        if pack.len() != self.entries {
+            return invalid("reusable pack differs from the committed count");
+        }
+        Ok(pack)
+    }
+
+    pub(crate) fn install(self, target_pool: &Path) -> io::Result<Attachment> {
+        let mut input = open_pack_file(&self.path)?;
+        if physical_size(&input)? != self.bytes {
+            return invalid("reusable pack differs from the committed length");
+        }
         let root = writable_directory(target_pool)?;
         let (_lease, mut stage) = staging::writer(&root)?;
-        let identity = hash_physical(&mut self.input, self.bytes, &mut stage)?;
+        let identity = hash_physical(&mut input, self.bytes, &mut stage)?;
         if self.identity != identity {
             return invalid("reusable pack differs from its committed physical identity");
         }

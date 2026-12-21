@@ -369,7 +369,7 @@ impl LocalRemote {
         self.clone_with(branch, expected, into, budget, || {}, || {})
     }
 
-    /// Choose packed only if one exact source pack materially beats its
+    /// Choose packed only if an exact cover of complete source packs materially beats the
     /// raw logical Blob bodies and no selected Blob prefers a loose record.
     /// Either receiver publishes the same independently verified closure.
     pub fn clone_adaptively(
@@ -408,7 +408,7 @@ impl LocalRemote {
                 .map(|(&id, _)| id)
         };
         if let Some(pack) =
-            crate::pack_catalog::adaptive_clone_pack(pool.root(), blobs(), blobs().count())?
+            crate::pack_catalog::adaptive_clone_packs(pool.root(), blobs(), blobs().count())?
         {
             let mut prefers_loose = false;
             for id in blobs() {
@@ -476,7 +476,7 @@ impl LocalRemote {
         tip: ObjectId,
         into: &Path,
         options: PackedCloneOptions,
-        reuse: Option<(CloneInventory, crate::pack_catalog::ExactClonePack)>,
+        reuse: Option<(CloneInventory, crate::pack_catalog::ExactClonePacks)>,
     ) -> io::Result<bundle::PackedRestoreReceipt> {
         match fs::symlink_metadata(into) {
             Ok(_) => {
@@ -1108,6 +1108,182 @@ mod transfer_interruption_tests {
         );
     }
 
+    #[test]
+    fn adaptive_clone_covers_several_exact_primary_packs_without_looking_at_other_packs() {
+        use crate::blob_pack::{BlobPack, PackEncoding};
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path();
+        let source = root.join("source");
+        let seeded = root.join("seeded");
+        fs::create_dir(&source).unwrap();
+        let repo = Repository::initialize(&source).unwrap();
+        let body = vec![b'q'; 8 << 20];
+        let first = commit(&repo, "earlier", &body);
+        let extension = vec![b'w'; 8 << 20];
+        let next = commit(&repo, "extension", &extension);
+        let main: BranchName = "main".parse().unwrap();
+        let seed = LocalRemote::initialize_seeded(&seeded, &repo, first, None).unwrap();
+        let remote = LocalRemote::open(&seeded).unwrap();
+
+        let attach = |name, records: Vec<ObjectId>| {
+            let file = root.join(name);
+            BlobPack::write_encoded(repo.pool(), records, &file, PackEncoding::Compact).unwrap();
+            crate::pack_catalog::install(remote.store.pool().root(), &file).unwrap()
+        };
+        let same_input = repo
+            .pool()
+            .put_blob(body.as_slice(), body.len() as u64)
+            .unwrap();
+        let needed = repo
+            .pool()
+            .put_blob(extension.as_slice(), extension.len() as u64)
+            .unwrap();
+        let other = repo
+            .pool()
+            .put_blob(&b"unselected companion"[..], 20)
+            .unwrap();
+        let unrelated = attach("unrelated.rvp", vec![same_input, other]);
+        assert_eq!(unrelated.newly_registered, 1);
+        let second = attach("extension.rvp", vec![needed]);
+        assert_eq!(second.newly_registered, 1);
+        remote
+            .push(&repo, &Revision::Commit(next), &main, Some(first))
+            .unwrap();
+        let forget_fixture_duplicate = |id: ObjectId| {
+            let text = id.to_string();
+            fs::remove_file(
+                seeded
+                    .join("data/.ravel/pool/objects")
+                    .join(&text[..2])
+                    .join(&text[2..]),
+            )
+            .unwrap();
+            remote.store.verify(true).unwrap();
+        };
+        forget_fixture_duplicate(needed);
+        assert!(!remote.store.pool().contains_loose_record(needed).unwrap());
+
+        let cut_target = root.join("interrupted");
+        let cut = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "local_remote::transfer_interruption_tests::packed_clone_cut_child",
+            ])
+            .env("RAVEL_LOCAL_PACKED_CLONE_REMOTE", &seeded)
+            .env("RAVEL_LOCAL_PACKED_CLONE_TARGET", &cut_target)
+            .env("RAVEL_LOCAL_PACKED_CLONE_ADAPTIVE", "1")
+            .env("RAVEL_TEST_BUNDLE_CUT", "packed-clone-between-reused-packs")
+            .output()
+            .unwrap();
+        assert_eq!(cut.status.code(), Some(81), "{cut:?}");
+        assert!(!cut_target.exists());
+        assert_eq!(remote.branches().unwrap(), vec![(main.clone(), next)]);
+
+        let output = root.join("independent");
+        let LocalCloneOutcome::Packed(result) = remote
+            .clone_adaptively(&main, Some(next), &output, None)
+            .unwrap()
+        else {
+            panic!("the two complete, primary-route packs did not qualify");
+        };
+        assert!(result.reused_blob_pack);
+        let packs = std::iter::once(&result.pack)
+            .chain(&result.additional_packs)
+            .map(|p| p.pack.as_str())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(
+            packs,
+            [seed.pack.pack.as_str(), second.pack.as_str()]
+                .into_iter()
+                .collect()
+        );
+        let receiver = Repository::open(&output).unwrap();
+        assert!(receiver.pool().blob_length(other).is_err());
+        assert_eq!(receiver.read_branch(&main).unwrap(), Some(next));
+        assert_eq!(fs::read(output.join("earlier")).unwrap(), body);
+        assert_eq!(fs::read(output.join("extension")).unwrap(), extension);
+        receiver.verify(true).unwrap();
+
+        let refused = root.join("one-byte-short");
+        assert!(
+            remote
+                .clone_adaptively(
+                    &main,
+                    Some(next),
+                    &refused,
+                    Some(result.bundle.payload_bytes - 1)
+                )
+                .is_err()
+        );
+        assert!(!refused.exists());
+
+        // The earlier valid pack becomes an exact one-pack cover again;
+        // unrelated positive catalog entries must not veto it.
+        let old_ref: BranchName = "old".parse().unwrap();
+        remote
+            .store
+            .compare_and_set_branch(&old_ref, None, first)
+            .unwrap();
+        let LocalCloneOutcome::Packed(old) = remote
+            .clone_adaptively(&old_ref, Some(first), &root.join("old-clone"), None)
+            .unwrap()
+        else {
+            panic!("an unrelated registered pack vetoed an exact cover");
+        };
+        assert_eq!(old.pack.pack, seed.pack.pack);
+        assert!(old.additional_packs.is_empty());
+
+        // When the ordinary first route has an unselected body, a later
+        // physically exact pack cannot override the ordinary semantics.
+        let superseded = repo.pool().put_blob(&b"has earlier owner"[..], 17).unwrap();
+        let superset = attach("larger.rvp", vec![superseded, other]);
+        assert_eq!(superset.newly_registered, 1);
+        let shadow = attach("shadow.rvp", vec![superseded]);
+        assert_eq!(shadow.newly_registered, 0);
+        let third = commit(&repo, "third", b"has earlier owner");
+        remote
+            .push(&repo, &Revision::Commit(third), &main, Some(next))
+            .unwrap();
+        forget_fixture_duplicate(superseded);
+        let fallback = root.join("cover-not-exact");
+        assert!(matches!(
+            remote
+                .clone_adaptively(&main, Some(third), &fallback, None)
+                .unwrap(),
+            LocalCloneOutcome::Loose(_)
+        ));
+        assert_eq!(
+            fs::read(fallback.join("third")).unwrap(),
+            b"has earlier owner"
+        );
+        let replacement = remote
+            .store
+            .pool()
+            .repack_blobs(
+                &[
+                    seed.pack.pack.parse().unwrap(),
+                    second.pack.parse().unwrap(),
+                ],
+                PackEncoding::Compact,
+            )
+            .unwrap()
+            .target
+            .unwrap();
+        let replaced_ref: BranchName = "repacked".parse().unwrap();
+        remote
+            .store
+            .compare_and_set_branch(&replaced_ref, None, next)
+            .unwrap();
+        let LocalCloneOutcome::Packed(repacked) = remote
+            .clone_adaptively(&replaced_ref, Some(next), &root.join("replacement"), None)
+            .unwrap()
+        else {
+            panic!("the exact active replacement pack was not reused");
+        };
+        assert_eq!(repacked.pack.pack, replacement);
+        assert!(repacked.additional_packs.is_empty());
+    }
+
     fn commit(repo: &Repository, file: &str, data: &[u8]) -> ObjectId {
         fs::write(repo.info().root.join(file), data).unwrap();
         repo.stage_files(vec![file.parse().unwrap()]).unwrap();
@@ -1245,6 +1421,13 @@ mod transfer_interruption_tests {
             return;
         };
         let target = std::env::var_os("RAVEL_LOCAL_PACKED_CLONE_TARGET").unwrap();
+        if std::env::var_os("RAVEL_LOCAL_PACKED_CLONE_ADAPTIVE").is_some() {
+            LocalRemote::open(Path::new(&source))
+                .unwrap()
+                .clone_adaptively(&"main".parse().unwrap(), None, Path::new(&target), None)
+                .unwrap();
+            panic!("adaptive clone did not reach the requested private cut");
+        }
         let reuse_blob_pack = std::env::var_os("RAVEL_LOCAL_PACKED_CLONE_REUSE").is_some();
         LocalRemote::open(Path::new(&source))
             .unwrap()
