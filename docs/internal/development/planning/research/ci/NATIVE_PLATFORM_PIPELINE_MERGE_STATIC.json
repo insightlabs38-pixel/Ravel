@@ -1,0 +1,15 @@
+{
+  "artifact": "ae5b6ed64b6db43e6ff703359d7ee70ea5a225dd3c6dd06d74d450b115ecc48a",
+  "base": "a32890232a06305b0dd5634233c59a240b823fca600d8dc56f714d5a0ad9316b",
+  "both_argument_vectors_preserved": true,
+  "exact_output_sha256": "589e0d09bbb1a6218bca203d36be44127791dc8adb6765ce2980a5bcb58d97a5",
+  "linux_edit": "8b23664c34b98bfbef01a854cdc1de52313eb36fce4e688a85e8dd52decf16be",
+  "merged": "f7c6e09102d6fc9d0a59f0a8e47fccdca3b26e6128d069e6d70de756e85df137",
+  "pipeline": "a4f6aa9e84269cec3614390d3fff682d43326557eeded0e88685d1706292bd70",
+  "pipeline_source": "examples/static/pipeline.toml",
+  "run_os": "linux",
+  "text_conflict_resolved_from_exact_commits": true,
+  "windows_edit": "f45e44050583473e1887f44069c296bd560cfd24a053171a685ba104512b18a9",
+  "reproduce": "python3 scripts/native-platform-merge-holdout.py RAVEL",
+  "qualification_scope": "native Linux Pipeline artifact plus qualified Windows-host cross compilation; no Windows execution claimed for this fixture"
+}

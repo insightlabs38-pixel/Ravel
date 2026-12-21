@@ -157,6 +157,20 @@ fn combine(base: &Pipeline, ours: &Pipeline, theirs: &Pipeline) -> Combination {
                         selected.push(task);
                     }
                 }
+                (Some(x), Some(y), Some(z))
+                    if same_task_shape(x, y)
+                        && same_task_shape(x, z)
+                        && x.environment == y.environment
+                        && x.environment == z.environment =>
+                {
+                    let mark = conflicts.len();
+                    let overrides = merge_platform_commands(key, x, y, z, &mut conflicts);
+                    if conflicts.len() == mark {
+                        let mut task = x.clone();
+                        task.argv_by_platform = overrides;
+                        selected.push(task);
+                    }
+                }
                 _ => conflicts.push(conflict(
                     format!("task.{key}"),
                     if x.is_none() {
@@ -201,13 +215,18 @@ fn combine(base: &Pipeline, ours: &Pipeline, theirs: &Pipeline) -> Combination {
     }
 }
 
-// Keep command, provider, inputs, cache policy and any future task
-// attribute atomic. Only literal env values get independent key alignment.
 fn same_execution(base: &Task, side: &Task) -> bool {
+    same_task_shape(base, side) && base.argv_by_platform == side.argv_by_platform
+}
+
+// Keep the fallback command, provider, inputs, cache policy and any future
+// task attribute atomic. Independent environment merges may not change
+// commands; independent platform-command merges may not change environment.
+fn same_task_shape(base: &Task, side: &Task) -> bool {
     let Task {
         name,
         argv,
-        argv_by_platform,
+        argv_by_platform: _,
         needs,
         directory,
         timeout_seconds,
@@ -221,7 +240,6 @@ fn same_execution(base: &Task, side: &Task) -> bool {
     } = base;
     name == &side.name
         && argv == &side.argv
-        && argv_by_platform == &side.argv_by_platform
         && needs == &side.needs
         && directory == &side.directory
         && *timeout_seconds == side.timeout_seconds
@@ -275,6 +293,33 @@ fn merge_environment(
     merged
 }
 
+fn merge_platform_commands(
+    task: &str,
+    base: &Task,
+    ours: &Task,
+    theirs: &Task,
+    conflicts: &mut Vec<PipelineMergeConflict>,
+) -> BTreeMap<String, Vec<String>> {
+    let mut merged = BTreeMap::new();
+    for host in ["linux", "macos", "windows"] {
+        match choose(
+            base.argv_by_platform.get(host),
+            ours.argv_by_platform.get(host),
+            theirs.argv_by_platform.get(host),
+        ) {
+            Ok(Some(argv)) => {
+                merged.insert(host.to_owned(), argv.clone());
+            }
+            Ok(None) => (),
+            Err(()) => conflicts.push(conflict(
+                format!("task.{task}.argv_by_platform.{host}"),
+                "overlapping_platform_command",
+            )),
+        }
+    }
+    merged
+}
+
 fn tasks(input: &[Task]) -> BTreeMap<&str, &Task> {
     input
         .iter()
@@ -297,6 +342,77 @@ mod tests {
             "schema=1\nname='build'\n[[tasks]]\nname='compile'\nargv=['{command}']\n[tasks.environment]\n{env}"
         ))
         .unwrap()
+    }
+
+    fn portable(fallback: &str, variants: &str, env: &str) -> Pipeline {
+        Pipeline::parse(&format!(
+            "schema=1\nname='build'\n[[tasks]]\nname='compile'\nargv=['{fallback}']\n[tasks.argv_by_platform]\n{variants}\n[tasks.environment]\n{env}"
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn disjoint_native_platform_edits_merge_as_whole_argument_vectors() {
+        let linux = "linux=['linux-program','old']\n";
+        let before = portable("base", linux, "HOME_CODE='default'");
+        let ours = portable(
+            "base",
+            "linux=['linux-program','new']\n",
+            "HOME_CODE='default'",
+        );
+        let theirs = portable(
+            "base",
+            &format!("{linux}windows=['windows-program','unchanged space']"),
+            "HOME_CODE='default'",
+        );
+        let wanted = portable(
+            "base",
+            "linux=['linux-program','new']\nwindows=['windows-program','unchanged space']",
+            "HOME_CODE='default'",
+        );
+        for combos in [(&ours, &theirs), (&theirs, &ours)] {
+            let (plan, conflicts) = combine(&before, combos.0, combos.1);
+            assert!(conflicts.is_empty());
+            let (id, text) = plan.unwrap();
+            assert_eq!(id, wanted.identity().unwrap());
+            let actual = Pipeline::parse(&text).unwrap();
+            assert_eq!(
+                actual.tasks[0].native_argv("linux"),
+                ["linux-program", "new"]
+            );
+            assert_eq!(
+                actual.tasks[0].native_argv("windows"),
+                ["windows-program", "unchanged space"]
+            );
+            assert_eq!(actual.tasks[0].native_argv("macos"), ["base"]);
+        }
+        let remove = portable("base", "", "HOME_CODE='default'");
+        let (plan, conflicts) = combine(&before, &remove, &theirs);
+        assert!(conflicts.is_empty());
+        assert_eq!(
+            Pipeline::parse(&plan.unwrap().1).unwrap().tasks[0].native_argv("linux"),
+            ["base"]
+        );
+    }
+
+    #[test]
+    fn never_splices_same_host_argv_or_combines_command_and_environment_edits() {
+        let before = portable("base", "linux=['old','arg']", "FLAG='old'");
+        let ours = portable("base", "linux=['new','arg']", "FLAG='old'");
+        let theirs = portable("base", "linux=['old','other-arg']", "FLAG='old'");
+        let (plan, conflicts) = combine(&before, &ours, &theirs);
+        assert!(plan.is_none());
+        assert_eq!(conflicts[0].reason, "overlapping_platform_command");
+        assert_eq!(conflicts[0].subject, "task.compile.argv_by_platform.linux");
+        assert!(conflicts[0].detail.is_none());
+
+        let environment = portable("base", "linux=['old','arg']", "FLAG='changed'");
+        let replacement = portable("other-base", "linux=['old','arg']", "FLAG='old'");
+        for editorial in [&environment, &replacement] {
+            let (plan, conflicts) = combine(&before, &ours, editorial);
+            assert!(plan.is_none());
+            assert_eq!(conflicts[0].reason, "overlapping_task");
+        }
     }
 
     #[test]
