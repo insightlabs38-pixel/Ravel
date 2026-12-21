@@ -1,0 +1,104 @@
+{
+  "verified": [
+    {
+      "algorithm": "sha1",
+      "base_bundle_receipts": [
+        {
+          "packed_objects": 14030,
+          "prerequisites": [],
+          "stored_bytes": 5957129
+        },
+        {
+          "packed_objects": 129,
+          "prerequisites": [
+            "8bc7a7a6b56038a9d58b15febdf3d8ac6b6f15da"
+          ],
+          "stored_bytes": 36563
+        }
+      ],
+      "bundle_and_provisioner_offline": true,
+      "bundle_bytes": 30645,
+      "bundle_version": 2,
+      "exact_ancestry_digest_sha256": "0ca87902df391e43a2e07f458b65d625e3d11478a98612992794ee10653389ce",
+      "git_commits": 2381,
+      "git_tip": "3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f",
+      "incremental_tip_prerequisites": [
+        "5302ffaeb2d8b582603f5c88bf352d4c631cf684"
+      ],
+      "native_verification": {
+        "schema": 1,
+        "verification": {
+          "active_branch": "main",
+          "branches": 1,
+          "change_revisions": 0,
+          "deep": true,
+          "objects": {
+            "blobs": 5207,
+            "commits": 2381,
+            "tags": 0,
+            "trees": 6674
+          },
+          "pending_merge": null,
+          "pending_worktree": null,
+          "project_pins": 0,
+          "retained_roots": 0,
+          "staged": 0,
+          "tags": 0
+        }
+      },
+      "packed_objects": 103,
+      "strict_git_fsck": true
+    },
+    {
+      "algorithm": "sha256",
+      "base_bundle_receipts": [
+        {
+          "packed_objects": 13079,
+          "prerequisites": [],
+          "stored_bytes": 5129943
+        },
+        {
+          "packed_objects": 350,
+          "prerequisites": [
+            "2084393175f436b57acdd97e246f84f27a02a5e3e027a8122911bd64815f17a0"
+          ],
+          "stored_bytes": 176259
+        }
+      ],
+      "bundle_and_provisioner_offline": true,
+      "bundle_bytes": 96600,
+      "bundle_version": 3,
+      "exact_ancestry_digest_sha256": "62ef9c75de11b18fbcf718d582511ddffc000e72594b6d74fbc30f80b278c231",
+      "git_commits": 936,
+      "git_tip": "ac9c84d6975f1306846bb52246dc8134fc59d760d06c2633593607941ca87554",
+      "incremental_tip_prerequisites": [
+        "a803188651e5d1010ccd11c0874f28e7f51be9460a1067469de860e314f424cd"
+      ],
+      "native_verification": {
+        "schema": 1,
+        "verification": {
+          "active_branch": "main",
+          "branches": 1,
+          "change_revisions": 0,
+          "deep": true,
+          "objects": {
+            "blobs": 6232,
+            "commits": 936,
+            "tags": 0,
+            "trees": 6467
+          },
+          "pending_merge": null,
+          "pending_worktree": null,
+          "project_pins": 0,
+          "retained_roots": 0,
+          "staged": 0,
+          "tags": 0
+        }
+      },
+      "packed_objects": 206,
+      "strict_git_fsck": true
+    }
+  ],
+  "experiment": "offline adoption from complete and two incremental bundles, with original provisioner unavailable",
+  "reproduce": "python3 scripts/git-bundle-real-holdout.py RAVEL RIPGREP_GIT RIPGREP_COMMIT RAVEL_GIT RAVEL_COMMIT --incremental"
+}

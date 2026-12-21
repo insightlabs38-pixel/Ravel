@@ -683,13 +683,16 @@ struct ImportGitBundleArgs {
     source: PathBuf,
     #[arg(long)]
     into: PathBuf,
-    /// Branch advertised by the independently received complete Git bundle.
+    /// Branch advertised by the independently received Git bundle.
     #[arg(long)]
     branch: ravel::refs::BranchName,
     /// Full independently expected Git Commit for this branch.
     #[arg(long)]
     expect_git: String,
-    /// Limit stored bytes copied into private temporary storage (default: 512 MiB).
+    /// Earlier local bundle providing prerequisites; repeat in oldest-first order.
+    #[arg(long = "base-bundle")]
+    base_bundles: Vec<PathBuf>,
+    /// Limit combined stored bytes of final and base bundles (default: 512 MiB).
     #[arg(long)]
     bundle_byte_budget: Option<u64>,
     /// Independently bound pack records and native graph verification.
@@ -710,7 +713,7 @@ enum GitCommand {
 
     /// Import complete local SHA-1 or SHA-256 history into a new native repository.
     Import(GitImportArgs),
-    /// Adopt an exact branch from a complete local Git bundle, without fetching.
+    /// Adopt an exact branch from complete or incremental local Git bundles, without fetching.
     ImportBundle(ImportGitBundleArgs),
     /// Write a JSON manifest of explicitly selected local Git branch and tag object IDs.
     CaptureRefSet {
@@ -2371,8 +2374,10 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
             }
         }
         GitCommand::ImportBundle(args) => {
-            let proof = git_exchange::import_local_bundle(
+            let bases: Vec<_> = args.base_bundles.iter().map(PathBuf::as_path).collect();
+            let proof = git_exchange::import_local_bundle_chain(
                 &args.source,
+                &bases,
                 &args.branch,
                 &args.expect_git,
                 &args.into,
