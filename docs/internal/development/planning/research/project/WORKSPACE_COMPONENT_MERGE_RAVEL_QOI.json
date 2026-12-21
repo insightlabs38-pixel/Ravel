@@ -1,0 +1,23 @@
+{
+  "evidence": {
+    "base_snapshot": "75af41bb8e320efa739a8be146e2d8dfb87f7f6321213023d48145b39792ba16",
+    "codec_git": "ffb2d2cb74a1de60819b21b939f7209aa53e91c1",
+    "engine_commit": "808482ea2b7df54ac1785d8b790677278d3db64e6364695966330d3b39116ac4",
+    "engine_git": "4f3229a684bb37d8e3199dda6edb552123de33da720477d13dad545b56852e1c",
+    "engine_parents": [
+      "f5cdd6bc7dac1c0641025832157b6995217970c0ee369c8e551dc7baee20d8e8",
+      "f47c2fc0a10aee606a863d9b8aef725c34d2a43160e93f64f95010c2ce2fca07"
+    ],
+    "exact_materialization_and_deep_verification": true,
+    "final_snapshot": "0a689d8f510e00819c8fd6c2fe215f8f0000ec8c687b39a6d8f28dcd6c30fc86",
+    "refs_and_dirty_checkout_bytes_before_publication_unchanged": true,
+    "strict_default_refused": true,
+    "unchanged_published_codec": "6800da3c9d2bdb41b3e3b67d7a1812df4f6923c040cd0526d81691948b15df31",
+    "unresolved_path_refused": true,
+    "upstream_snapshot": "0c3be7e54af671fcf9359c59af6c10b8d99c79dbf57600c21eea511f34a16060"
+  },
+  "experiment": "detached reconciliation of independently edited pins in writable Project Workspaces",
+  "platform": "native Linux x86-64",
+  "reproduce": "python3 scripts/project-workspace-component-merge-holdout.py RAVEL RAVEL_GIT RAVEL_COMMIT QOI_GIT QOI_COMMIT",
+  "scope": "Retained native Commit ancestry on both sides and required an exact older Workspace base. Scoped engine merge kept the newer published codec pin when the local codec path conflicted. No component branches or working files changed; publication remained a separate prepared Snapshot operation."
+}

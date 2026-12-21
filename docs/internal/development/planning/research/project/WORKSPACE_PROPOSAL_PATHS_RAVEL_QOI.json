@@ -2,7 +2,7 @@
   "experiment": "exact mounted path evidence for read-only Workspace proposal planning",
   "method": "Observe committed base and head Tree metadata; do not open unselected checkout, read file bodies, write owner objects or record a proposal.",
   "platform": "native Linux x86-64",
-  "reproduce": "python3 scripts/project-workspace-reconcile-holdout.py RAVEL RAVEL_GIT RAVEL_COMMIT QOI_GIT QOI_COMMIT --preview-plan --plan-paths [--scoped-conflict]",
+  "reproduce": "python3 scripts/project-workspace-reconcile-holdout.py RAVEL RAVEL_GIT RAVEL_COMMIT QOI_GIT QOI_COMMIT --preview-plan [--scoped-conflict]",
   "results": {
     "partial": {
       "base_snapshot": "b9d49eeb0c9dec347a1e625829b18e11eb3fc85c4f04ec7ab8775c1c661cb8a8",

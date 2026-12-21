@@ -358,6 +358,16 @@ mod provision {
         proof: WorkspaceProposalPlan,
         manifest: ObjectId,
         edits: Vec<(String, Repository, Pin, ObjectId)>,
+        competing: Vec<CompetingComponent>,
+    }
+
+    struct CompetingComponent {
+        name: String,
+        mount: String,
+        checkout: Repository,
+        base: Pin,
+        published: ObjectId,
+        candidate: ObjectId,
     }
 
     impl Project {
@@ -461,6 +471,35 @@ mod provision {
             workspace_base: ObjectId,
             scope: WorkspaceProposalScope<'_>,
         ) -> io::Result<crate::snapshots::SnapshotIntent> {
+            self.propose_workspace_scoped_with_merge(
+                name,
+                reference,
+                expected,
+                workspace_base,
+                scope,
+                None,
+            )
+        }
+
+        /// Explicitly permit native merges of diverged selected component heads.
+        /// These merges update no component branch or worktree. An error can
+        /// leave verified, unreferenced objects, but never a partial proposal.
+        pub fn propose_workspace_scoped_with_merge(
+            &self,
+            name: &str,
+            reference: &BranchName,
+            expected: ObjectId,
+            workspace_base: ObjectId,
+            scope: WorkspaceProposalScope<'_>,
+            merge_author: Option<crate::format::Identity>,
+        ) -> io::Result<crate::snapshots::SnapshotIntent> {
+            if merge_author.as_ref().is_some_and(|author| {
+                workspace_base == expected || author.name.is_empty() || author.email.is_empty()
+            }) {
+                return Err(invalid(
+                    "component merge requires an older workspace base and author identity",
+                ));
+            }
             let view = self.workspace(Some(name))?;
             let _lock = owner_lock(self, view.id)?;
             let plan = self.observe_workspace_proposal(
@@ -471,7 +510,7 @@ mod provision {
                 scope,
                 false,
             )?;
-            if plan.proof.conflicts != 0 {
+            if plan.proof.conflicts != 0 && merge_author.is_none() {
                 let colliding = plan
                     .proof
                     .components
@@ -497,26 +536,63 @@ mod provision {
                     ),
                 ));
             }
-            if plan.edits.is_empty() {
+            let local = bindings(&self.connection()?)?;
+            let mut overrides = BTreeMap::new();
+            // Keep any guarded-pool read leases alive until the Snapshot
+            // preparation installs the corresponding durable retention roots.
+            let mut owner_pools = Vec::new();
+            if let Some(author) = merge_author {
+                for item in plan.competing {
+                    let owner =
+                        bound_repository(&local, item.base.component, item.base.repository)?;
+                    let result = (|| {
+                        owner.verify_commit_closure(item.published)?;
+                        if owner.commit_merge_bases(item.base.commit, item.published)?
+                            != [item.base.commit]
+                        {
+                            return Err(conflict("published component is not a descendant of the workspace component base"));
+                        }
+                        bundle::copy_local_objects(
+                            &item.checkout,
+                            &owner,
+                            item.candidate,
+                            Some(item.base.commit),
+                        )?;
+                        owner.merge_workspace_heads(item.published, item.candidate, author.clone())
+                    })()
+                    .map_err(|error: io::Error| {
+                        io::Error::new(
+                            error.kind(),
+                            format!("cannot merge component {} at {}: {error}", item.name, item.mount),
+                        )
+                    })?;
+                    if result != item.published {
+                        overrides.insert(item.name, crate::selector::Revision::Commit(result));
+                        owner_pools.push(owner);
+                    }
+                }
+            }
+            if plan.edits.is_empty() && overrides.is_empty() {
                 return Err(conflict(
                     "workspace has no committed component changes to propose",
                 ));
             }
-            let local = bindings(&self.connection()?)?;
-            let mut overrides = BTreeMap::new();
             for (name, checkout, pin, commit) in plan.edits {
                 let owner = bound_repository(&local, pin.component, pin.repository)?;
                 bundle::copy_local_objects(&checkout, &owner, commit, Some(pin.commit))?;
                 overrides.insert(name, crate::selector::Revision::Commit(commit));
+                owner_pools.push(owner);
             }
-            self.prepare_snapshot_from_writable_workspace(
+            let intent = self.prepare_snapshot_from_writable_workspace(
                 reference,
                 expected,
                 &overrides,
                 view.id,
                 plan.manifest,
                 workspace_base,
-            )
+            );
+            drop(owner_pools);
+            intent
         }
 
         /// Inspect the same scoped heads as proposal preparation without
@@ -655,6 +731,7 @@ mod provision {
                 .map(|pin| (pin.component, pin))
                 .collect();
             let mut edits = Vec::new();
+            let mut competing = Vec::new();
             let mut rows = Vec::new();
             let mut conflicts = 0;
             let mut tree_budget = 2_000_000usize;
@@ -727,6 +804,14 @@ mod provision {
                     } else if revision.id == incoming.commit {
                         AlreadyPublished
                     } else if workspace_base != expected && incoming.commit != pin.commit {
+                        competing.push(CompetingComponent {
+                            name: component.name.clone(),
+                            mount: component.mount.clone(),
+                            checkout,
+                            base: *pin,
+                            published: incoming.commit,
+                            candidate: revision.id,
+                        });
                         conflicts += 1;
                         Conflict
                     } else {
@@ -765,6 +850,7 @@ mod provision {
                 proof,
                 manifest: manifest.id,
                 edits,
+                competing,
             })
         }
 
@@ -1831,6 +1917,159 @@ mod tests {
         assert_eq!(
             fs::read(selected.join("dependencies/lib/file")).unwrap(),
             b"pinned library"
+        );
+    }
+
+    #[test]
+    fn detached_workspace_merge_keeps_both_exact_parents_and_excludes_uncommitted_bytes() {
+        let f = Fixture::new();
+        let work = f.provision("detached-merge");
+        let main: BranchName = "main".parse().unwrap();
+        let app = Repository::open(&work.components["app"]).unwrap();
+        let checkout = commit(&app, b"local committed content");
+        fs::write(app.info().root.join("file"), b"local dirty content").unwrap();
+        let owner_root = &f.app.info().root;
+        fs::write(owner_root.join("incoming"), b"published content").unwrap();
+        f.app
+            .stage_files(vec!["incoming".parse().unwrap()])
+            .unwrap();
+        let author = Identity {
+            name: b"Fixture".to_vec(),
+            email: b"fixture@example.test".to_vec(),
+            seconds: 1984,
+            offset_minutes: 0,
+        };
+        let published = f
+            .app
+            .commit_staged(&main, author.clone(), b"upstream".to_vec())
+            .unwrap();
+        let upstream = f
+            .project
+            .prepare_snapshot(
+                &main,
+                Some(f.snapshot.id),
+                &BTreeMap::from([("app".into(), crate::selector::Revision::Commit(published))]),
+            )
+            .unwrap();
+        f.project.resume_snapshot(upstream.operation).unwrap();
+        fs::write(owner_root.join("incoming"), b"owner dirty content").unwrap();
+
+        assert!(
+            f.project
+                .propose_workspace_from(
+                    "detached-merge",
+                    &main,
+                    upstream.snapshot.id,
+                    f.snapshot.id
+                )
+                .is_err()
+        );
+        assert!(f.project.snapshot_intents(20).unwrap().is_empty());
+        let intent = f
+            .project
+            .propose_workspace_scoped_with_merge(
+                "detached-merge",
+                &main,
+                upstream.snapshot.id,
+                f.snapshot.id,
+                WorkspaceProposalScope::default(),
+                Some(author),
+            )
+            .unwrap();
+        let target = intent
+            .snapshot
+            .pins
+            .iter()
+            .find(|p| p.repository == f.app.info().id)
+            .unwrap()
+            .commit;
+        assert_eq!(
+            crate::history::load_commit(&f.app, target).unwrap().parents,
+            [published, checkout]
+        );
+        assert_eq!(
+            f.project.snapshot_ref(&main).unwrap(),
+            Some(upstream.snapshot.id)
+        );
+        assert_eq!(f.app.read_branch(&main).unwrap(), Some(published));
+        assert_eq!(app.read_branch(&main).unwrap(), Some(checkout));
+        assert_eq!(
+            fs::read(owner_root.join("incoming")).unwrap(),
+            b"owner dirty content"
+        );
+        assert_eq!(
+            fs::read(app.info().root.join("file")).unwrap(),
+            b"local dirty content"
+        );
+
+        let snapshot = f.project.resume_snapshot(intent.operation).unwrap();
+        let out = f.temp.path().join("detached-materialization");
+        f.project
+            .materialize_snapshot(&SnapshotSelector::Id(snapshot.id), &out)
+            .unwrap();
+        assert_eq!(
+            fs::read(out.join("extension/app/file")).unwrap(),
+            b"local committed content"
+        );
+        assert_eq!(
+            fs::read(out.join("extension/app/incoming")).unwrap(),
+            b"published content"
+        );
+        assert_eq!(
+            fs::read(out.join("dependencies/lib/file")).unwrap(),
+            b"pinned library"
+        );
+    }
+
+    #[test]
+    fn detached_workspace_merge_refuses_conflicts_without_an_intent_or_moving_refs() {
+        let f = Fixture::new();
+        let work = f.provision("conflicted-merge");
+        let main: BranchName = "main".parse().unwrap();
+        let checkout = Repository::open(&work.components["app"]).unwrap();
+        let candidate = commit(&checkout, b"local competing content");
+        let published = commit(&f.app, b"published competing content");
+        let upstream = f
+            .project
+            .prepare_snapshot(
+                &main,
+                Some(f.snapshot.id),
+                &BTreeMap::from([("app".into(), crate::selector::Revision::Commit(published))]),
+            )
+            .unwrap();
+        f.project.resume_snapshot(upstream.operation).unwrap();
+        let error = f
+            .project
+            .propose_workspace_scoped_with_merge(
+                "conflicted-merge",
+                &main,
+                upstream.snapshot.id,
+                f.snapshot.id,
+                WorkspaceProposalScope::default(),
+                Some(
+                    crate::history::load_commit(&f.app, published)
+                        .unwrap()
+                        .author,
+                ),
+            )
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert!(error.to_string().contains("app at extension/app"));
+        assert!(error.to_string().contains("first: file"));
+        assert!(f.project.snapshot_intents(20).unwrap().is_empty());
+        assert_eq!(
+            f.project.snapshot_ref(&main).unwrap(),
+            Some(upstream.snapshot.id)
+        );
+        assert_eq!(checkout.read_branch(&main).unwrap(), Some(candidate));
+        assert_eq!(f.app.read_branch(&main).unwrap(), Some(published));
+        assert_eq!(
+            fs::read(checkout.info().root.join("file")).unwrap(),
+            b"local competing content"
+        );
+        assert_eq!(
+            fs::read(f.app.info().root.join("file")).unwrap(),
+            b"published competing content"
         );
     }
 

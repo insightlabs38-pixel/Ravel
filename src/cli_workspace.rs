@@ -98,6 +98,15 @@ pub(super) enum WorkspaceCommand {
         /// Carry independent committed edits from this exact older workspace base.
         #[arg(long)]
         reconcile_from: Option<ObjectId>,
+        /// Prepare a native merge for competing selected components; require an older base.
+        #[arg(long, requires = "reconcile_from", conflicts_with = "plan")]
+        merge_components: bool,
+        /// Component merge author; defaults to RAVEL_AUTHOR_NAME.
+        #[arg(long, requires = "merge_components")]
+        author_name: Option<String>,
+        /// Component merge author email; defaults to RAVEL_AUTHOR_EMAIL.
+        #[arg(long, requires = "merge_components")]
+        author_email: Option<String>,
         /// Carry only these exact writable component names or UUIDs; others keep their published pins.
         #[arg(long = "component")]
         components: Vec<String>,
@@ -179,6 +188,9 @@ pub(super) fn run(
             paths,
             expect,
             reconcile_from,
+            merge_components,
+            author_name,
+            author_email,
             components,
             include_dependencies,
         } => {
@@ -186,6 +198,20 @@ pub(super) fn run(
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "--paths is only available with --plan",
+                ));
+            }
+            if *merge_components
+                && (*plan || reconcile_from.is_none() || reconcile_from == &Some(*expect))
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "--merge-components requires a distinct --reconcile-from and cannot be used with --plan",
+                ));
+            }
+            if !*merge_components && (author_name.is_some() || author_email.is_some()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "component merge identity requires --merge-components",
                 ));
             }
             let from = reconcile_from.unwrap_or(*expect);
@@ -236,7 +262,21 @@ pub(super) fn run(
                 crate::cli_snapshot::output_intent(
                     cli,
                     out,
-                    &p.propose_workspace_scoped(name, reference, *expect, from, scope)?,
+                    &p.propose_workspace_scoped_with_merge(
+                        name,
+                        reference,
+                        *expect,
+                        from,
+                        scope,
+                        if *merge_components {
+                            Some(crate::identity(
+                                author_name.as_deref(),
+                                author_email.as_deref(),
+                            )?)
+                        } else {
+                            None
+                        },
+                    )?,
                 )
             }
         }

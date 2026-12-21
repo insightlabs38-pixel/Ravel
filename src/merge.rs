@@ -1100,6 +1100,76 @@ impl Repository {
         self.prepare_planned_merge(plan, Some(metadata), Some(operation))
     }
 
+    /// Resolve exact tips without using the owner's active branch or worktree.
+    /// A clean result becomes immutable history; no repository intent is created.
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    pub(crate) fn merge_workspace_heads(
+        &self,
+        published: ObjectId,
+        checkout: ObjectId,
+        author: crate::format::Identity,
+    ) -> io::Result<ObjectId> {
+        let branch = "detached-workspace".parse().map_err(io::Error::other)?;
+        let plan = self.plan_merge_pinned(branch, Some(published), checkout)?;
+        if let Some(first) = plan.conflicts.first() {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!(
+                    "{} conflicting path(s); first: {} ({:?})",
+                    plan.conflicts.len(),
+                    first.path.as_str().escape_debug(),
+                    first.kind
+                ),
+            ));
+        }
+        match plan.kind {
+            MergeKind::UpToDate => Ok(published),
+            MergeKind::FastForward => Ok(checkout),
+            MergeKind::ThreeWay => self.write_merge_commit(
+                &plan,
+                author,
+                b"Reconcile independent Project Workspace history".to_vec(),
+            ),
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    fn write_merge_commit(
+        &self,
+        plan: &MergePlan,
+        author: crate::format::Identity,
+        message: Vec<u8>,
+    ) -> io::Result<ObjectId> {
+        if author.name.is_empty() || author.email.is_empty() || message.is_empty() {
+            return Err(invalid(
+                "a three-way merge needs author identity and a message",
+            ));
+        }
+        for (path, bytes) in &plan.synthesized {
+            if self.pool().put_blob(bytes.as_slice(), bytes.len() as u64)? != plan.files[path].1 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "merge blob differs from promised identity",
+                ));
+            }
+        }
+        let root = self.materialize_files(&plan.files)?;
+        let old = plan
+            .ours
+            .ok_or_else(|| invalid("active branch has no commit"))?;
+        self.pool()
+            .put_metadata(&crate::format::MetadataObject::Commit(
+                crate::format::Commit {
+                    git_witness: None,
+                    root,
+                    parents: vec![old, plan.theirs],
+                    committer: author.clone(),
+                    author,
+                    message,
+                },
+            ))
+    }
+
     #[cfg(any(unix, windows))]
     fn prepare_planned_merge(
         &self,
@@ -1128,36 +1198,7 @@ impl Repository {
                 let (author, message) = metadata.ok_or_else(|| {
                     invalid("a three-way merge needs author identity and a message")
                 })?;
-                if author.name.is_empty() || author.email.is_empty() || message.is_empty() {
-                    return Err(invalid(
-                        "a three-way merge needs author identity and a message",
-                    ));
-                }
-                for (path, bytes) in &plan.synthesized {
-                    if self.pool().put_blob(bytes.as_slice(), bytes.len() as u64)?
-                        != plan.files[path].1
-                    {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "merge blob differs from promised identity",
-                        ));
-                    }
-                }
-                let root = self.materialize_files(&plan.files)?;
-                let old = plan
-                    .ours
-                    .ok_or_else(|| invalid("active branch has no commit"))?;
-                self.pool()
-                    .put_metadata(&crate::format::MetadataObject::Commit(
-                        crate::format::Commit {
-                            git_witness: None,
-                            root,
-                            parents: vec![old, plan.theirs],
-                            committer: author.clone(),
-                            author,
-                            message,
-                        },
-                    ))?
+                self.write_merge_commit(&plan, author, message)?
             }
         };
         let operation = if let Some(draft) = draft {
