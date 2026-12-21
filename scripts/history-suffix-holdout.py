@@ -40,7 +40,7 @@ def main(prior, after, git_source, pin, scratch, rounds):
     cases = [
         ("pack-source", "src/pack_catalog/relayout.rs"),
         ("codec-source", "src/blob_pack/codec.rs"),
-        ("CI-note", "planning/subsystems/ci/PIPELINE_IMPACT.md"),
+        ("CI-note", "docs/internal/development/planning/subsystems/ci/PIPELINE_IMPACT.md"),
         ("untracked-nested-negative", "src/blob_pack/not-a-record"),
         ("shallow-control", "Cargo.toml"),
     ]

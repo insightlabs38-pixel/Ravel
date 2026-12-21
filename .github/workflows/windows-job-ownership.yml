@@ -3,7 +3,7 @@ on:
   push:
     branches: [develop]
     paths:
-      - 'planning/research/vcs/windows-job-probe/**'
+      - 'docs/internal/development/planning/research/vcs/windows-job-probe/**'
       - '.github/workflows/windows-job-ownership.yml'
   workflow_dispatch:
 permissions:
@@ -22,4 +22,4 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - run: rustup toolchain install 1.85.1 --profile minimal
-      - run: cargo +1.85.1 run --locked --manifest-path planning/research/vcs/windows-job-probe/Cargo.toml
+      - run: cargo +1.85.1 run --locked --manifest-path docs/internal/development/planning/research/vcs/windows-job-probe/Cargo.toml

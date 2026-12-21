@@ -10,6 +10,14 @@ Ravel records the exact combination in a **Project Snapshot**, then carries it
 through builds, release approval, deployment, and offline recovery. A Project
 does not merge the component repositories or take over their branch histories.
 
+**[Download a build](https://github.com/insightlabs38-pixel/Ravel/releases) ·
+[Install and start](docs/guides/getting-started.md) · [Documentation](docs/README.md)**
+
+Each published build lists its exact source, platform, compiled features,
+and checksum. Core packages cover native history and local Projects.
+Full builds include the optional features recorded in their release manifest;
+provider installation and platform permissions are separate.
+
 ## Try it locally
 
 Build with Rust 1.85.1 and a C toolchain. The default build is sufficient for
@@ -47,7 +55,7 @@ printf '# Notes\n' > README.md
 git -C demo.git fsck --strict
 ```
 
-The [Git migration guide](planning/subsystems/exchange/GIT_EXCHANGE.md)
+The [Git migration guide](docs/internal/development/planning/subsystems/exchange/GIT_EXCHANGE.md)
 covers local import, exact reviewed refs, and preserved metadata.
 
 ## Technical decisions
@@ -65,19 +73,19 @@ covers local import, exact reviewed refs, and preserved metadata.
   selected verified artifacts or run a fresh offline rebuild and report
   differences. Restored artifacts alone do not supply approval authority.
 
-The [architecture](planning/decisions/ARCHITECTURE.md) explains the formats and
-invariants. The [qualification map](planning/qualification/QUALIFICATION_MAP.md)
+The [architecture](docs/internal/development/planning/decisions/ARCHITECTURE.md) explains the formats and
+invariants. The [qualification map](docs/internal/development/planning/qualification/QUALIFICATION_MAP.md)
 records each tested revision and distinguishes native tests from cross builds.
 
 ### Evidence on real workloads
 
-- [Self-hosted build](planning/research/ci/SELF_HOST_RAVEL_QOI.md): the engine
+- [Self-hosted build](docs/internal/development/planning/research/ci/SELF_HOST_RAVEL_QOI.md): the engine
   built itself alongside QOI twice. A QOI-only edit reused the engine output,
   without passing it off as fresh validation.
-- [Release-queue diagnosis](planning/research/project/QUEUE_TRIAGE_QOI.json):
+- [Release-queue diagnosis](docs/internal/development/planning/research/project/QUEUE_TRIAGE_QOI.json):
   real C builds tested eight exact combinations. Two changes failed on their
   own and passed together. The experiments did not move Project refs.
-- [Large offline recovery](planning/research/exchange/S3_PACKED_QEMU_QOI_WHOLE.json):
+- [Large offline recovery](docs/internal/development/planning/research/exchange/S3_PACKED_QEMU_QOI_WHOLE.json):
   a real RustFS transfer restored 328,390 objects and both component pins with
   the original Project offline.
 - [Warm Project recovery](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50710504737/job/156479692217):
@@ -85,25 +93,25 @@ records each tested revision and distinguishes native tests from cross builds.
   routes returned to the previously pinned generation, reusing its already
   healthy backend process rather than starting it again. This does not
   roll back database state.
-- [Generated documentation deployment](planning/research/deployment/STANDALONE_SPOOL_RUSTDOC.json):
+- [Generated documentation deployment](docs/internal/development/planning/research/deployment/STANDALONE_SPOOL_RUSTDOC.json):
   a pinned Ravel build produced 3,158 Rustdoc files (49.73 MB). A
   disk-backed standalone deployment served an exact range; the default
   memory profile refused the same artifact and retained its bound.
-  [Independent transfer](planning/research/exchange/S3_WIDE_RUSTDOC_ARTIFACT.md)
+  [Independent transfer](docs/internal/development/planning/research/exchange/S3_WIDE_RUSTDOC_ARTIFACT.md)
   restored all 3,160 packaged paths. Median cold push on local RustFS fell
   from 30.3 to 5.8 seconds with identical content and bytes transferred.
-- [Selective offline restore](planning/research/exchange/PROJECT_ARCHIVE_WORKSPACE_PATHS_RAVEL_QOI.json):
+- [Selective offline restore](docs/internal/development/planning/research/exchange/PROJECT_ARCHIVE_WORKSPACE_PATHS_RAVEL_QOI.json):
   raw and compact backups recovered four files across two independently
   pinned Git histories after both original repositories went offline.
-  An [offsite artifact projection](planning/research/exchange/S3_PIN_BACKUP_PROJECTION_RAVEL.json)
+  An [offsite artifact projection](docs/internal/development/planning/research/exchange/S3_PIN_BACKUP_PROJECTION_RAVEL.json)
   recovered an exact file from 15.58 MB of verified parts instead of
   fetching the entire 74.30 MB compact archive.
-- [Wide Git bridge](planning/research/exchange/GIT_WIDE_INBOUND_BRIDGE_QOI.json):
+- [Wide Git bridge](docs/internal/development/planning/research/exchange/GIT_WIDE_INBOUND_BRIDGE_QOI.json):
   an explicitly budgeted QOI-derived fixture verified 1,002,915 objects,
   matching the exact native tip and preserving 219 signed Commit witnesses.
-  The [packed importer](planning/research/exchange/GIT_COMPACT_INBOUND_BRIDGE_QOI.json)
+  The [packed importer](docs/internal/development/planning/research/exchange/GIT_COMPACT_INBOUND_BRIDGE_QOI.json)
   represented the same history in about 202 MB instead of 4.25 GB of
-  allocated loose storage. An [offline ripgrep round trip](planning/research/exchange/GIT_OFFLINE_BRIDGE_RIPGREP.json)
+  allocated loose storage. An [offline ripgrep round trip](docs/internal/development/planning/research/exchange/GIT_OFFLINE_BRIDGE_RIPGREP.json)
   filled missing shallow and partial objects from an explicit local donor.
 
 These are measured scenarios, not general provider or performance claims.
@@ -131,7 +139,7 @@ commands are available without that feature.
 For a checksummed Linux archive of an exact checkout, use
 `bash scripts/package-local.sh REV NEW_ARCHIVE.tar.gz full`. On Linux
 x86-64 with the musl toolchain, append `--static-musl` for an executable
-without a glibc requirement. See the [package instructions](planning/qualification/LOCAL_PACKAGE.md).
+without a glibc requirement. See the [package instructions](docs/internal/development/planning/qualification/LOCAL_PACKAGE.md).
 
 ## Scope
 

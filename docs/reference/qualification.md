@@ -1,0 +1,54 @@
+# Build, qualify, and troubleshoot
+
+The one-command Linux gate for the full feature build is:
+
+```sh
+bash scripts/qualify-local.sh --full
+```
+
+Use the pinned Rust toolchain, a C toolchain, Bash, Python 3, Git, and
+curl. This tests the native workspace, constrained CLI stack, protected
+Project workflow, and local static service/recovery. Running the selector
+alone is not evidence of a real external provider. Dedicated Docker,
+RustFS, Windows trusted-host, signing, and enforcing-kernel lanes exercise
+their specific preconditions separately. Ignored specialist fixtures do
+not become passing tests in the general run.
+
+On native Windows, install Git for Windows and Rustup, then run
+`python scripts/qualify-windows.py` to execute the documented native
+lanes. The trusted host feature is optional. Linux or Windows GNU
+cross-compilation does not replace native Windows process and filesystem
+qualification. On macOS, the native package proof checks the supported
+archives and installed demo; consult the exact matrix before assuming
+all features are available on both architectures.
+
+Build a local archive from the exact checkout with:
+
+```sh
+bash scripts/package-local.sh HEAD ./ravel-local.tar.gz full
+```
+
+On x86-64 Linux with the musl linker and Rust target installed, append
+`--static-musl`. The script packages exact committed source, verifies the
+unpacked stamp and files, and runs the protected demo. The command creates
+a local candidate, not an uploaded release. See
+[package details](../internal/development/planning/qualification/LOCAL_PACKAGE.md).
+
+## Troubleshooting an actual failure
+
+- If a command says a source path or binding is missing, distinguish a
+  repository root, a native Project root, and a mount inside a Snapshot.
+  Use `ravel root`, `ravel project show`, and `--at` as appropriate.
+- If a large object is refused, inspect the command's explicit budget
+  and whether it applies to decoded bytes, distinct payload, or transfer.
+  Do not introduce a larger budget to conceal a bad content identity.
+- If a provider is unavailable, the command must refuse or use only an
+  explicitly selected supported fallback. Do not label a local test a
+  container or cloud qualification.
+- An occupied destination or stale expected ID is not repaired by
+  overwriting. Read the current state and choose a new directory or a
+  newly reviewed exact pin.
+
+[Exact qualification records](../internal/development/planning/qualification/QUALIFICATION_MAP.md)
+tie each platform result to its source rather than presenting all earlier
+passes as evidence for every later revision.
