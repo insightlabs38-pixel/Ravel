@@ -105,10 +105,10 @@ Keep storage representation research separate from logical identity. Compare imm
   export is not a native symlink claim. In-place Windows link
   transitions, arbitrary link chains, and directory spelling changes
   still need exact interruption and replacement checks.
-  Restoring a committed checked link does not use the staged overlay.
-  To extend that operation to staged links, prove the target against the
-  exact overlay, recheck the index generation at the creation boundary,
-  and distinguish a staged removal from a missing working file.
+  Missing-link restore can use the exact staged overlay and rechecks
+  its index generation before publishing. For large directory targets,
+  measure the cost of a checked target projection separately from full
+  overlay enumeration without losing traversal or target-kind checks.
 
 - **Duet merge follow-ups.** Recursive bases, pending status, long-text merging
   and uniquely exact ordinary-file moves now have focused native coverage.

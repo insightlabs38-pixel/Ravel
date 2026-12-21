@@ -65,9 +65,11 @@ fn checked_restore_recreates_only_the_missing_committed_file_and_directory_links
     #[cfg(windows)]
     fs::remove_dir(&folder).unwrap();
 
-    // A staged-view request must not silently create a link from different data.
-    let refused = ravel(root, &["restore", "note-link", "--from-index"]);
-    assert!(!refused.status.success() && !leaf.exists(), "{refused:?}");
+    // With no staged edit, the index view selects the exact committed link.
+    let index = ravel(root, &["restore", "note-link", "--from-index"]);
+    assert!(index.status.success(), "{index:?}");
+    assert_eq!(fs::read(&leaf).unwrap(), b"expected working note");
+    fs::remove_file(&leaf).unwrap();
     // Same bytes at the destination are still a user-owned ordinary file.
     fs::write(&leaf, b"assets/note.txt").unwrap();
     let occupied = ravel(root, &["restore", "note-link"]);
@@ -111,5 +113,55 @@ fn checked_restore_recreates_only_the_missing_committed_file_and_directory_links
     assert_eq!(repo.read_branch(&main).unwrap(), Some(head));
     assert!(repo.staged_entries().unwrap().is_empty());
     assert!(repo.workspace_status(false).unwrap().is_empty());
+    fs::write(root.join("other.txt"), b"next staged target").unwrap();
+    fs::remove_file(&leaf).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("other.txt", &leaf).unwrap();
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_file("other.txt", &leaf).unwrap();
+    repo.stage_files_and_links(
+        ["note-link", "other.txt"]
+            .map(|path| path.parse().unwrap())
+            .to_vec(),
+    )
+    .unwrap();
+    let expected = repo.staged_entries().unwrap();
+    fs::remove_file(&leaf).unwrap();
+    let staged = ravel(root, &["restore", "note-link", "--from-index"]);
+    assert!(staged.status.success(), "{staged:?}");
+    assert_eq!(fs::read_link(&leaf).unwrap(), Path::new("other.txt"));
+    assert_eq!(fs::read(&leaf).unwrap(), b"next staged target");
+    assert_eq!(repo.staged_entries().unwrap(), expected);
+    assert_eq!(repo.read_branch(&main).unwrap(), Some(head));
+    repo.stage_removals(&main, vec!["note-link".parse().unwrap()])
+        .unwrap();
+    fs::remove_file(&leaf).unwrap();
+    let removed = ravel(root, &["restore", "note-link", "--from-index"]);
+    assert!(
+        !removed.status.success() && leaf.symlink_metadata().is_err(),
+        "{removed:?}"
+    );
+    // An existing directory link must see newly staged children, not
+    // only the committed inventory.
+    #[cfg(unix)]
+    fs::remove_file(&folder).unwrap();
+    #[cfg(windows)]
+    fs::remove_dir(&folder).unwrap();
+    fs::write(old.join("new-child"), b"new staged child").unwrap();
+    repo.stage_files(vec!["assets/new-child".parse().unwrap()])
+        .unwrap();
+    let wrong_source = ravel(root, &["restore", "folder-link", "--revision", &pinned]);
+    assert!(!wrong_source.status.success() && folder.symlink_metadata().is_err());
+    let exact = ravel(root, &["restore", "folder-link", "--from-index"]);
+    assert!(exact.status.success(), "{exact:?}");
+    assert_eq!(
+        fs::read(folder.join("new-child")).unwrap(),
+        b"new staged child"
+    );
+
+    let historical = ravel(root, &["restore", "note-link", "--revision", &pinned]);
+    assert!(historical.status.success(), "{historical:?}");
+    assert_eq!(fs::read(&leaf).unwrap(), b"expected working note");
+    assert_eq!(repo.read_branch(&main).unwrap(), Some(head));
     repo.verify(true).unwrap();
 }

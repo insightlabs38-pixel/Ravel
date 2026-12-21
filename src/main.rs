@@ -279,7 +279,7 @@ enum LocalCommand {
     },
     /// Switch branches or recover an interrupted worktree transition.
     Switch(SwitchArgs),
-    /// Recreate a missing ordinary file or checked committed link without overwriting.
+    /// Recreate a missing ordinary file or checked link without overwriting.
     Restore {
         path: ravel::path::RepoPath,
         /// Take the committed file from this branch instead of the active one.

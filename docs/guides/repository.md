@@ -180,12 +180,14 @@ to recover staged bytes instead of the branch version. If the file has no
 staged edit, the index view uses its committed bytes. An explicitly staged
 removal is not restored.
 
-A committed relative symbolic link can also be restored when the host
-permits checked links. Its target must resolve through ordinary paths
-inside the worktree. A directory target must contain the expected
-ordinary entries, without an unrelated addition. This recreates the
-link, not the bytes it refers to. Use a committed source for links,
-not `--from-index`. The [native restore fixture](../internal/development/planning/research/vcs/COMMITTED_CHECKED_LINK_RESTORE.json)
+A relative symbolic link can also be restored when the host permits
+checked links. Its target must resolve through ordinary paths inside
+the worktree. A directory target must contain the expected ordinary
+entries, without an unrelated addition. This recreates the link, not
+the bytes it refers to. With `--from-index`, the target is checked
+against the same committed tree plus staged changes and removals.
+Ravel refuses publication if the index changes during preparation.
+The [committed native restore fixture](../internal/development/planning/research/vcs/COMMITTED_CHECKED_LINK_RESTORE.json)
 exercised both physical link kinds and the refusal cases.
 
 Neither operation changes the index or overwrites an existing entry.

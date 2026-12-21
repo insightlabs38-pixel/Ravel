@@ -366,10 +366,22 @@ impl Repository {
     fn enumerate_tree(
         &self,
         root: ObjectId,
-        mut loaded: Option<Vec<crate::format::TreeEntry>>,
+        loaded: Option<Vec<crate::format::TreeEntry>>,
         budget: &mut usize,
         prefix: &str,
     ) -> io::Result<BTreeMap<RepoPath, (Mode, ObjectId)>> {
+        Self::enumerate_tree_with(root, loaded, budget, prefix, |id| {
+            self.pool().get_metadata(id, Kind::Tree)
+        })
+    }
+
+    pub(crate) fn enumerate_tree_with(
+        root: ObjectId,
+        mut loaded: Option<Vec<crate::format::TreeEntry>>,
+        budget: &mut usize,
+        prefix: &str,
+        mut load: impl FnMut(ObjectId) -> io::Result<MetadataObject>,
+    ) -> io::Result<crate::transition::Files> {
         let mut files = BTreeMap::new();
         let depth = if prefix.is_empty() {
             0
@@ -384,8 +396,7 @@ impl Repository {
             let tree = match loaded.take() {
                 Some(root) => root,
                 None => {
-                    let MetadataObject::Tree(tree) = self.pool().get_metadata(tree, Kind::Tree)?
-                    else {
+                    let MetadataObject::Tree(tree) = load(tree)? else {
                         return invalid("expected Tree while enumerating commit");
                     };
                     tree

@@ -5,7 +5,7 @@
 These pages reflect the full Linux x86-64 executable used to generate them. Build features and the host can change the available commands and flags. Check `ravel build-info` and the installed command's `--help` before using an option that depends on networking, signing, or a task runner.
 
 ```text
-Recreate a missing ordinary file or checked committed link without overwriting
+Recreate a missing ordinary file or checked link without overwriting
 
 Usage: ravel restore [OPTIONS] <PATH>
 

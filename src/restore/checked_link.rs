@@ -1,23 +1,68 @@
-//! No-replace recreation of a checked relative link from a committed source.
+//! No-replace recreation of a checked relative link from an exact source.
 use super::*;
 use crate::{checkout::links, transition::Files};
 use std::collections::BTreeSet;
 
-pub(super) fn restore(
+pub(super) fn overlay_files(
     repo: &Repository,
-    commit: ObjectId,
+    base: Option<ObjectId>,
+    staged: Vec<crate::index::StagedEntry>,
+    removed: Vec<RepoPath>,
+) -> io::Result<Files> {
+    if staged.is_empty() && removed.is_empty() {
+        return repo.tree_files(base);
+    }
+    let base_tree = base
+        .map(|id| crate::history::load_commit(repo, id).map(|commit| commit.root))
+        .transpose()?;
+    let home = tempfile::tempdir()?;
+    let scratch = Repository::initialize(home.path())?;
+    let root = repo.edit_tree_in(scratch.pool(), base_tree, staged, removed)?;
+    let mut remaining = crate::status::MAX_PATHS;
+    Repository::enumerate_tree_with(root, None, &mut remaining, "", |id| {
+        match scratch.pool().get_metadata(id, Kind::Tree) {
+            Ok(tree) => Ok(tree),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                repo.pool().get_metadata(id, Kind::Tree)
+            }
+            Err(error) => Err(error),
+        }
+    })
+}
+
+pub(super) struct Prepared {
+    parent: Dir,
+    leaf: String,
+    text: String,
+    mode: Mode,
+}
+
+impl Prepared {
+    pub(super) fn publish(self) -> io::Result<()> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let _ = self.mode;
+            rustix::fs::symlinkat(self.text.as_str(), &self.parent, self.leaf.as_str())?;
+            self.parent.open(".")?.into_std().sync_all()?;
+        }
+        #[cfg(windows)]
+        crate::materialize::create_windows_link(&self.parent, &self.leaf, &self.text, self.mode)?;
+        Ok(())
+    }
+}
+
+pub(super) fn prepare(
+    repo: &Repository,
     path: &RepoPath,
     id: ObjectId,
+    files: &Files,
     before_publish: impl FnOnce(),
-) -> io::Result<ObjectId> {
-    let files = repo.tree_files(Some(commit))?;
+) -> io::Result<Prepared> {
     if files.get(path) != Some(&(Mode::Symlink, id)) {
-        return Err(invalid(
-            "committed link source no longer matches its exact Tree",
-        ));
+        return Err(invalid("link source no longer matches its exact Tree"));
     }
     let text = links::link_target(repo, id)?;
-    let (target, mode) = links::resolve(path.as_str(), &text, &files)?;
+    let (target, mode) = links::resolve(path.as_str(), &text, files)?;
     let root = Dir::open_ambient_dir(&repo.info().root, ambient_authority())?;
     let (parent, leaf) = path
         .as_str()
@@ -34,18 +79,17 @@ pub(super) fn restore(
     require_missing(&selected, leaf)?;
     let identity = same_file::Handle::from_file(selected.into_std_file())?;
     before_publish();
-    validate_working_target(&root, path, &text, &target, mode, &files)?;
+    validate_working_target(&root, path, &text, &target, mode, files)?;
     let dir = open()?;
     if same_file::Handle::from_file(dir.try_clone()?.into_std_file())? != identity {
         return Err(invalid("working link parent changed before restore"));
     }
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    rustix::fs::symlinkat(text.as_str(), &dir, leaf)?;
-    #[cfg(windows)]
-    crate::materialize::create_windows_link(&dir, leaf, &text, mode)?;
-    #[cfg(unix)]
-    dir.open(".")?.into_std().sync_all()?;
-    Ok(id)
+    Ok(Prepared {
+        parent: dir,
+        leaf: leaf.into(),
+        text,
+        mode,
+    })
 }
 
 fn require_missing(dir: &Dir, leaf: &str) -> io::Result<()> {

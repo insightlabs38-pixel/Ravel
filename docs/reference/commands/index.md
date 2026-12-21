@@ -32,7 +32,7 @@ Commands:
   tag               List, inspect or create immutable tags. Use tag:NAME to select a revision
   show              Inspect a verified commit or tag and optionally summarize its changes
   switch            Switch branches or recover an interrupted worktree transition
-  restore           Recreate a missing ordinary file or checked committed link without overwriting
+  restore           Recreate a missing ordinary file or checked link without overwriting
   blame             Attribute exact committed lines along this path's first-parent history
   log               Show first-parent history, or walk all parents of a selected revision
   link-record       Commit an exact portable symbolic link on an inactive branch

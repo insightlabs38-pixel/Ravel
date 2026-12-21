@@ -89,14 +89,29 @@ impl Repository {
                 (mode, id, Some((active, tip, generation)), None)
             }
         };
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        let overlay = if mode == Mode::Symlink && index_guard.is_some() {
+            let (_, staged) = crate::index::snapshot(&initial)?;
+            Some((staged, crate::index::removals(&initial)?))
+        } else {
+            None
+        };
         initial.commit().map_err(sql_error)?;
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         if mode == Mode::Symlink {
-            let commit = committed.ok_or_else(|| {
-                io::Error::new(io::ErrorKind::Unsupported,
-                    "restore a checked link from an exact committed revision, not from the staged view")
-            })?;
-            return checked_link::restore(self, commit, path, id, before_publish);
+            let files = if let Some((staged, removed)) = overlay {
+                let (_, tip, _) = index_guard.as_ref().ok_or_else(|| {
+                    io::Error::other("staged link restore lacks its exact index generation")
+                })?;
+                checked_link::overlay_files(self, *tip, staged, removed)?
+            } else {
+                self.tree_files(committed)?
+            };
+            let prepared = checked_link::prepare(self, path, id, &files, before_publish)?;
+            let guard = restore_guard(&mut db, index_guard)?;
+            prepared.publish()?;
+            drop(guard);
+            return Ok(id);
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         let _ = committed;
@@ -130,26 +145,7 @@ impl Repository {
             staging.sync_all()?;
             drop(staging);
             before_publish();
-            let index_authority = if let Some((active, tip, generation)) = index_guard {
-                // This is held only across no-clobber publication, not
-                // across slow verified file preparation.
-                let tx = db
-                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-                    .map_err(sql_error)?;
-                crate::journal::ensure_idle(&tx)?;
-                if crate::workspace::active_branch(&tx)? != active
-                    || read_branch(&tx, &active)? != tip
-                    || crate::index::existing_generation(&tx)? != generation
-                {
-                    return Err(io::Error::new(
-                        io::ErrorKind::WouldBlock,
-                        "staged index changed before restore; no file was published",
-                    ));
-                }
-                Some(tx)
-            } else {
-                None
-            };
+            let index_authority = restore_guard(&mut db, index_guard)?;
             dir.hard_link(&temporary, &dir, file)?;
             // No database rows are changed by restoring a working file.
             drop(index_authority);
@@ -163,6 +159,31 @@ impl Repository {
         }
         result
     }
+}
+
+fn restore_guard(
+    database: &mut rusqlite::Connection,
+    guard: Option<(BranchName, Option<ObjectId>, i64)>,
+) -> io::Result<Option<rusqlite::Transaction<'_>>> {
+    let Some((active, tip, generation)) = guard else {
+        return Ok(None);
+    };
+    // Hold the exact staged authority only across the no-clobber publish,
+    // not across hashing, a temporary overlay, or physical target checks.
+    let tx = database
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(sql_error)?;
+    crate::journal::ensure_idle(&tx)?;
+    if crate::workspace::active_branch(&tx)? != active
+        || read_branch(&tx, &active)? != tip
+        || crate::index::existing_generation(&tx)? != generation
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "staged index changed before restore; no entry was published",
+        ));
+    }
+    Ok(Some(tx))
 }
 
 fn locate_file(repo: &Repository, tip: ObjectId, path: &RepoPath) -> io::Result<(Mode, ObjectId)> {
@@ -497,6 +518,38 @@ mod exact_restore_tests {
                 .is_err()
         );
     }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn staged_link_rechecks_index_after_validating_the_overlay() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path();
+        let repo = Repository::initialize(root).unwrap();
+        let path: RepoPath = "new-link".parse().unwrap();
+        fs::write(root.join("new-file"), b"ready ordinary target").unwrap();
+        std::os::unix::fs::symlink("new-file", root.join("new-link")).unwrap();
+        repo.stage_files_and_links(vec![path.clone(), "new-file".parse().unwrap()])
+            .unwrap();
+        fs::remove_file(root.join("new-link")).unwrap();
+
+        let rejected = repo
+            .restore_missing_with(RestoreFileSource::Index, &path, || {
+                let mut c = database(&root.join(".ravel"), false).unwrap();
+                let tx = c.transaction().unwrap();
+                tx.execute("DELETE FROM staged WHERE path='new-file'", [])
+                    .unwrap();
+                crate::index::bump(&tx).unwrap();
+                tx.commit().unwrap();
+            })
+            .unwrap_err();
+        assert_eq!(rejected.kind(), io::ErrorKind::WouldBlock);
+        assert!(root.join("new-link").symlink_metadata().is_err());
+        assert_eq!(
+            fs::read(root.join("new-file")).unwrap(),
+            b"ready ordinary target"
+        );
+        assert_eq!(repo.staged_entries().unwrap().len(), 1);
+    }
+
     #[test]
     fn index_restore_does_not_replace_a_competing_new_worktree_entry() {
         let temporary = tempfile::tempdir().unwrap();
