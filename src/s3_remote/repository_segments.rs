@@ -164,6 +164,7 @@ impl S3Remote {
                     SegmentOwner::Project => "S3 Project Blob part is missing",
                     SegmentOwner::Artifact => "S3 artifact Blob part is missing",
                     SegmentOwner::Release => "S3 release archive part is missing",
+                    SegmentOwner::PinBackup => "S3 artifact backup part is missing",
                 })
             })
     }
@@ -188,6 +189,9 @@ impl S3Remote {
                 }
                 SegmentOwner::Release => {
                     "S3 release archive part does not match its declared identity"
+                }
+                SegmentOwner::PinBackup => {
+                    "S3 artifact backup part does not match its declared identity"
                 }
             }));
         }
@@ -216,6 +220,7 @@ pub(super) enum SegmentOwner {
     Project,
     Artifact,
     Release,
+    PinBackup,
 }
 
 pub(super) struct SegmentReader<'a> {
@@ -242,6 +247,16 @@ impl<'a> SegmentReader<'a> {
             SegmentOwner::Release => remote.release_transfer_byte_limit(),
             _ => remote.segmented_blob_budget(),
         };
+        Self::new_with_limit(remote, parts, bytes, owner, limit)
+    }
+
+    pub(super) fn new_with_limit(
+        remote: &'a S3Remote,
+        parts: Vec<ObjectId>,
+        bytes: u64,
+        owner: SegmentOwner,
+        limit: u64,
+    ) -> io::Result<Self> {
         if bytes == 0 || bytes > limit || parts.len() as u64 != bytes.div_ceil(PART as u64) {
             return Err(invalid("invalid S3 Blob part inventory"));
         }

@@ -364,12 +364,80 @@ fn open_archive(path: &Path) -> io::Result<(Manifest, Vec<u8>, Dir)> {
     }
     let directory = Dir::open_ambient_dir(path, ambient_authority())?;
     let wire = crate::io::read_bounded(open_record(&directory, MANIFEST)?, MAX_METADATA_BYTES)?;
-    let manifest: Manifest = serde_json::from_slice(&wire).map_err(io::Error::other)?;
+    let manifest = decode_manifest(&wire)?;
+    Ok((manifest, wire, directory))
+}
+
+fn decode_manifest(wire: &[u8]) -> io::Result<Manifest> {
+    let manifest: Manifest = serde_json::from_slice(wire).map_err(io::Error::other)?;
     let pack: ObjectId = manifest.pack.parse().map_err(io::Error::other)?;
     if wire != canonical(&manifest)? || manifest.pack != pack.to_string() {
         return Err(invalid("artifact pin backup metadata is not canonical"));
     }
-    Ok((manifest, wire, directory))
+    Ok(manifest)
+}
+
+#[cfg(feature = "s3")]
+pub(crate) const PIN_BACKUP_MANIFEST: &str = MANIFEST;
+#[cfg(feature = "s3")]
+pub(crate) const PIN_BACKUP_PAYLOAD: &str = PAYLOAD;
+
+#[cfg(feature = "s3")]
+pub(crate) struct PinBackupWire {
+    pub manifest: String,
+    pub receipt: PinBackupReceipt,
+    pub payload: fs::File,
+    pub bytes: u64,
+    pub pack: ObjectId,
+}
+
+/// Admit a sealed manifest without assuming any remote part exists.
+#[cfg(feature = "s3")]
+pub(crate) fn admit_pin_backup_wire(
+    manifest: &str,
+    expected: ObjectId,
+    budget: Option<u64>,
+) -> io::Result<()> {
+    if manifest.len() as u64 > MAX_METADATA_BYTES {
+        return Err(invalid(
+            "artifact pin backup metadata exceeds its wire budget",
+        ));
+    }
+    let wire = manifest.as_bytes();
+    require_backup_id(wire, Some(expected))?;
+    decode_manifest(wire)?.inventory(budget.unwrap_or(DEFAULT_ARTIFACT_BYTES))?;
+    Ok(())
+}
+
+#[cfg(feature = "s3")]
+pub(crate) fn open_verified_pin_backup_transport(
+    path: &Path,
+    expected: ObjectId,
+    budget: Option<u64>,
+    admit_bytes: impl FnOnce(u64, &str) -> io::Result<()>,
+) -> io::Result<PinBackupWire> {
+    use std::io::{Seek, SeekFrom};
+    let (manifest, wire, dir) = open_archive(path)?;
+    require_backup_id(&wire, Some(expected))?;
+    let ids = manifest.inventory(budget.unwrap_or(DEFAULT_ARTIFACT_BYTES))?;
+    let receipt = manifest.receipt(&wire, &ids);
+    let manifest_text = String::from_utf8(wire).map_err(io::Error::other)?;
+    let mut payload = open_record(&dir, PAYLOAD)?;
+    let bytes = payload.metadata()?.len();
+    admit_bytes(bytes, &manifest_text)?;
+    let pack_id: ObjectId = manifest.pack.parse().map_err(io::Error::other)?;
+    let mut contents = BlobPack::open_inventory(payload.try_clone()?)?;
+    check_index(&mut contents, &ids)?;
+    contents.verify_catalog_identity(pack_id)?;
+    drop(contents);
+    payload.seek(SeekFrom::Start(0))?;
+    Ok(PinBackupWire {
+        manifest: manifest_text,
+        receipt,
+        payload,
+        bytes,
+        pack: pack_id,
+    })
 }
 
 fn check_index(pack: &mut BlobPack, ids: &BTreeMap<ObjectId, u64>) -> io::Result<()> {
@@ -612,5 +680,146 @@ mod tests {
         assert_eq!(fs::read(receiver.join("assets/body")).unwrap(), a);
         assert_eq!(fs::read(receiver.join("mirror")).unwrap(), a);
         assert!(!receiver.join(".ravel").exists());
+    }
+}
+
+#[cfg(all(
+    test,
+    feature = "s3",
+    any(
+        target_os = "linux",
+        target_os = "macos",
+        all(windows, feature = "windows-host")
+    )
+))]
+mod provider_tests {
+    use super::*;
+    use crate::s3_remote::{S3Config, S3Remote};
+    use std::io::Read;
+
+    #[test]
+    #[ignore = "requires the isolated loopback RustFS fixture"]
+    fn exact_pin_pack_roundtrip_against_real_rustfs() {
+        let endpoint = std::env::var("RAVEL_S3_TEST_ENDPOINT").unwrap();
+        assert!(
+            endpoint
+                .strip_prefix("http://127.0.0.1:")
+                .is_some_and(|port| port.parse::<u16>().is_ok())
+        );
+        let bucket = std::env::var("RAVEL_S3_TEST_BUCKET").unwrap();
+        let prefix = format!("ravel-pin-backup/{}", Uuid::new_v4());
+        let remote = S3Remote::initialize(&S3Config {
+            endpoint: &endpoint,
+            bucket: &bucket,
+            region: "us-east-1",
+            prefix: &prefix,
+        })
+        .unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let tmp = scratch.path();
+        let metadata = tmp.join(".ravel-project");
+        fs::create_dir(&metadata).unwrap();
+        let store = RunStore::open(&metadata, true).unwrap();
+        let pool = store.writable_artifact_pool().unwrap();
+
+        // Reproducible incompressible fixture requires multiple independently
+        // checked wire parts. The separate executable/QOI holdout is real data.
+        let size = (9 << 20) + 7;
+        let mut data = vec![0; size];
+        blake3::Hasher::new_derive_key("ravel test portable S3 input")
+            .finalize_xof()
+            .fill(&mut data);
+        let object = pool.put_blob(data.as_slice(), size as u64).unwrap();
+        let entries = vec![ArtifactEntry {
+            path: "output.bin".into(),
+            bytes: size as u64,
+            blob: object.to_string(),
+            mode: 1,
+        }];
+        let id = identity(&entries).unwrap();
+        let mut db = store.connection().unwrap();
+        let tx = db.transaction().unwrap();
+        store_manifest(
+            &tx,
+            id,
+            &Artifact {
+                id: id.to_string(),
+                entries,
+            },
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        drop(db);
+        let primary = "release/primary".parse().unwrap();
+        let alias = "release/alias".parse().unwrap();
+        for name in [&primary, &alias] {
+            store.pin_artifact(name, id).unwrap();
+        }
+        let archive = tmp.join("archive");
+        let proof = store
+            .backup_artifact_pins(&[primary, alias.clone()], &archive, None)
+            .unwrap();
+        drop(pool);
+        drop(store);
+        fs::rename(&metadata, tmp.join("runtime-offline")).unwrap();
+        let expected = proof.backup.parse().unwrap();
+        let wire = fs::metadata(archive.join(MANIFEST)).unwrap().len()
+            + fs::metadata(archive.join(PAYLOAD)).unwrap().len();
+        assert!(
+            remote
+                .push_pin_backup(&archive, expected, None, Some(wire - 1))
+                .is_err()
+        );
+        let target = tmp.join("receiver");
+        assert!(
+            remote
+                .fetch_pin_backup(expected, &target, None, None)
+                .unwrap_err()
+                .to_string()
+                .contains("descriptor is unavailable")
+        );
+        assert!(!target.exists());
+        let fresh = remote
+            .push_pin_backup(&archive, expected, None, Some(wire))
+            .unwrap();
+        assert!(fresh.descriptor_new);
+        assert_eq!(fresh.distinct_parts, 2);
+        let reused = remote
+            .push_pin_backup(&archive, expected, None, Some(wire))
+            .unwrap();
+        assert!(!reused.descriptor_new);
+        assert_eq!(reused.uploaded_bytes, 0);
+        assert!(remote.branches().unwrap().is_empty());
+        fs::rename(&archive, tmp.join("source-archive-offline")).unwrap();
+        for err in [
+            remote
+                .fetch_pin_backup(expected, &target, Some(size as u64 - 1), None)
+                .unwrap_err(),
+            remote
+                .fetch_pin_backup(expected, &target, None, Some(wire - 1))
+                .unwrap_err(),
+        ] {
+            assert!(err.to_string().contains("budget"));
+            assert!(!target.exists());
+        }
+        let restored = remote
+            .fetch_pin_backup(expected, &target, Some(size as u64), Some(wire))
+            .unwrap();
+        assert_eq!(restored.backup, proof.backup);
+        assert_eq!(restored.pack, proof.pack);
+        let out = tmp.join("artifact");
+        recover_pin_artifact_expected(&target, &alias, id, Some(expected), &out, None).unwrap();
+        let mut received = fs::File::open(out.join("output.bin")).unwrap();
+        let mut chunk = vec![0; 1 << 16];
+        for next in data.chunks(chunk.len()) {
+            received.read_exact(&mut chunk[..next.len()]).unwrap();
+            assert_eq!(next, &chunk[..next.len()]);
+        }
+        assert_eq!(received.read(&mut chunk[..1]).unwrap(), 0);
+        assert!(!metadata.exists());
+        assert!(!archive.exists());
+        println!(
+            "RustFS recovered {size} logical bytes, {wire} wire bytes, two parts and two names; no Runtime or local source archive"
+        );
     }
 }

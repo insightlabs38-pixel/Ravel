@@ -9,6 +9,7 @@ on:
       - 'scripts/qualify-s3.sh'
       - 'src/s3_remote.rs'
       - 'src/s3_remote/**'
+      - 'src/artifacts/pin_archive.rs'
       - 'src/cli_remote.rs'
       - 'src/local_remote.rs'
       - 'src/bundle.rs'

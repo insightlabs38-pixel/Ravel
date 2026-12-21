@@ -62,6 +62,7 @@ if (( ${#fixture_command[@]} )); then
     exit
 fi
 cargo test --locked --features s3 --test s3_provider -- --ignored
+cargo test --locked --features s3 --lib artifacts::pin_archive::provider_tests::exact_pin_pack_roundtrip_against_real_rustfs -- --ignored --exact
 cargo test --locked --features s3 --test release_archive -- --ignored
 if [[ "${RAVEL_S3_MEASURE:-0}" == 1 ]]; then
     cargo test --locked --features s3 --lib compare_confirmation_batch_widths -- --ignored --nocapture

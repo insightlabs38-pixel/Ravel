@@ -31,6 +31,7 @@ CASES = (
     "project_bank_exceeds_archive_cap_and_updates_only_changed_objects_on_real_provider",
     "wide_prefix_streams_a_blob_above_legacy_size_without_repeating_payload",
 )
+PIN_BACKUP_CASE = "artifacts::pin_archive::provider_tests::exact_pin_pack_roundtrip_against_real_rustfs"
 BUCKET = "ravel-fixture"
 
 
@@ -133,6 +134,11 @@ def run(root, tests):
                      "--test", "s3_provider", test, "--", "--ignored", "--exact", "--nocapture"],
                     check=True, timeout=480, env=env,
                 )
+            subprocess.run(
+                [cargo, "+1.85.1", "test", "--locked", "--features", "s3,windows-host",
+                 "--lib", PIN_BACKUP_CASE, "--", "--ignored", "--exact", "--nocapture"],
+                check=True, timeout=480, env=env,
+            )
         except (OSError, RuntimeError, subprocess.SubprocessError):
             with log.open("rb") as diagnostics:
                 diagnostics.seek(max(0, log.stat().st_size - 8192))
@@ -145,7 +151,7 @@ def run(root, tests):
                 proc.kill()
             proc.wait(timeout=10)
     print(json.dumps({"provider": f"RustFS {RELEASE}", "platform": "windows-x86_64",
-                      "archive_sha256": ARCHIVE_SHA, "tests": tests}, sort_keys=True))
+                      "archive_sha256": ARCHIVE_SHA, "tests": (*tests, PIN_BACKUP_CASE)}, sort_keys=True))
 
 
 def main():
@@ -154,7 +160,7 @@ def main():
     args = ap.parse_args()
     if args.plan:
         print(json.dumps({"asset": ASSET, "archive_sha256": ARCHIVE_SHA,
-                          "loopback_only": True, "tests": CASES}, sort_keys=True))
+                          "loopback_only": True, "tests": (*CASES, PIN_BACKUP_CASE)}, sort_keys=True))
     else:
         if sys.platform != "win32":
             ap.error("a native Windows x86-64 runner is required")

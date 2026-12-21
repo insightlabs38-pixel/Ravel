@@ -747,6 +747,37 @@ struct S3RepositoryPullArgs {
 }
 
 #[cfg(feature = "s3")]
+#[derive(clap::Args)]
+struct S3PinBackupAdmission {
+    /// Logical distinct payload bytes admitted by the checked archive.
+    #[arg(long)]
+    artifact_budget: Option<u64>,
+    /// Encoded pack plus manifest bytes admitted for transfer (default: 2 GiB).
+    #[arg(long)]
+    transfer_byte_budget: Option<u64>,
+}
+
+#[cfg(feature = "s3")]
+#[derive(clap::Args)]
+struct S3PinBackupPushArgs {
+    backup: PathBuf,
+    #[arg(long)]
+    expect: ObjectId,
+    #[command(flatten)]
+    admission: S3PinBackupAdmission,
+}
+
+#[cfg(feature = "s3")]
+#[derive(clap::Args)]
+struct S3PinBackupFetchArgs {
+    id: ObjectId,
+    #[arg(long)]
+    into: PathBuf,
+    #[command(flatten)]
+    admission: S3PinBackupAdmission,
+}
+
+#[cfg(feature = "s3")]
 #[derive(Subcommand)]
 enum S3Command {
     /// Use a disposable object to diagnose conditional write compatibility; publish nothing.
@@ -757,6 +788,10 @@ enum S3Command {
         #[arg(long)]
         wide_blobs: bool,
     },
+    /// Publish an exact portable artifact backup without moving any remote ref.
+    PinBackupPush(S3PinBackupPushArgs),
+    /// Recover an exact portable artifact backup into a new directory.
+    PinBackupFetch(S3PinBackupFetchArgs),
     /// Publish an immutable verified static release archive.
     ReleasePush {
         archive: PathBuf,
@@ -1271,6 +1306,18 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
         .with_read_only_resume(args.resume_read_only);
     Ok(match &args.command {
         S3Command::Init { .. } | S3Command::ProbeConditionalWrites => unreachable!(),
+        S3Command::PinBackupPush(args) => {
+            json!({"schema":1,"pin_backup_transfer":remote.push_pin_backup(
+                &args.backup, args.expect, args.admission.artifact_budget,
+                args.admission.transfer_byte_budget,
+            )?})
+        }
+        S3Command::PinBackupFetch(args) => {
+            json!({"schema":1,"artifact_pin_backup":remote.fetch_pin_backup(
+                args.id, &args.into, args.admission.artifact_budget,
+                args.admission.transfer_byte_budget,
+            )?})
+        }
         S3Command::ReleasePush {
             archive,
             expect,

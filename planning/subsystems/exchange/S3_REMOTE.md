@@ -942,3 +942,33 @@ seed file and its name stayed unchanged. The Windows GNU all-target
 cross-check passed, and the [native Windows seed lane](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50682503913/job/156391077836) passed the local
 seed contract, not provider networking.
 [Exact provider receipt](../../research/exchange/S3_READ_ONLY_SEED_RUSTFS.json).
+
+### Portable artifact backups without a Runtime
+
+Use the independently saved backup ID from `pipeline backup-artifact-pins`
+or `project rollout backup-artifacts`. At an initialized S3 prefix:
+
+```sh
+ravel remote s3 ... pin-backup-push BACKUP_DIR --expect BACKUP_ID
+ravel remote s3 ... pin-backup-fetch BACKUP_ID --into NEW_DIR
+ravel pipeline recover-artifact-pin NEW_DIR --pin NAME \
+  --expect-backup BACKUP_ID --expect-artifact ARTIFACT_ID --into RECOVERED
+```
+
+This transfers one canonical manifest and one verified native pack. It
+does not copy source, publish a ref, need a live Runtime, or create
+approval evidence. The descriptor is exposed only after the complete
+pack identity and all immutable parts are confirmed. Fetch independently
+checks the exact manifest, every part and the complete pack before
+publishing a fresh directory. Use `--artifact-budget` for distinct logical
+artifact bytes and `--transfer-byte-budget` for the encoded pack plus
+manifest. The budgets are separate and applied before body transfer.
+Fetch retrieves the entire archive; selective recovery happens afterward.
+
+The [real RustFS holdout](../../research/exchange/S3_PORTABLE_PIN_BACKUP.jsonl)
+backed up a 34.9 MB Ravel executable and exact QOI image. The five-part
+archive was recovered after hiding the original Runtime and local backup.
+A second Runtime's identical archive uploaded no new body bytes. Garage
+2.6.0 refused initialization because the conditional-write prerequisite
+did not hold in that fixture; the existing explicit read-only mirror lane
+is separate.
