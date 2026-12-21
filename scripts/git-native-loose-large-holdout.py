@@ -22,7 +22,10 @@ def main():
     mode.add_argument("--packed", action="store_true", help="exercise a base Blob stored in a Git pack")
     mode.add_argument("--offset-delta", action="store_true",
                       help="exercise Git's same-pack deltas between real compiler-binary revisions")
+    mode.add_argument("--reference-delta", action="store_true",
+                      help="exercise object-name deltas entirely inside a checked Git pack")
     args = parser.parse_args()
+    delta = args.offset_delta or args.reference_delta
     candidate, old, qoi, real = (p.resolve(strict=True) for p in (
         args.ravel, args.baseline, args.qoi_git, args.large_file))
     assert real.stat().st_size > 128 << 20
@@ -55,7 +58,7 @@ def main():
         git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
             "-c", "commit.gpgSign=false", "commit", "-m", "Add one real toolchain binary")
         first_blob = git("rev-parse", f"HEAD:{payload.name}").strip().decode()
-        if args.offset_delta:
+        if delta:
             with payload.open("r+b") as changed:
                 changed.seek(payload.stat().st_size // 2)
                 byte = changed.read(1)[0]
@@ -75,8 +78,8 @@ def main():
         if args.packed:
             git("-c", "pack.window=0", "-c", "pack.depth=0", "gc", "--prune=now")
             assert not loose.exists()
-        if args.offset_delta:
-            git("-c", "core.bigFileThreshold=1g", "-c", "repack.useDeltaBaseOffset=true",
+        if delta:
+            git("-c", "core.bigFileThreshold=1g", "-c", f"repack.useDeltaBaseOffset={str(args.offset_delta).lower()}",
                 "repack", "-a", "-d", "-f", "--window=10", "--depth=10")
             git("prune-packed")
             for index in (source / ".git/objects/pack").glob("*.idx"):
@@ -84,12 +87,16 @@ def main():
                 for line in body.splitlines():
                     record = line.split()
                     if record and record[0] in (first_blob, blob) and len(record) == 7:
+                        with index.with_suffix(".pack").open("rb") as packed:
+                            packed.seek(int(record[4]))
+                            kind = (packed.read(1)[0] >> 4) & 7
+                        assert kind == (6 if args.offset_delta else 7), (record, kind)
                         observed_delta_rows.append(record)
             assert observed_delta_rows and not loose.exists(), "fixture must contain a genuine packed Blob delta"
         result = run([old, "--json", "git", "import", source, "--branch", "loose-fixture",
                       "--into", root / "old-refused"], root, disabled_git, ok=False)
         assert not (root / "old-refused").exists()
-        assert (b"--large-blob-budget" if args.packed or args.offset_delta else b"size bound") in result.stderr
+        assert (b"--large-blob-budget" if args.packed or delta else b"size bound") in result.stderr
 
         # No shell or external Git on PATH for the complete native cycle.
         native = root / "native"
@@ -122,6 +129,7 @@ def main():
             "exact_git_blob": blob,
             "loose_equivalent_encoded_bytes": encoded_length,
             "source_blob_representation": ("offset_delta_pack" if args.offset_delta
+                                           else "reference_delta_pack" if args.reference_delta
                                            else "nondelta_pack" if args.packed else "loose"),
             "source_delta_rows": observed_delta_rows,
             "final_payload_sha256": final_payload_sha256,
@@ -135,7 +143,7 @@ def main():
             "source_unavailable_during_native_verify_and_reverse": True,
             "native_objects": verified["objects"],
             "exact_git_strict_fsck": "pass",
-            "format_reference": ("https://git-scm.com/docs/gitformat-pack" if args.packed or args.offset_delta
+            "format_reference": ("https://git-scm.com/docs/gitformat-pack" if args.packed or delta
                                  else "https://git-scm.com/docs/gitformat-loose"),
         }, sort_keys=True))
 

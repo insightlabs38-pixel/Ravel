@@ -7797,3 +7797,126 @@ fn ordinary_git_migration_streams_oversized_base_blobs_without_an_external_execu
         git(&second_return, &["fsck", "--full", "--strict"]);
     }
 }
+
+#[test]
+fn sha256_self_contained_reference_delta_migrates_without_git() {
+    use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+    if !external_git() {
+        eprintln!("Git unavailable: the reference-delta fixture needs Git.");
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let source = source_with_algorithm(home, "delta-source", "sha256");
+    git(&source, &["config", "gc.auto", "0"]);
+    let length = (65 << 20) + 17;
+    let payload = source.join("large.dat");
+    let mut input = fs::File::create(&payload).unwrap();
+    input.set_len(length).unwrap();
+    input.write_all(b"immutable prefix").unwrap();
+    input.seek(SeekFrom::Start(length - 16)).unwrap();
+    input.write_all(b"immutable suffix").unwrap();
+    drop(input);
+    git(&source, &["add", "large.dat"]);
+    git(&source, &["commit", "-m", "large base"]);
+    let first = git(&source, &["rev-parse", "HEAD:large.dat"]);
+    let mut input = fs::OpenOptions::new().write(true).open(&payload).unwrap();
+    input.seek(SeekFrom::Start(length / 2)).unwrap();
+    input.write_all(b"an exact new interior").unwrap();
+    drop(input);
+    git(&source, &["add", "large.dat"]);
+    git(&source, &["commit", "-m", "large edited file"]);
+    let second = git(&source, &["rev-parse", "HEAD:large.dat"]);
+    let tip = git(&source, &["rev-parse", "HEAD"]);
+    git(
+        &source,
+        &[
+            "-c",
+            "core.bigFileThreshold=1g",
+            "-c",
+            "repack.useDeltaBaseOffset=false",
+            "repack",
+            "-a",
+            "-d",
+            "-f",
+            "--window=10",
+            "--depth=10",
+        ],
+    );
+    git(&source, &["prune-packed"]);
+    let mut reference = None;
+    for entry in fs::read_dir(source.join(".git/objects/pack")).unwrap() {
+        let index = entry.unwrap().path();
+        if index.extension().is_none_or(|ext| ext != "idx") {
+            continue;
+        }
+        let report = git(&source, &["verify-pack", "-v", index.to_str().unwrap()]);
+        for line in report.lines() {
+            let row: Vec<_> = line.split_ascii_whitespace().collect();
+            if row.len() != 7 || ![&*first, &*second].contains(&row[0]) {
+                continue;
+            }
+            let mut pack = fs::File::open(index.with_extension("pack")).unwrap();
+            pack.seek(SeekFrom::Start(row[4].parse().unwrap())).unwrap();
+            let mut header = [0];
+            pack.read_exact(&mut header).unwrap();
+            assert_eq!((header[0] >> 4) & 7, 7, "fixture has a genuine REF_DELTA");
+            reference = Some(row[0].to_owned());
+        }
+    }
+    let reference = reference.expect("Git must store one of the two large Blobs as REF_DELTA");
+    assert!(
+        !source
+            .join(".git/objects")
+            .join(&reference[..2])
+            .join(&reference[2..])
+            .exists()
+    );
+    let native = home.join("native");
+    let returned = home.join("returned.git");
+    let invoke = |at: &Path, arguments: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .current_dir(at)
+            .env("PATH", "")
+            .args(arguments)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{arguments:?}: {out:?}");
+    };
+    invoke(
+        home,
+        &[
+            "git",
+            "import",
+            source.to_str().unwrap(),
+            "--checkout",
+            "--into",
+            native.to_str().unwrap(),
+        ],
+    );
+    let offline = home.join("origin-offline");
+    fs::rename(source, offline).unwrap();
+    invoke(&native, &["verify", "--deep"]);
+    invoke(
+        &native,
+        &[
+            "git",
+            "export",
+            "--algorithm",
+            "sha256",
+            "--into",
+            returned.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(git(&returned, &["rev-parse", "HEAD"]), tip);
+    assert_eq!(git(&returned, &["rev-parse", "HEAD:large.dat"]), second);
+    assert_eq!(git(&returned, &["rev-parse", "HEAD~1:large.dat"]), first);
+    assert_eq!(
+        git(
+            &returned,
+            &["hash-object", native.join("large.dat").to_str().unwrap()]
+        ),
+        second
+    );
+    git(&returned, &["fsck", "--full", "--strict"]);
+}

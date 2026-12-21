@@ -698,7 +698,7 @@ pub struct GitCheckOptions {
     pub object_budget: Option<usize>,
     pub ref_budget: Option<usize>,
     pub large_blob_budget: Option<u64>,
-    /// Stream oversized loose and non-delta packed Blobs without an external Git process.
+    /// Stream oversized Blobs from loose objects and supported self-contained packs.
     pub stream_direct_blobs: bool,
 }
 

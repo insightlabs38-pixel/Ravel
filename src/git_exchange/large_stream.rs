@@ -154,8 +154,8 @@ pub(super) fn import_loose_blob(
 }
 
 /// Stream a packed Blob through a verified compressed byte region.
-/// Same-pack offset deltas use bounded private intermediates. Never call the object location helper that first expands the
-/// full body. All pack and index file opens stay under the admitted
+/// Same-pack deltas use bounded private intermediates. Avoid the object
+/// location helper that expands the full body. All pack and index file opens stay under the admitted
 /// common object directory.
 pub(super) fn import_direct_packed_blob(
     source: &gix::Repository,
@@ -291,12 +291,15 @@ pub(super) fn import_direct_packed_blob(
             crc: 0,
         };
         let entry = pack::data::Entry::from_read(&mut compressed, start, hash_size)?;
-        if matches!(entry.header, pack::data::entry::Header::OfsDelta { .. }) {
-            return import_offset_chain(file, &index, trailer_offset, start, id, length, pool);
+        if matches!(
+            entry.header,
+            pack::data::entry::Header::OfsDelta { .. } | pack::data::entry::Header::RefDelta { .. }
+        ) {
+            return import_pack_chain(file, &index, trailer_offset, start, id, length, pool);
         }
         if !matches!(entry.header, pack::data::entry::Header::Blob) {
             // A second admitted pack may store the same ID as a base or
-            // a self-contained same-pack offset chain.
+            // a self-contained delta chain.
             continue;
         }
         if entry.decompressed_size != length {
@@ -334,7 +337,7 @@ pub(super) fn import_direct_packed_blob(
         return Ok(native);
     }
     Err(unavailable(
-        "a checked base or same-pack offset delta is unavailable; use --large-blob-budget explicitly",
+        "a checked base or self-contained pack delta is unavailable; use --large-blob-budget explicitly",
     ))
 }
 
@@ -422,7 +425,28 @@ struct DeltaNode {
     base: Option<(u64, u64)>, // (pack offset, decoded base Blob bytes)
 }
 
-fn import_offset_chain(
+fn base_position(
+    entry: &gix::odb::pack::data::Entry,
+    index: &PackIndex,
+) -> io::Result<Option<u64>> {
+    use gix::odb::pack::data::entry::Header;
+    match entry.header {
+        Header::Blob => Ok(None),
+        Header::OfsDelta { base_distance } => entry
+            .checked_base_pack_offset(base_distance)
+            .map(Some)
+            .ok_or_else(|| invalid("Git offset delta does not refer to an earlier pack entry")),
+        Header::RefDelta { base_id } => index.lookup(base_id)
+            .map(|ordinal| Some(index.pack_offset_at_index(ordinal)))
+            .ok_or_else(|| io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Git pack delta base is outside the verified pack; use --large-blob-budget explicitly",
+            )),
+        _ => Err(invalid("same-pack Git delta has a non-Blob base")),
+    }
+}
+
+fn import_pack_chain(
     mut file: std::fs::File,
     index: &PackIndex,
     data_end: u64,
@@ -439,10 +463,16 @@ fn import_offset_chain(
     let algorithm = id.kind();
     let hash_size = algorithm.len_in_bytes();
     let mut chain = Vec::new();
+    let mut visited = std::collections::BTreeSet::new();
     let mut expected = length;
     let mut offset = start;
     let mut allowance = MAX_CHAIN_IO;
     loop {
+        // Object-name bases can point forward, so strictly descending
+        // offsets are not a valid invariant for a mixed-format chain.
+        if !visited.insert(offset) {
+            return Err(invalid("Git pack delta chain is cyclic"));
+        }
         if chain.len() == MAX_NODES {
             return Err(unsupported(
                 "same-pack delta depth exceeds native admission; use --large-blob-budget",
@@ -455,41 +485,26 @@ fn import_offset_chain(
             ));
         }
         let (entry, mut reader) = packed_decoder(&mut file, &region, hash_size)?;
-        let base = match entry.header {
-            Header::Blob => {
-                if entry.decompressed_size != expected {
-                    return Err(invalid(
-                        "same-pack delta base length differs from its header",
-                    ));
-                }
-                None
-            }
-            Header::OfsDelta { base_distance } => {
-                let next = entry
-                    .checked_base_pack_offset(base_distance)
-                    .filter(|&position| position < offset)
-                    .ok_or_else(|| {
-                        invalid("Git offset delta does not refer to an earlier pack entry")
-                    })?;
-                let (base_size, result) = super::pack_delta::sizes(&mut reader)?;
-                if result != expected {
-                    return Err(invalid(
-                        "Git offset delta output size differs from the selected object",
-                    ));
-                }
-                if entry.decompressed_size > result.saturating_mul(8).saturating_add(20) {
-                    return Err(invalid(
-                        "Git offset delta instruction bytes exceed the result's format bound",
-                    ));
-                }
-                Some((next, base_size))
-            }
-            Header::RefDelta { .. } => {
-                return Err(unsupported(
-                    "reference-based pack delta requires an explicit --large-blob-budget for trusted local Git",
+        let base = if let Some(next) = base_position(&entry, index)? {
+            let (base_size, result) = super::pack_delta::sizes(&mut reader)?;
+            if result != expected {
+                return Err(invalid(
+                    "Git pack delta output size differs from the selected object",
                 ));
             }
-            _ => return Err(invalid("same-pack Git delta has a non-Blob base")),
+            if entry.decompressed_size > result.saturating_mul(8).saturating_add(20) {
+                return Err(invalid(
+                    "Git pack delta instruction bytes exceed the result's format bound",
+                ));
+            }
+            Some((next, base_size))
+        } else {
+            if entry.decompressed_size != expected {
+                return Err(invalid(
+                    "same-pack delta base length differs from its header",
+                ));
+            }
+            None
         };
         allowance = allowance
             .checked_sub(entry.decompressed_size)
@@ -520,11 +535,11 @@ fn import_offset_chain(
         let mut hash = gix::hash::hasher(algorithm);
         hash.update(&objs::encode::loose_header(GitKind::Blob, node.result));
         if let Some((base_offset, bytes)) = node.base {
-            let Header::OfsDelta { base_distance } = entry.header else {
-                return Err(invalid("planned offset delta changed its packed type"));
-            };
-            if entry.checked_base_pack_offset(base_distance) != Some(base_offset) {
-                return Err(invalid("planned offset delta points to a different base"));
+            if base_position(&entry, index)
+                .map_err(|_| invalid("planned Git pack delta changed its base reference"))?
+                != Some(base_offset)
+            {
+                return Err(invalid("planned Git pack delta points to a different base"));
             }
             let mut stream = CountRead {
                 inner: decoder,
@@ -535,7 +550,7 @@ fn import_offset_chain(
             }
             let prior = previous
                 .as_mut()
-                .ok_or_else(|| invalid("planned offset delta has no verified base"))?;
+                .ok_or_else(|| invalid("planned Git pack delta has no verified base"))?;
             let mut writer = HashWrite {
                 inner: &mut out,
                 hash,
@@ -545,7 +560,7 @@ fn import_offset_chain(
                 || writer.hash.try_finalize().map_err(git_err)? != node.region.git
             {
                 return Err(invalid(
-                    "Git offset delta decoded length or exact result ID differs",
+                    "Git pack delta decoded length or exact result ID differs",
                 ));
             }
             finish_region(stream.inner, &node.region)?;
