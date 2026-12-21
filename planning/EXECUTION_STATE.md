@@ -26,21 +26,41 @@ the exact remote `develop`, one writer. Preserve CI attempts; do not promote
   [guarded retirement](research/storage/GUARDED_MIXED_PACK_RAVEL_QOI.json).
 - Native backups can be inspected without payload reads, fully checked without
   writing scratch repositories, or used to recover selected historical files
-  with an independent Project/Snapshot pin. Real raw and compact Project
-  archives returned the same three Git files. [Scope](subsystems/exchange/BACKUP_VERIFY.md).
+  with an independent Project/Snapshot pin. A raw or compact Project
+  archive can atomically recover mounted files from different owners;
+  both forms returned four exact files from independent Git histories. [Scope](subsystems/exchange/BACKUP_VERIFY.md).
 - The three audit fixes are in: branch roles must occur in restored refs,
   loopback request admission is shared, and artifacts have aggregate
   pre-I/O admission. Offline historical artifacts can serve exact ranges
   without source or Runtime. [Backup receipt](research/deployment/ROLLOUT_ARTIFACT_BACKUP.json).
 - Pinned backend fallback can restore both routes without changing the failed
   desired generation. [Real Docker job at 79973db](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50705914163/job/156465251428).
-  It is not rollback of application data or always-warm traffic.
+  Opt-in warm standby reused the exact previous process in
+  [real Docker qualification](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50710504737/job/156479692217).
+  This does not roll back application data.
 - Optional Linux restricted static execution has real enforcing-kernel proof
   for standalone and Project workloads; it is not a general sandbox or
   protected validation. [Provider scope](subsystems/ci/NATIVE_STATIC_POLICY.md).
 
+- An explicit output-directory declaration captured all 1,150 files of
+  pinned Ravel Rustdoc in one verified standalone artifact. It served an
+  exact loopback range; an older reader refused the new declaration
+  before creating a Runtime.
+  [Real qualification](research/ci/ARTIFACT_TREE_RUSTDOC.json).
+- Fixed-size independent Zstd frames made small offline projections cheaper
+  to decode but significantly expanded real Ravel/QOI backups. Neither
+  archive format nor default changed.
+  [Held experiment](research/exchange/PROJECT_ARCHIVE_SEEKABLE_GEOMETRY.md).
+
 ## Qualification
 
+- Exact `3de2803`: 804 combined Linux tests passed, zero failures, 97
+  dedicated ignores, both targeted reftable cases, the unchanged 1 MiB
+  stack, and the protected build/fetch/rollback dogfoods. The same source
+  passed [native Windows trusted Gitlink execution](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50713351143/job/156488668594)
+  and [real Docker standalone artifact lineage](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50713351185/job/156488669159).
+  Older failing Windows startup attempts are retained; the fix split
+  parser frames without changing flags or increasing the native stack.
 - Exact `e3ade72`: 798 combined local tests passed, 0 failures, 97 dedicated
   ignores, both targeted reftable cases, unchanged 1 MiB stack and integrated
   dogfoods. Hosted default, Signing, S3 and Windows trusted pipeline passed.

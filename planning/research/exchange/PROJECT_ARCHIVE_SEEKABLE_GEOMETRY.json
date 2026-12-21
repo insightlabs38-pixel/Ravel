@@ -1,0 +1,128 @@
+{
+  "independent_reproducer": {
+    "exact_distinct_body_bytes": 188925,
+    "exact_selected_records": 10,
+    "measured_catalog_bytes": 486488,
+    "path_hashes": {
+      "engine/Cargo.toml": "a9413897cc97ddbf74db2a4f73353cd75873914848d9792cc02b4cf0770769dd",
+      "engine/scripts/portable_demo.py": "41adae82d3e3e5482d3a682154023ec8a8f375e8339d0698d36a6b29e20f5946",
+      "engine/src/project_exchange.rs": "395c0718bb0823449260ed245b621cce108a88fdf0547e1ea37dba8fa6a43c4d",
+      "image/qoi.h": "7de6fca1a285b1c20d38f2723dec8b774eb9f144edb9710800a95feeea09375a"
+    },
+    "project": "061c9055-fd70-415c-88a2-9c5b6feff4bc",
+    "raw_catalog_bytes": 618224,
+    "snapshot": "35c2dc150a9ef9eaa6aaacc9a7a46ff4a0d37b7105fb8883ddb03c08e3b780cc",
+    "stored_records": 12616,
+    "trials": [
+      {
+        "decoded_working_set": 1572864,
+        "frame_bytes": 131072,
+        "frames": 1114,
+        "layout_with_index": 45075929,
+        "needed_frames": 12,
+        "raw_encoded_bytes": 44580512,
+        "requested_wire_bytes": 947078
+      },
+      {
+        "decoded_working_set": 5767168,
+        "frame_bytes": 524288,
+        "frames": 279,
+        "layout_with_index": 39274392,
+        "needed_frames": 11,
+        "raw_encoded_bytes": 38785655,
+        "requested_wire_bytes": 1816095
+      },
+      {
+        "decoded_working_set": 18874368,
+        "frame_bytes": 2097152,
+        "frames": 70,
+        "layout_with_index": 30669828,
+        "needed_frames": 9,
+        "raw_encoded_bytes": 30182763,
+        "requested_wire_bytes": 4116322
+      },
+      {
+        "decoded_working_set": 50331648,
+        "frame_bytes": 8388608,
+        "frames": 18,
+        "layout_with_index": 20578979,
+        "needed_frames": 6,
+        "raw_encoded_bytes": 20092330,
+        "requested_wire_bytes": 7282656
+      },
+      {
+        "decoded_working_set": 145917252,
+        "frame_bytes": 145917252,
+        "frames": 1,
+        "layout_with_index": 16067487,
+        "needed_frames": 1,
+        "raw_encoded_bytes": 15580974,
+        "requested_wire_bytes": 16067487
+      }
+    ],
+    "uncompressed": 145917252
+  },
+  "original": {
+    "exact_distinct_body_bytes": 188925,
+    "exact_selected_records": 10,
+    "measured_catalog_bytes": 486386,
+    "path_hashes": {
+      "engine/Cargo.toml": "a9413897cc97ddbf74db2a4f73353cd75873914848d9792cc02b4cf0770769dd",
+      "engine/scripts/portable_demo.py": "41adae82d3e3e5482d3a682154023ec8a8f375e8339d0698d36a6b29e20f5946",
+      "engine/src/project_exchange.rs": "395c0718bb0823449260ed245b621cce108a88fdf0547e1ea37dba8fa6a43c4d",
+      "image/qoi.h": "7de6fca1a285b1c20d38f2723dec8b774eb9f144edb9710800a95feeea09375a"
+    },
+    "project": "932bf105-c67b-4553-9e20-0cc30d852707",
+    "raw_catalog_bytes": 618224,
+    "snapshot": "1a35d8fe3dd2d906a6b89c9e1e12f931f2996d4ce4ce08a0ca5019113667873b",
+    "stored_records": 12616,
+    "trials": [
+      {
+        "decoded_working_set": 1572864,
+        "frame_bytes": 131072,
+        "frames": 1114,
+        "layout_with_index": 45036136,
+        "needed_frames": 12,
+        "raw_encoded_bytes": 44540821,
+        "requested_wire_bytes": 971433
+      },
+      {
+        "decoded_working_set": 5242880,
+        "frame_bytes": 524288,
+        "frames": 279,
+        "layout_with_index": 39371980,
+        "needed_frames": 10,
+        "raw_encoded_bytes": 38883345,
+        "requested_wire_bytes": 1812014
+      },
+      {
+        "decoded_working_set": 17990980,
+        "frame_bytes": 2097152,
+        "frames": 70,
+        "layout_with_index": 30523161,
+        "needed_frames": 9,
+        "raw_encoded_bytes": 30036198,
+        "requested_wire_bytes": 3916704
+      },
+      {
+        "decoded_working_set": 53642564,
+        "frame_bytes": 8388608,
+        "frames": 18,
+        "layout_with_index": 20407472,
+        "needed_frames": 7,
+        "raw_encoded_bytes": 19920925,
+        "requested_wire_bytes": 7798574
+      },
+      {
+        "decoded_working_set": 145917252,
+        "frame_bytes": 145917252,
+        "frames": 1,
+        "layout_with_index": 16152534,
+        "needed_frames": 1,
+        "raw_encoded_bytes": 15666123,
+        "requested_wire_bytes": 16152534
+      }
+    ],
+    "uncompressed": 145917252
+  }
+}

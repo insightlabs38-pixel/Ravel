@@ -90,3 +90,12 @@ Keep storage representation research separate from logical identity. Compare imm
   large local-only packs, measure a capability-bound immutable
   projection against this copy and a Git dissociated clone. Do not
   reopen path-named alternates while resolving an active object.
+
+
+- **Seekable compact Project archive layout (held).** On independently
+  pinned Ravel and QOI histories, 8 MiB frames decoded 53.64 MB instead
+  of 259.88 MB for four exact files, but expanded the stored backup
+  from 15.89 to 20.41 MB even before a production format. Smaller frames
+  traded away more compression. Revisit with a paged catalog and
+  content-aware frame assignment, not a new default today.
+  [Reproducer and raw receipt](../research/exchange/PROJECT_ARCHIVE_SEEKABLE_GEOMETRY.md).
