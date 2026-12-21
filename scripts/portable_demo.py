@@ -111,19 +111,30 @@ def verify_project(binary, scratch, program):
         raise ValueError("binary lost independent pins or a mounted native diff")
     archive = scratch / "portable review fixture.ravel"
     cli(project, "project", "bundle", later, "--compact", "--into", archive)
+    named = scratch / "portable named recovery.ravel"
+    owner = cli(project, "project", "bundle-refs", "--into", named)["exchange"]["project"]
     program.rename(scratch / "native repo offline")
     helper.rename(scratch / "portable helper offline")
     layout = cli(project, "project", "workspace", "compare", "before", "after", "--layout-only")["workspace_diff"]
     if (layout["files"] is not None or layout["manifest_change"] != report["manifest_change"]
             or dirty.read_bytes() != b"local independent edit\n"):
         raise ValueError("offline layout comparison changed checkout state")
+    selected = scratch / "portable recovered path"
+    path = cli(scratch, "project", "recover-bundle-paths", named, "--expect-project", owner,
+               "--expect-snapshot", first, "--component", "support", "--path", "support.txt",
+               "--into", selected)["project_archive_path_export"]
+    if (path["full_archive_verified"] or path["selection"]["snapshot"] != first
+            or (selected / "support.txt").read_bytes() != b"portable independent file\n"
+            or sorted(p.name for p in selected.iterdir()) != ["support.txt"]):
+        raise ValueError("portable fixture could not recover the pinned historical file")
     restored = scratch / "portable restore"
     cli(scratch, "project", "restore", archive, "--into", restored)
     proof = cli(restored, "project", "doctor", later, "--deep")["verification"]
     if proof["snapshot"] != later or proof["repositories"] != 2:
         raise ValueError("binary did not restore the exact two-owner Snapshot")
     return {"portable_project_proof": "two_owner_snapshot_and_read_only_workspace",
-            "offline_mount": "settings", "unchanged_pins": True, "revision_snapshot": later}
+            "offline_mount": "settings", "unchanged_pins": True,
+            "offline_historical_path": first, "revision_snapshot": later}
 
 
 def main():
@@ -146,7 +157,7 @@ def main():
         else:
             print("Switched native branches and deep-verified the standalone clone.")
             print("Moved the support component without changing either committed pin.")
-            print("Preserved a dirty workspace edit and deep-verified offline recovery of both repositories.")
+            print("Preserved a dirty edit, recovered one historical file, and deep-verified both offline repositories.")
             print(f"Recovered Project Snapshot {proof['revision_snapshot']}")
     except (ValueError, KeyError, OSError, subprocess.CalledProcessError) as exc:
         parser.exit(1, f"Ravel demonstration failed: {exc}\n")
