@@ -122,7 +122,12 @@ native projection. Omitted owners can remain offline. A focused Run
 cannot approve a protected update. A full Run still performs its normal
 Snapshot capture before narrowing each scoped task's private checkout.
 The [Ravel and QOI holdout](../internal/development/planning/research/ci/SCOPED_FRESH_NATIVE_INPUTS_RAVEL_QOI.json)
-records the exact selected bytes and independent fresh outputs.
+records the exact selected bytes and independent fresh outputs. The combined
+capture handles each task's declared paths without a small task-union limit,
+subject to aggregate source and path budgets. A
+[Ravel and ripgrep run](../internal/development/planning/research/ci/WIDE_FOCUSED_PROJECT_RAVEL_RIPGREP.json)
+captured 1,063 exact paths and reproduced nine artifact identities with the
+unselected QOI owner offline.
 
 For native Windows trusted-host Runs, a complete source checkout can
 include a checked relative link within its own component. Windows must

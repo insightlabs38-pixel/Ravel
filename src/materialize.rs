@@ -47,7 +47,7 @@ pub(crate) use lfs::{LfsPlan, open_lfs_store};
 pub(crate) const MAX_LINK_TARGET: u64 = 4096;
 const MARKER: &str = ".ravel";
 pub(crate) const MAX_ENTRIES: usize = 1_000_000;
-const PATH_BUDGET: usize = 64 << 20;
+pub(crate) const PATH_BUDGET: usize = 64 << 20;
 
 #[derive(Debug, Serialize)]
 pub struct Materialized {
@@ -301,7 +301,8 @@ impl Repository {
         commit: ObjectId,
         paths: &[RepoPath],
     ) -> io::Result<ScopedInputs> {
-        self.scoped_inputs_for_mount(commit, paths, false)
+        let selection = selected_paths(paths)?;
+        self.capture_scoped_inputs(commit, paths, Some(selection))
     }
 
     #[cfg(unix)]
@@ -311,17 +312,29 @@ impl Repository {
         paths: &[RepoPath],
         whole: bool,
     ) -> io::Result<ScopedInputs> {
+        let selection = if whole {
+            None
+        } else {
+            // The separate declared-path admission belongs to the composed
+            // capture. Keep the normal sparse-export CLI selection cap.
+            Some(selected_paths_with_limit(paths, MAX_ENTRIES)?)
+        };
+        self.capture_scoped_inputs(commit, paths, selection)
+    }
+
+    #[cfg(unix)]
+    fn capture_scoped_inputs(
+        &self,
+        commit: ObjectId,
+        paths: &[RepoPath],
+        selection: Option<BTreeSet<String>>,
+    ) -> io::Result<ScopedInputs> {
         let tree = self
             .inspect_revision(&Revision::Commit(commit))?
             .commit
             .root;
-        let selection = if whole {
-            None
-        } else {
-            Some(selected_paths(paths)?)
-        };
         let manifest = Manifest::collect(self, tree, selection.as_ref())?;
-        if whole && paths.iter().any(|p| !manifest.entries.contains_key(p)) {
+        if selection.is_none() && paths.iter().any(|p| !manifest.entries.contains_key(p)) {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 "a declared input path does not exist in the selected mount",

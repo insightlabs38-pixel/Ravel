@@ -916,6 +916,17 @@ needs=['prepare']
 #[cfg(unix)]
 #[test]
 fn focused_project_run_can_omit_an_offline_unaffected_owner() {
+    focused_project_projection(1, 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn focused_project_run_projects_more_than_a_thousand_declared_paths() {
+    focused_project_projection(9, 120);
+}
+
+#[cfg(unix)]
+fn focused_project_projection(tasks: usize, input_count: usize) {
     use ravel::{
         format::Identity,
         project::{ComponentSpec, Project},
@@ -923,7 +934,7 @@ fn focused_project_run_can_omit_an_offline_unaffected_owner() {
         run_store::RunStore,
         selector::Revision,
     };
-    use std::{collections::BTreeMap, fs, process::Command};
+    use std::{collections::BTreeMap, fmt::Write as _, fs, process::Command};
 
     let temp = tempfile::tempdir().unwrap();
     let project_root = temp.path().join("project");
@@ -936,33 +947,74 @@ fn focused_project_run_can_omit_an_offline_unaffected_owner() {
         seconds: 1,
         offset_minutes: 0,
     };
-    let definition = r#"schema=1
+    let files: Vec<Vec<_>> = (0..tasks)
+        .map(|i| {
+            (0..input_count)
+                .map(|j| format!("group-{i:02}/input-{j:03}.txt"))
+                .collect()
+        })
+        .collect();
+    let mut definition = r#"schema=1
 name="focused"
 isolated_jobs=2
-[[tasks]]
-name="site"
-argv=["/bin/sh","-ec","test ! -e deps/offline; cp apps/site/input.txt out"]
-inputs=["apps/site/input.txt"]
-outputs=["out"]
-deterministic_host_cache=true
 [[tasks]]
 name="docs"
 argv=["/bin/sh","-ec","cp deps/offline/input.txt manual"]
 inputs=["deps/offline/input.txt"]
 outputs=["manual"]
 deterministic_host_cache=true
-"#;
+"#
+    .to_owned();
+    for (i, inputs) in files.iter().enumerate() {
+        let mut script = "test ! -e deps/offline; test ! -e apps/site/unrelated; ".to_owned();
+        if tasks > 1 {
+            let other = &files[(i + 1) % tasks][0];
+            write!(script, "test ! -e apps/site/{other}; ").unwrap();
+        }
+        for path in inputs {
+            write!(script, "test -f apps/site/{path}; ").unwrap();
+        }
+        write!(script, "cp apps/site/{} out", inputs[0]).unwrap();
+        let selected: Vec<_> = inputs
+            .iter()
+            .map(|path| format!("apps/site/{path}"))
+            .collect();
+        writeln!(
+            definition,
+            r#"[[tasks]]
+name="site-{i:02}"
+argv={}
+inputs={}
+outputs=["out"]
+deterministic_host_cache=true"#,
+            serde_json::json!(["/bin/sh", "-ec", script]),
+            serde_json::json!(selected),
+        )
+        .unwrap();
+    }
     let mut keep = None;
     for (name, mount) in [("site", "apps/site"), ("docs", "deps/offline")] {
         let path = temp.path().join(name);
         fs::create_dir(&path).unwrap();
         let repo = Repository::initialize(&path).unwrap();
-        fs::write(path.join("input.txt"), b"baseline").unwrap();
-        let mut stage = vec!["input.txt".parse().unwrap()];
-        if name == "site" {
-            fs::write(path.join("pipeline.toml"), definition).unwrap();
-            stage.push("pipeline.toml".parse().unwrap());
-        }
+        let stage = if name == "site" {
+            fs::write(path.join("pipeline.toml"), &definition).unwrap();
+            fs::write(path.join("unrelated"), b"not an input").unwrap();
+            let mut stage = vec![
+                "pipeline.toml".parse().unwrap(),
+                "unrelated".parse().unwrap(),
+            ];
+            for file in files.iter().flatten() {
+                let target = path.join(file);
+                fs::create_dir_all(target.parent().unwrap()).unwrap();
+                fs::write(target, b"baseline").unwrap();
+                stage.push(file.parse().unwrap());
+            }
+            stage
+        } else {
+            fs::write(path.join("input.txt"), b"baseline").unwrap();
+            vec!["input.txt".parse().unwrap()]
+        };
         repo.stage_files(stage).unwrap();
         repo.commit_staged(&branch, id.clone(), b"start".to_vec())
             .unwrap();
@@ -987,9 +1039,13 @@ deterministic_host_cache=true
     };
     let initial = snapshot(None, &BTreeMap::new());
     let (site, repo) = keep.unwrap();
-    fs::write(site.join("input.txt"), b"new bytes").unwrap();
-    repo.stage_files(vec!["input.txt".parse().unwrap()])
-        .unwrap();
+    let mut edits = Vec::new();
+    for (i, inputs) in files.iter().enumerate() {
+        let first = &inputs[0];
+        fs::write(site.join(first), format!("new bytes {i:02}")).unwrap();
+        edits.push(first.parse().unwrap());
+    }
+    repo.stage_files(edits).unwrap();
     let commit = repo
         .commit_staged(&branch, id, b"site only".to_vec())
         .unwrap();
@@ -1025,21 +1081,32 @@ deterministic_host_cache=true
     let proof = &receipt["impact"]["source_projection"];
     assert_eq!(
         proof["declared_paths"],
-        serde_json::json!(["apps/site/input.txt"])
+        serde_json::json!(
+            files
+                .iter()
+                .flatten()
+                .map(|path| format!("apps/site/{path}"))
+                .collect::<Vec<_>>()
+        )
     );
-    assert_eq!(proof["source_bytes"], 9);
+    assert_eq!(proof["source_bytes"], tasks * (12 + 8 * (input_count - 1)));
     assert_eq!(proof["input_view"].as_str().unwrap().len(), 64);
     assert_eq!(receipt["impact"]["full"], false);
     let store = RunStore::open_read_only(&project_root.join(".ravel-project")).unwrap();
     let id = receipt["id"].as_str().unwrap().parse().unwrap();
     let artifacts = store.run_artifacts(id).unwrap();
-    assert_eq!(artifacts.len(), 1);
-    assert_eq!(artifacts[0].0, "site");
-    let output = temp.path().join("checked-output");
-    store
-        .materialize_artifact(artifacts[0].1.id.parse().unwrap(), &output)
-        .unwrap();
-    assert_eq!(fs::read(output.join("out")).unwrap(), b"new bytes");
+    assert_eq!(artifacts.len(), tasks);
+    for (i, (task, artifact)) in artifacts.iter().enumerate() {
+        assert_eq!(task, &format!("site-{i:02}"));
+        let output = temp.path().join(format!("checked-output-{i:02}"));
+        store
+            .materialize_artifact(artifact.id.parse().unwrap(), &output)
+            .unwrap();
+        assert_eq!(
+            fs::read(output.join("out")).unwrap(),
+            format!("new bytes {i:02}").as_bytes()
+        );
+    }
     let unavailable = run(false);
     assert!(!unavailable.status.success());
     assert_eq!(project.snapshot_ref(&branch).unwrap(), Some(target));

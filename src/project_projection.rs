@@ -2,7 +2,7 @@
 //! Omitted components are never opened or made visible to the runner.
 use crate::{
     io::publish_new,
-    materialize::ScopedInputs,
+    materialize::{PATH_BUDGET, ScopedInputs},
     object::ObjectId,
     path::RepoPath,
     project::{Project, bindings},
@@ -82,7 +82,7 @@ impl Project {
                 paths.insert(path);
             }
         }
-        if !(1..=128).contains(&paths.len()) {
+        if paths.is_empty() {
             return Ok(None);
         }
         let paths: Vec<_> = paths.into_iter().collect();
@@ -124,45 +124,33 @@ impl Project {
         snapshot: ObjectId,
         picks: &[RepoPath],
     ) -> io::Result<ProjectInputs> {
-        if !(1..=128).contains(&picks.len())
-            || picks.iter().collect::<BTreeSet<_>>().len() != picks.len()
-        {
-            return Err(invalid(
-                "Project projection requires 1–128 distinct declared paths",
-            ));
+        let mut declared_weight = PATH_BUDGET;
+        let mut distinct = BTreeSet::new();
+        for path in picks {
+            declared_weight = declared_weight
+                .checked_sub(path.as_str().len() + 96)
+                .ok_or_else(|| invalid("Project projection exceeds its declared path budget"))?;
+            if !distinct.insert(path) {
+                return Err(invalid("Project projection repeats a declared path"));
+            }
         }
+        if distinct.is_empty() {
+            return Err(invalid("Project projection requires a declared path"));
+        }
+        drop(distinct);
         let snapshot = self.resolve_snapshot(&SnapshotSelector::Id(snapshot))?;
         let manifest = self.snapshot_manifest(snapshot.manifest)?;
-        let mut chosen = BTreeMap::<usize, MountSelection>::new();
-        for path in picks {
-            let full = path.as_str();
-            let mut recognized = false;
-            for (index, component) in manifest.manifest.components.iter().enumerate() {
-                let mount = component.mount.as_str();
-                if full == mount || below(mount, full).is_some() {
-                    chosen.entry(index).or_default().whole = true;
-                    recognized = true;
-                } else if let Some(suffix) = below(full, mount) {
-                    chosen
-                        .entry(index)
-                        .or_default()
-                        .paths
-                        .push(suffix.parse().map_err(io::Error::other)?);
-                    recognized = true;
-                }
-            }
-            if !recognized {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!(
-                        "Project projection path is outside published component mounts: {full}"
-                    ),
-                ));
-            }
-        }
+        let mount_index: BTreeMap<_, _> = manifest
+            .manifest
+            .components
+            .iter()
+            .enumerate()
+            .map(|(index, component)| (component.mount.as_str(), index))
+            .collect();
+        let chosen = select_mounts(&mount_index, picks)?;
         let local = bindings(&self.connection()?)?;
         let mut mounts = BTreeMap::new();
-        let mut remaining = 64usize << 20;
+        let mut remaining = PATH_BUDGET;
         for (index, selection) in chosen {
             let component = &manifest.manifest.components[index];
             let pin = snapshot.pins[index];
@@ -219,8 +207,48 @@ impl Project {
     }
 }
 
-fn below<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
-    path.strip_prefix(prefix)?.strip_prefix('/')
+/// An exact selector can name one mount, lie inside one non-overlapping
+/// mount, or name an ancestor of several mounts. Seek by component boundary
+/// rather than testing every declared task path against every component.
+fn select_mounts(
+    index: &BTreeMap<&str, usize>,
+    paths: &[RepoPath],
+) -> io::Result<BTreeMap<usize, MountSelection>> {
+    let mut chosen = BTreeMap::<usize, MountSelection>::new();
+    for path in paths {
+        let full = path.as_str();
+        if let Some(&mount) = index.get(full) {
+            chosen.entry(mount).or_default().whole = true;
+            continue;
+        }
+        if let Some((mount, suffix)) = full.rmatch_indices('/').find_map(|(cut, _)| {
+            index
+                .get(&full[..cut])
+                .map(|&mount| (mount, &full[cut + 1..]))
+        }) {
+            chosen
+                .entry(mount)
+                .or_default()
+                .paths
+                .push(suffix.parse().map_err(io::Error::other)?);
+            continue;
+        }
+        let prefix = format!("{full}/");
+        let mut descendants = index
+            .range(prefix.as_str()..)
+            .take_while(|(mount, _)| mount.starts_with(&prefix))
+            .peekable();
+        if descendants.peek().is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("Project projection path is outside published component mounts: {full}"),
+            ));
+        }
+        for (_, &mount) in descendants {
+            chosen.entry(mount).or_default().whole = true;
+        }
+    }
+    Ok(chosen)
 }
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
