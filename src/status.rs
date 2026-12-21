@@ -400,37 +400,8 @@ fn compare_file_buffered<const STATUS_LINKS: bool>(
     };
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if STATUS_LINKS && expected.0 == Mode::Symlink && meta.is_symlink() {
-        use cap_std::fs::MetadataExt as _;
-        use std::os::unix::ffi::OsStrExt as _;
-        let target = match parent.read_link_contents(leaf) {
-            Ok(target) => target,
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::InvalidInput
-                ) =>
-            {
-                return changed_during_scan();
-            }
-            Err(error) => return Err(error),
-        };
-        let after = match parent.symlink_metadata(leaf) {
-            Ok(after) => after,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return changed_during_scan(),
-            Err(error) => return Err(error),
-        };
-        if !after.is_symlink()
-            || meta.ino() != after.ino()
-            || meta.dev() != after.dev()
-            || meta.mtime() != after.mtime()
-            || meta.mtime_nsec() != after.mtime_nsec()
-        {
-            return changed_during_scan();
-        }
-        return Ok(
-            (crate::object::blob_id(target.as_os_str().as_bytes()) != expected.1)
-                .then_some(Change::Modified),
-        );
+        let target = crate::native_link::observe_worktree_target(parent, leaf, &meta)?;
+        return Ok((crate::object::blob_id(&target) != expected.1).then_some(Change::Modified));
     }
     if !meta.is_file() || !matches!(expected.0, Mode::File | Mode::Executable) {
         return Ok(Some(Change::TypeChanged));

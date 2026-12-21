@@ -1,4 +1,4 @@
-//! A typed symbolic link edit to an inactive branch, never a checkout operation.
+//! Checked native link observation and typed link edits on inactive branches.
 use crate::{
     format::{Commit, Identity, Kind, MetadataObject, Mode},
     index::StagedEntry,
@@ -9,6 +9,53 @@ use crate::{
 };
 use serde::Serialize;
 use std::io;
+
+/// Observe a leaf link's literal bytes without opening its target. A
+/// concurrent name or metadata change must not look like a stable edit.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn observe_worktree_target(
+    parent: &cap_std::fs::Dir,
+    leaf: &std::path::Path,
+    before: &cap_std::fs::Metadata,
+) -> io::Result<Vec<u8>> {
+    use cap_std::fs::MetadataExt as _;
+    use std::os::unix::ffi::OsStringExt as _;
+
+    let unstable = || {
+        io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "symbolic link changed during inspection",
+        )
+    };
+    let target = parent.read_link_contents(leaf).map_err(|error| {
+        if matches!(
+            error.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::InvalidInput
+        ) {
+            unstable()
+        } else {
+            error
+        }
+    })?;
+    let after = parent.symlink_metadata(leaf).map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            unstable()
+        } else {
+            error
+        }
+    })?;
+    if !after.is_symlink()
+        || before.ino() != after.ino()
+        || before.dev() != after.dev()
+        || before.mtime() != after.mtime()
+        || before.mtime_nsec() != after.mtime_nsec()
+        || before.ctime() != after.ctime()
+        || before.ctime_nsec() != after.ctime_nsec()
+    {
+        return Err(unstable());
+    }
+    Ok(target.into_os_string().into_vec())
+}
 
 pub struct LinkRecordRequest<'a> {
     pub branch: &'a BranchName,

@@ -6246,10 +6246,20 @@ fn fresh_git_checkout_materializes_only_checked_native_links() {
             .unwrap()
             .is_empty()
     );
+    assert!(
+        cli(&into, &["diff", "--path", "file-link"])["paths"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
     fs::remove_file(into.join("file-link")).unwrap();
     symlink("nested/other", into.join("file-link")).unwrap();
     let changed = cli(&into, &["status", "--tracked-only", "--path", "file-link"]);
     assert_eq!(changed["paths"][0]["working"], "modified");
+    let diff = cli(&into, &["diff", "--path", "file-link"]);
+    assert_eq!(diff["paths"][0]["kind"], "modify");
+    assert_eq!(diff["paths"][0]["old_mode"], diff["paths"][0]["new_mode"]);
+    assert_ne!(diff["paths"][0]["before"], diff["paths"][0]["after"]);
     fs::remove_file(into.join("file-link")).unwrap();
     fs::write(into.join("file-link"), b"nested/core").unwrap();
     let changed = cli(&into, &["status", "--path", "file-link"]);

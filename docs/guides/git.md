@@ -38,3 +38,9 @@ and a fresh native Snapshot. It does not confer the original Project's
 approval, Runs, or rollout state.
 
 See the [local exchange scope and receipts](../internal/development/planning/subsystems/exchange/GIT_EXCHANGE.md).
+
+When a checked fresh link checkout is supported on Linux or macOS,
+worktree `status` and `diff` observe the literal link target without
+opening the target file. A changed target is different from a new
+ordinary file with the same text. This does not enable writable native
+link transitions on Windows or every in-place operation.

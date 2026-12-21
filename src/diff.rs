@@ -144,7 +144,7 @@ impl Repository {
         } else {
             let root = Dir::open_ambient_dir(&self.info().root, ambient_authority())?;
             for (path, old) in staged {
-                match capture(&root, &path)? {
+                match capture(&root, &path, old.0)? {
                     Working::File(new, content) if new != old => {
                         let text = if old.1 == new.1 {
                             compare_lines(Some(b""), Some(b""), false)
@@ -561,7 +561,7 @@ enum Working {
     Incompatible,
 }
 
-fn capture(root: &Dir, path: &RepoPath) -> io::Result<Working> {
+fn capture(root: &Dir, path: &RepoPath, _expected: Mode) -> io::Result<Working> {
     let (parent, name) = path
         .as_str()
         .rsplit_once('/')
@@ -577,6 +577,19 @@ fn capture(root: &Dir, path: &RepoPath) -> io::Result<Working> {
     }
     match location.symlink_metadata(name) {
         Ok(m) if m.is_file() => (),
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        Ok(m) if m.is_symlink() && _expected == Mode::Symlink => {
+            let bytes = crate::native_link::observe_worktree_target(
+                &location,
+                std::path::Path::new(name),
+                &m,
+            )?;
+            let id = crate::object::blob_id(&bytes);
+            return Ok(Working::File(
+                (Mode::Symlink, id),
+                (bytes.len() <= TEXT_LIMIT).then_some(bytes),
+            ));
+        }
         Ok(_) => return Ok(Working::Incompatible),
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Working::Missing),
         Err(e) => return Err(e),
