@@ -124,11 +124,14 @@ pub(crate) fn translate_bound_tree(
         .checked_sub(used_before_tree)
         .ok_or_else(|| invalid("bound Git tree exceeds decoded input budget"))?;
     let (native, used, large_left) = pool.populate_provisional(|pool| {
+        let mut blob_ingest = None;
+        let mut metadata_ingest = None;
         let mut reader = ImportReader {
             git: &git,
             pool,
-            blob_ingest: None,
-            metadata_ingest: None,
+            blob_ingest: &mut blob_ingest,
+            metadata_ingest: &mut metadata_ingest,
+            adaptive_pool: None,
             map: HashMap::new(),
             limits: ImportLimits {
                 total_bytes: Some(tree_budget),

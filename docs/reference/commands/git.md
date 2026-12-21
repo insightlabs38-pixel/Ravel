@@ -123,6 +123,8 @@ Options:
           Store ordinary history Blobs directly in verified compact packs
       --group-metadata
           Group a bounded cohort of history Trees and Commits before publication
+      --loose
+          Keep imported records loose instead of packing when history grows
       --local-partial
           Read shallow or partial local history offline. Missing objects are never fetched
       --missing-from <MISSING_FROM>

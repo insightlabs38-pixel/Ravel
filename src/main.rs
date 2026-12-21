@@ -510,6 +510,9 @@ struct GitImportArgs {
     /// Group a bounded cohort of history Trees and Commits before publication.
     #[arg(long)]
     group_metadata: bool,
+    /// Keep imported records loose instead of packing when history grows.
+    #[arg(long, conflicts_with_all = ["compact_blobs", "group_metadata"])]
+    loose: bool,
     /// Read shallow or partial local history offline. Missing objects are never fetched.
     #[arg(long, conflicts_with_all = ["linked_common", "complete_donor", "from_commit"])]
     local_partial: bool,
@@ -2353,6 +2356,7 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
             preserve_device_names,
             compact_blobs,
             group_metadata,
+            loose,
             local_partial,
             missing_from,
             from_commit,
@@ -2371,6 +2375,10 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
                 preserve_device_names: *preserve_device_names,
                 compact_blobs: *compact_blobs,
                 group_metadata: *group_metadata,
+                adaptive_storage: cfg!(any(target_os = "linux", target_os = "macos", windows))
+                    && !*loose
+                    && !*compact_blobs
+                    && !*group_metadata,
                 large_blob_budget: *large_blob_budget,
                 ref_budget: ref_budget.map(|n| n as usize),
                 object_budget: *object_budget,
@@ -2444,7 +2452,8 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
                     branch.as_ref(),
                     options,
                 )?
-            } else if *preserve_object_tags
+            } else if options.adaptive_storage
+                || *preserve_object_tags
                 || *checkout_safe_links
                 || *preserve_encoding
                 || *preserve_device_names

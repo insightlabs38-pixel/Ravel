@@ -1,0 +1,222 @@
+{
+  "scope": "Pinned Linux Git ingestion comparison; one run per layout, not an import-speed claim.",
+  "base": "90d0dac4cc2913aa2a9d6646d3b24b077a52fb94ab665ccb5ca80e378c66c628",
+  "command": "scripts/git-adaptive-ingest-holdout.py",
+  "checks": [
+    "deep native verification",
+    "same exported Git tip and ordered ancestry",
+    "independent git fsck --full --strict"
+  ],
+  "sources": {
+    "ravel": {
+      "expected": "packed",
+      "source_ancestry_sha256": "3a1ad8552834391ebc57861ac0f66f98937f370848d13b12411bf2b5348539c5",
+      "source_format": "sha256",
+      "source_tip": "cf919224d683d58fd58673ac713cababc886e4d04d331a415bad2200b4d423e3",
+      "trials": [
+        {
+          "exact_git_head_and_ancestry": true,
+          "import": {
+            "algorithm": "sha256",
+            "branches": 1,
+            "compact_packs": 0,
+            "head": "main",
+            "ignored_refs": 0,
+            "mapped_objects": 12429,
+            "preserved_device_names": 0,
+            "preserved_merge_tags": 0,
+            "tags": 0,
+            "worktree_materialized": false
+          },
+          "mode": "loose",
+          "pool": {
+            "allocated_bytes": 184537088,
+            "files": 12430,
+            "logical_bytes": 150377935
+          },
+          "seconds": 24.309717,
+          "strict_git_fsck": true,
+          "verified_objects": {
+            "blobs": 5651,
+            "commits": 871,
+            "tags": 0,
+            "trees": 5907
+          }
+        },
+        {
+          "exact_git_head_and_ancestry": true,
+          "import": {
+            "algorithm": "sha256",
+            "branches": 1,
+            "compact_packs": 1,
+            "grouped_metadata": {
+              "bytes": 11523704,
+              "records": 6745
+            },
+            "head": "main",
+            "ignored_refs": 0,
+            "mapped_objects": 12429,
+            "preserved_device_names": 0,
+            "preserved_merge_tags": 0,
+            "tags": 0,
+            "worktree_materialized": false
+          },
+          "mode": "automatic",
+          "pool": {
+            "allocated_bytes": 57090048,
+            "files": 1029,
+            "logical_bytes": 54599871
+          },
+          "seconds": 26.016893,
+          "strict_git_fsck": true,
+          "verified_objects": {
+            "blobs": 5651,
+            "commits": 871,
+            "tags": 0,
+            "trees": 5907
+          }
+        }
+      ]
+    },
+    "ripgrep": {
+      "expected": "packed",
+      "source_ancestry_sha256": "c95abc0505f0da93b0b927a1a5258cfe1cd5d44c9af0b153d7fcd2e807f3d02b",
+      "source_format": "sha1",
+      "source_tip": "3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f",
+      "trials": [
+        {
+          "exact_git_head_and_ancestry": true,
+          "import": {
+            "algorithm": "sha1",
+            "branches": 1,
+            "compact_packs": 0,
+            "head": "main",
+            "ignored_refs": 0,
+            "mapped_objects": 14262,
+            "preserved_device_names": 0,
+            "preserved_merge_tags": 0,
+            "preserved_signed_commits": 982,
+            "tags": 0,
+            "worktree_materialized": false
+          },
+          "mode": "loose",
+          "pool": {
+            "allocated_bytes": 173367296,
+            "files": 14263,
+            "logical_bytes": 129607129
+          },
+          "seconds": 13.598486,
+          "strict_git_fsck": true,
+          "verified_objects": {
+            "blobs": 5207,
+            "commits": 2381,
+            "tags": 0,
+            "trees": 6674
+          }
+        },
+        {
+          "exact_git_head_and_ancestry": true,
+          "import": {
+            "algorithm": "sha1",
+            "branches": 1,
+            "compact_packs": 1,
+            "grouped_metadata": {
+              "bytes": 5609667,
+              "records": 8503
+            },
+            "head": "main",
+            "ignored_refs": 0,
+            "mapped_objects": 14262,
+            "preserved_device_names": 0,
+            "preserved_merge_tags": 0,
+            "preserved_signed_commits": 982,
+            "tags": 0,
+            "worktree_materialized": false
+          },
+          "mode": "automatic",
+          "pool": {
+            "allocated_bytes": 51617792,
+            "files": 1029,
+            "logical_bytes": 48456918
+          },
+          "seconds": 14.234992,
+          "strict_git_fsck": true,
+          "verified_objects": {
+            "blobs": 5207,
+            "commits": 2381,
+            "tags": 0,
+            "trees": 6674
+          }
+        }
+      ]
+    },
+    "qoi": {
+      "expected": "loose",
+      "source_ancestry_sha256": "a7caebef3efeab6b9d81f28a7157992c78a7e2b97197d50b9cde727922638569",
+      "source_format": "sha1",
+      "source_tip": "ffb2d2cb74a1de60819b21b939f7209aa53e91c1",
+      "trials": [
+        {
+          "exact_git_head_and_ancestry": true,
+          "import": {
+            "algorithm": "sha1",
+            "branches": 1,
+            "compact_packs": 0,
+            "head": "main",
+            "ignored_refs": 0,
+            "mapped_objects": 934,
+            "preserved_device_names": 0,
+            "preserved_merge_tags": 0,
+            "preserved_signed_commits": 219,
+            "tags": 0,
+            "worktree_materialized": false
+          },
+          "mode": "loose",
+          "pool": {
+            "allocated_bytes": 5939200,
+            "files": 935,
+            "logical_bytes": 2989168
+          },
+          "seconds": 0.547146,
+          "strict_git_fsck": true,
+          "verified_objects": {
+            "blobs": 278,
+            "commits": 381,
+            "tags": 0,
+            "trees": 275
+          }
+        },
+        {
+          "exact_git_head_and_ancestry": true,
+          "import": {
+            "algorithm": "sha1",
+            "branches": 1,
+            "compact_packs": 0,
+            "head": "main",
+            "ignored_refs": 0,
+            "mapped_objects": 934,
+            "preserved_device_names": 0,
+            "preserved_merge_tags": 0,
+            "preserved_signed_commits": 219,
+            "tags": 0,
+            "worktree_materialized": false
+          },
+          "mode": "automatic",
+          "pool": {
+            "allocated_bytes": 5939200,
+            "files": 935,
+            "logical_bytes": 2989168
+          },
+          "seconds": 0.810503,
+          "strict_git_fsck": true,
+          "verified_objects": {
+            "blobs": 278,
+            "commits": 381,
+            "tags": 0,
+            "trees": 275
+          }
+        }
+      ]
+    }
+  }
+}

@@ -357,12 +357,14 @@ pub fn fetch_bridge_with_options(
     let mut pack_ingest = packed
         .then(|| crate::blob_pack::CompactIngest::new(target.pool()))
         .transpose()?;
+    let mut metadata_ingest = None;
     let mut population = target.pool().record_population();
     let mut importer = ImportReader {
         git: &source,
         pool: &mut population,
-        blob_ingest: pack_ingest.as_mut(),
-        metadata_ingest: None,
+        blob_ingest: &mut pack_ingest,
+        metadata_ingest: &mut metadata_ingest,
+        adaptive_pool: None,
         map: boundary
             .map(|(git, id)| {
                 (

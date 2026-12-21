@@ -86,6 +86,7 @@ struct ImportLimits {
     compact_blobs: bool,
     reuse_verified_blobs: bool,
     group_metadata: bool,
+    adaptive_storage: bool,
     progress: Option<fn(GitMigrationProgress)>,
 }
 const NORMAL_IMPORT: ImportLimits = ImportLimits {
@@ -102,6 +103,7 @@ const NORMAL_IMPORT: ImportLimits = ImportLimits {
     compact_blobs: false,
     reuse_verified_blobs: false,
     group_metadata: false,
+    adaptive_storage: false,
     progress: None,
 };
 const DISPOSABLE_CHECK: ImportLimits = ImportLimits {
@@ -118,6 +120,7 @@ const DISPOSABLE_CHECK: ImportLimits = ImportLimits {
     compact_blobs: false,
     reuse_verified_blobs: false,
     group_metadata: false,
+    adaptive_storage: false,
     progress: None,
 };
 
@@ -574,8 +577,9 @@ fn import_resolved(
             let mut reader = ImportReader {
                 git: &source,
                 pool,
-                blob_ingest: ingest.as_mut(),
-                metadata_ingest: metadata_ingest.as_mut(),
+                blob_ingest: &mut ingest,
+                metadata_ingest: &mut metadata_ingest,
+                adaptive_pool: limits.adaptive_storage.then_some(local.pool()),
                 partial_bodies,
                 locally_recovered_objects: 0,
                 map: HashMap::new(),
@@ -1285,11 +1289,17 @@ fn insert_ref(
     Ok(())
 }
 
+// The metadata codec's existing profitable cohort starts at 512 rows.
+// Ordinary migration admits a loose prefix before it starts packing; small
+// histories keep the old layout, and the graph is never traversed twice.
+const ADAPTIVE_STORAGE_START: usize = 1024;
+
 struct ImportReader<'a, 'pool> {
     git: &'a gix::Repository,
     pool: &'a mut crate::pool::RecordPopulation<'pool>,
-    blob_ingest: Option<&'a mut crate::blob_pack::CompactIngest>,
-    metadata_ingest: Option<&'a mut crate::pool::MetadataIngest>,
+    blob_ingest: &'a mut Option<crate::blob_pack::CompactIngest>,
+    metadata_ingest: &'a mut Option<crate::pool::MetadataIngest>,
+    adaptive_pool: Option<&'a crate::pool::LoosePool>,
     map: HashMap<GitId, Imported>,
     limits: ImportLimits,
     bytes: u64,
@@ -1394,7 +1404,12 @@ impl<'a> ImportReader<'a, '_> {
                 self.charge_decoded_input(raw.data.len() as u64)?;
             }
             if expected == GitKind::Blob {
-                let native = if let Some(ingest) = self.blob_ingest.as_deref_mut() {
+                if self.blob_ingest.is_none() && self.map.len() >= ADAPTIVE_STORAGE_START {
+                    if let Some(pool) = self.adaptive_pool {
+                        *self.blob_ingest = Some(crate::blob_pack::CompactIngest::new(pool)?);
+                    }
+                }
+                let native = if let Some(ingest) = self.blob_ingest.as_mut() {
                     if self.limits.reuse_verified_blobs {
                         let expected = crate::object::blob_id(&raw.data);
                         if self.pool.verified_existing_blob(expected)? {
@@ -1651,7 +1666,15 @@ impl<'a> ImportReader<'a, '_> {
             }
             GitKind::Blob => return Err(invalid("unexpected Blob in metadata conversion")),
         };
-        if let Some(ingest) = self.metadata_ingest.as_deref_mut() {
+        if self.metadata_ingest.is_none()
+            && matches!(item.kind(), Kind::Tree | Kind::Commit)
+            && self.map.len() >= ADAPTIVE_STORAGE_START
+        {
+            if let Some(pool) = self.adaptive_pool {
+                *self.metadata_ingest = Some(crate::pool::MetadataIngest::new(pool)?);
+            }
+        }
+        if let Some(ingest) = self.metadata_ingest.as_mut() {
             if let Some(id) = ingest.store(&item)? {
                 return Ok(id);
             }

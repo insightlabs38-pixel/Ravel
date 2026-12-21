@@ -12,6 +12,7 @@ pub struct GitImportOptions {
     pub preserve_device_names: bool,
     pub compact_blobs: bool,
     pub group_metadata: bool,
+    pub adaptive_storage: bool,
     pub large_blob_budget: Option<u64>,
     pub ref_budget: Option<usize>,
     pub object_budget: Option<usize>,
@@ -33,7 +34,7 @@ impl GitImportOptions {
                 "safe native link checkout requires Linux or macOS; use a literal detached export on Windows",
             ));
         }
-        if self.compact_blobs || self.group_metadata {
+        if self.compact_blobs || self.group_metadata || self.adaptive_storage {
             large_stream::supported_platform()?;
         }
         // Gitlinks are native historical objects. Checkout still rejects
@@ -51,6 +52,7 @@ impl GitImportOptions {
             preserve_device_names: self.preserve_device_names,
             compact_blobs: self.compact_blobs,
             group_metadata: self.group_metadata,
+            adaptive_storage: self.adaptive_storage,
             preserve_signed: self.preserve_signed,
             large_blob_budget: self.large_blob_budget,
             refs: ref_budget(self.ref_budget)?,
