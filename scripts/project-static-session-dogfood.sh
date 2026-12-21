@@ -348,6 +348,58 @@ print(json.dumps({"historical_generation_artifact_backup": checked,
                   "rollout_unchanged": True, "no_source_bundle": True,
                   "offline_service_bytes_exact": True},sort_keys=True))
 ARTIFACT_BACKUP
+    python3 - "$ravel" "$d" "$backup_id" <<'PIN_PREVIEW'
+import http.client, json, select, subprocess, sys, urllib.parse
+from pathlib import Path
+
+binary, directory, expected = sys.argv[1:]
+root = Path(directory)
+assert not (root / "project").exists() and not (root / "app").exists()
+backup = root / "offline-service-outputs"
+assert not (backup / "source.rvp").exists()
+start = [binary, "--json", "project", "preview-rollout-backup", str(backup)]
+for args in (
+    ["--expect", "0" * 64, "--service", "site"],
+    ["--expect", expected, "--service", "missing"],
+    ["--expect", expected, "--service", "site", "--service", "site-copy", "--artifact-budget", "11"],
+):
+    rejected = subprocess.run(start + args, cwd=root, capture_output=True, timeout=4)
+    assert rejected.returncode != 0 and not rejected.stdout, rejected
+child = subprocess.Popen(start + [
+    "--expect", expected, "--service", "site", "--service", "site-copy",
+    "--artifact-budget", "12", "--requests", "2",
+], cwd=root, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+try:
+    ready, _, _ = select.select([child.stdout], [], [], 5)
+    assert ready, "verified artifact preview did not announce a listener"
+    line = child.stdout.readline()
+    assert line, child.communicate(timeout=2)[1]
+    answer = json.loads(line)
+    proof = answer["rollout_backup_preview"]
+    assert proof["backup"] == expected and not proof["source_verified"], proof
+    assert proof["services"] == ["site", "site-copy"], proof
+    assert (proof["logical_bytes"], proof["distinct_spool_bytes"]) == (12, 6), proof
+    url = urllib.parse.urlsplit(answer["url"])
+    assert url.hostname == "127.0.0.1"
+    for path, headers, status, body in (
+        ("/site/", {}, 200, b"first\n"),
+        ("/site-copy/index.html", {"Range": "bytes=0-1"}, 206, b"fi"),
+    ):
+        client = http.client.HTTPConnection(url.hostname, url.port, timeout=2)
+        try:
+            client.request("GET", path, headers={"Connection": "close", **headers})
+            response = client.getresponse()
+            assert (response.status, response.read()) == (status, body)
+        finally:
+            client.close()
+    assert child.wait(timeout=3) == 0
+    print(json.dumps({"rollout_backup_preview": proof, "range_bytes_verified": True,
+                      "original_project_and_runtime_offline": True}, sort_keys=True))
+finally:
+    if child.poll() is None:
+        child.kill()
+        child.wait()
+PIN_PREVIEW
 fi
 
 python3 - "$ravel" "$d" "$archive" <<'PY'

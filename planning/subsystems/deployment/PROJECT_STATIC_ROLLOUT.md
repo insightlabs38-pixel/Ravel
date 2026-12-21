@@ -435,3 +435,17 @@ manifest and one verified payload. The wrong artifact and a short
 budget published nothing. Both services recovered byte-for-byte after
 hiding the original Project and repository, without changing rollout
 status.
+
+With an independently saved backup ID, `ravel project preview-rollout-backup
+BACKUP_DIR --expect BACKUP_ID --service NAME` checks selected service
+outputs and serves them as static files on loopback. Repeat `--service`
+to mount several outputs and use `--artifact-budget` to admit larger
+logical sizes. It never starts archived programs or changes deployment
+state. The approved bytes are copied into a private spool before the
+listener opens, so a running preview no longer needs the archive path.
+
+A [real executable holdout](../../research/deployment/ROLLOUT_PIN_PREVIEW_RAVEL.json)
+served two verified byte ranges after the Project, source and backup
+paths were removed from service. Two logical routes charged 69.81 MB
+but used 34.90 MB of distinct spooled bytes. A one-byte-short budget
+refused without opening a listener.

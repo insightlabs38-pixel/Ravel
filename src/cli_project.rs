@@ -134,6 +134,23 @@ pub(super) struct ProjectPreviewReleaseArchiveArgs {
     artifact_budget: Option<u64>,
 }
 
+#[derive(clap::Args)]
+pub(super) struct ProjectPreviewRolloutBackupArgs {
+    backup: PathBuf,
+    #[arg(long)]
+    expect: ObjectId,
+    /// Select an exact service to serve; repeat for additional routes.
+    #[arg(long = "service", required = true)]
+    services: Vec<String>,
+    #[arg(long, default_value_t = 0)]
+    port: u16,
+    #[arg(long)]
+    requests: Option<usize>,
+    /// Logical bytes across all selected routes, default 32 MiB.
+    #[arg(long)]
+    artifact_budget: Option<u64>,
+}
+
 #[derive(Clone, Copy, clap::Args)]
 pub(super) struct ReleaseSourceAdmission {
     /// Admit this many decoded historical source object bytes (default: 2 GiB).
@@ -358,6 +375,8 @@ pub(super) enum ProjectCommand {
     ExportReleaseOutputs(ProjectExportReleaseOutputsArgs),
     /// Serve verified outputs from an exact offline release, without loading its source.
     PreviewReleaseArchive(ProjectPreviewReleaseArchiveArgs),
+    /// Serve exact older rollout output as static files, without source or a Runtime.
+    PreviewRolloutBackup(ProjectPreviewRolloutBackupArgs),
     /// Rebuild an independently pinned offline static release and compare its task outputs.
     #[cfg(any(unix, all(windows, feature = "windows-host")))]
     RebuildReleaseArchive(ProjectRebuildReleaseArchiveArgs),
@@ -1021,6 +1040,32 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
         drop(out);
         return preview.serve(listener, *requests);
     }
+    if let ProjectCommand::PreviewRolloutBackup(args) = command {
+        let mut preview = ravel::artifacts::preview_rollout_artifact_backup(
+            &args.backup,
+            args.expect,
+            &args.services,
+            args.artifact_budget,
+        )?;
+        let listener = ravel::preview::StaticSite::listen(([127, 0, 0, 1], args.port).into())?;
+        let address = listener.local_addr()?;
+        let mut out = io::stdout().lock();
+        if cli.json {
+            writeln!(
+                out,
+                "{}",
+                json!({"schema":1,"url":format!("http://{address}"),"rollout_backup_preview":preview.proof})
+            )?;
+        } else {
+            writeln!(
+                out,
+                "Verified static outputs at http://{address}. Source and Runtime were not required."
+            )?;
+        }
+        out.flush()?;
+        drop(out);
+        return preview.serve(listener, args.requests);
+    }
     if let ProjectCommand::ExportReleaseOutputs(ProjectExportReleaseOutputsArgs {
         archive,
         expect,
@@ -1159,6 +1204,7 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
         | ProjectCommand::RestoreReleaseSource { .. }
         | ProjectCommand::ExportReleaseOutputs(ProjectExportReleaseOutputsArgs { .. })
         | ProjectCommand::PreviewReleaseArchive(ProjectPreviewReleaseArchiveArgs { .. })
+        | ProjectCommand::PreviewRolloutBackup(ProjectPreviewRolloutBackupArgs { .. })
         | ProjectCommand::ArtifactLineage { .. } => Err(invalid("expected an existing Project")),
         #[cfg(any(unix, all(windows, feature = "windows-host")))]
         ProjectCommand::BisectComposition(ProjectBisectCompositionArgs {

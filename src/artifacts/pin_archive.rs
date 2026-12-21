@@ -12,6 +12,11 @@ use cap_std::fs::OpenOptionsExt;
 use rusqlite::Connection;
 use std::io::Write;
 
+mod preview;
+pub use preview::{
+    RolloutArtifactPreview, RolloutArtifactPreviewProof, preview_rollout_artifact_backup,
+};
+
 const MANIFEST: &str = "pins.json";
 const PAYLOAD: &str = "payload.pack";
 const MAX_METADATA_BYTES: u64 = 16 << 20;

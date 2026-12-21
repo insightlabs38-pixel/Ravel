@@ -1,0 +1,24 @@
+{
+  "archive_path_taken_offline_after_spooling": true,
+  "body": "ravel",
+  "preview": {
+    "backup": "960cf6ac15b87bd15a25b0f948c2fa2e1a2931981744fdb6a9e45aa8968fa774",
+    "distinct_spool_bytes": 34904086,
+    "logical_bytes": 69808172,
+    "rollout": {
+      "generation": "1a9f4792-f82f-464c-8902-1b7ae3a7dd71",
+      "project": "d6ad274c-8a57-4f09-aad2-eadd77d75c8a",
+      "release": "6e4df8485a2819b407e4c9c07b71d809335931105ad8b28f9f6c4f296d214930",
+      "rollout": "local",
+      "snapshot": "32a0987c992f30cc0d2f8b15107432f093c6f557b0400661e6000f726d981e3d"
+    },
+    "services": [
+      "downloads",
+      "mirror"
+    ],
+    "source_verified": false
+  },
+  "reproduce": "python3 scripts/rollout-backup-preview-holdout.py RAVEL_BIN REAL_EXECUTABLE",
+  "served_exact_range_bytes": 8192,
+  "undersized_logical_admission_refused": true
+}

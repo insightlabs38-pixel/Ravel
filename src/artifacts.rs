@@ -25,7 +25,8 @@ pub(crate) use pin_archive::{
     open_verified_pin_backup_transport,
 };
 pub use pin_archive::{
-    PinBackupReceipt, RolloutArtifactOrigin, recover_pin_artifact, recover_pin_artifact_expected,
+    PinBackupReceipt, RolloutArtifactOrigin, RolloutArtifactPreview, RolloutArtifactPreviewProof,
+    preview_rollout_artifact_backup, recover_pin_artifact, recover_pin_artifact_expected,
     verify_pin_backup, verify_pin_backup_expected,
 };
 pub use pins::{ArtifactRetentionPage, ArtifactRetentionPin};
