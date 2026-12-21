@@ -300,6 +300,52 @@ fn name_only_diff_verifies_changed_tree_metadata_without_claiming_blob_health() 
 }
 
 #[test]
+fn literal_name_only_scope_does_not_open_a_different_changed_tree() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    json(root, &["init"]);
+    for dir in ["selected", "unavailable"] {
+        fs::create_dir(root.join(dir)).unwrap();
+        fs::write(root.join(dir).join("file"), b"one").unwrap();
+    }
+    json(root, &["add", "--recursive", "."]);
+    let first = commit(root, "before");
+    fs::write(root.join("selected/file"), b"two selected").unwrap();
+    fs::write(root.join("unavailable/file"), b"two unavailable").unwrap();
+    json(root, &["add", "--recursive", "."]);
+    let second = commit(root, "after");
+    let repo = ravel::repository::Repository::open(root).unwrap();
+    let new = repo.inspect_revision(&second.parse().unwrap()).unwrap();
+    let ravel::format::MetadataObject::Tree(entries) = repo
+        .pool()
+        .get_metadata(new.commit.root, ravel::format::Kind::Tree)
+        .unwrap()
+    else {
+        panic!("expected a Tree");
+    };
+    let id = entries
+        .iter()
+        .find(|e| e.name == b"unavailable")
+        .unwrap()
+        .child
+        .to_string();
+    fs::remove_file(
+        root.join(".ravel/pool/objects")
+            .join(&id[..2])
+            .join(&id[2..]),
+    )
+    .unwrap();
+    let all = ["diff", "--name-only", "--from", &first, "--to", &second];
+    let mut scoped = all.to_vec();
+    scoped.extend(["--path", "selected"]);
+    assert_eq!(
+        json(root, &scoped)["paths"],
+        serde_json::json!(["selected/file"])
+    );
+    call(root, &all, false);
+}
+
+#[test]
 fn literal_diff_scopes_keep_cross_directory_renames_and_global_ambiguity() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();

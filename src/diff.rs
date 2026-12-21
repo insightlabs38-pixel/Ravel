@@ -211,11 +211,11 @@ impl Repository {
         let old = resolve(self, &snapshot, from)?;
         let new = resolve(self, &snapshot, to)?;
         snapshot.commit().map_err(sql_error)?;
-        let (before, after) = self.revision_tree_candidates(old, new)?;
+        let (before, after) = self.revision_tree_candidates(old, new, scope)?;
         let mut bytes = 0;
         let mut paths = Vec::new();
         for (path, before, after) in ordered_files(&before, &after) {
-            if before != after && scope.is_none_or(|scope| scope.contains(path.as_str())) {
+            if before != after {
                 bytes += path.as_str().len() + 16;
                 if bytes > RESPONSE_BUDGET {
                     return Err(io::Error::new(
@@ -229,7 +229,12 @@ impl Repository {
         Ok(paths)
     }
 
-    fn revision_tree_candidates(&self, old: ObjectId, new: ObjectId) -> io::Result<(Files, Files)> {
+    fn revision_tree_candidates(
+        &self,
+        old: ObjectId,
+        new: ObjectId,
+        scope: Option<&PathScope>,
+    ) -> io::Result<(Files, Files)> {
         let before = load_commit(self, old)?.root;
         let after = if old == new {
             before
@@ -237,7 +242,17 @@ impl Repository {
             load_commit(self, new)?.root
         };
         // The paired walk checks differing Trees and prunes equal identities.
-        crate::tree_review::changed_tree_files(self, before, after, &mut 2_000_000)
+        let mut budget = 2_000_000;
+        match scope {
+            Some(scope) => crate::tree_review::changed_tree_files_under(
+                self,
+                before,
+                after,
+                scope.roots(),
+                &mut budget,
+            ),
+            None => crate::tree_review::changed_tree_files(self, before, after, &mut budget),
+        }
     }
 
     pub fn diff_commit(
@@ -258,7 +273,8 @@ impl Repository {
     ) -> io::Result<Vec<DiffRow>> {
         let mut report = Report::default();
         let (before, after) = if let Some(old) = old {
-            self.revision_tree_candidates(old, new)?
+            // Detailed output retains cross-scope rename detection.
+            self.revision_tree_candidates(old, new, None)?
         } else {
             (Files::new(), self.tree_files(Some(new))?)
         };

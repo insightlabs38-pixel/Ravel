@@ -166,8 +166,14 @@ pub(super) enum SnapshotCommand {
         from: SnapshotSelector,
         to: SnapshotSelector,
         /// Include bounded per-line edits.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "name_only")]
         patch: bool,
+        /// Report changed mounted names without opening file bodies.
+        #[arg(long)]
+        name_only: bool,
+        /// Select one literal mounted file or directory prefix. May be repeated.
+        #[arg(long = "path", requires = "name_only")]
+        paths: Vec<ravel::path::RepoPath>,
     },
     /// Compare exact histories, pins and effective content identities.
     Compare {
@@ -556,7 +562,24 @@ pub(super) fn run(
                 Ok(())
             }
         }
-        SnapshotCommand::Diff { from, to, patch } => {
+        SnapshotCommand::Diff {
+            from,
+            to,
+            patch,
+            name_only,
+            paths,
+        } => {
+            if *name_only {
+                let result = project.diff_snapshot_paths(from, to, paths)?;
+                if cli.json {
+                    writeln!(out, "{}", json!({"schema":1,"diff":result}))?;
+                } else {
+                    for path in result.paths {
+                        writeln!(out, "{}", path.escape_debug())?;
+                    }
+                }
+                return Ok(());
+            }
             let result = project.diff_snapshots(from, to, *patch)?;
             if cli.json {
                 #[derive(serde::Serialize)]

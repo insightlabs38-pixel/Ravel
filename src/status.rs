@@ -300,16 +300,25 @@ impl Repository {
             return invalid("expected the branch tip to be a Commit");
         };
         let mut remaining = MAX_PATHS;
+        self.tree_files_under_root(commit.root, paths, &mut remaining)
+    }
+
+    pub(crate) fn tree_files_under_root(
+        &self,
+        root: ObjectId,
+        paths: &BTreeSet<RepoPath>,
+        remaining: &mut usize,
+    ) -> io::Result<BTreeMap<RepoPath, (Mode, ObjectId)>> {
         let mut files = BTreeMap::new();
         let requested = paths.iter().collect::<Vec<_>>();
-        let resolved = crate::restore::tree_entries(self, commit.root, &requested)?;
+        let resolved = crate::restore::tree_entries(self, root, &requested)?;
         for (path, found) in requested.into_iter().zip(resolved) {
             match found {
                 Some((Mode::Directory, tree)) => {
-                    files.extend(self.enumerate_tree(tree, None, &mut remaining, path.as_str())?);
+                    files.extend(self.enumerate_tree(tree, None, remaining, path.as_str())?);
                 }
                 Some(entry) => {
-                    remaining = remaining.checked_sub(1).ok_or_else(|| {
+                    *remaining = remaining.checked_sub(1).ok_or_else(|| {
                         io::Error::new(
                             io::ErrorKind::InvalidInput,
                             "too many selected immutable paths",

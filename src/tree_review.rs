@@ -7,7 +7,7 @@ use crate::{
     repository::Repository,
     transition::Files,
 };
-use std::{cmp::Ordering, io};
+use std::{cmp::Ordering, collections::BTreeSet, io};
 
 pub(crate) fn changed_tree_files(
     repo: &Repository,
@@ -82,6 +82,68 @@ pub(crate) fn changed_tree_files(
     Ok((before, after))
 }
 
+/// Compare exact selected leaves or directory prefixes. Check the root
+/// lookup on both sides and prune equal selected directory identities before
+/// descending. Do not require omitted sibling Trees to be locally available.
+pub(crate) fn changed_tree_files_under(
+    repo: &Repository,
+    old: ObjectId,
+    new: ObjectId,
+    roots: &BTreeSet<RepoPath>,
+    budget: &mut usize,
+) -> io::Result<(Files, Files)> {
+    if old == new {
+        return Ok((Files::new(), Files::new()));
+    }
+    let paths = roots.iter().collect::<Vec<_>>();
+    let a = crate::restore::tree_entries(repo, old, &paths)?;
+    let b = crate::restore::tree_entries(repo, new, &paths)?;
+    let mut left = Files::new();
+    let mut right = Files::new();
+    for ((path, old), new) in paths.into_iter().zip(a).zip(b) {
+        if old == new {
+            continue;
+        }
+        *budget = budget
+            .checked_sub(usize::from(old.is_some()) + usize::from(new.is_some()))
+            .ok_or_else(|| invalid("too many immutable tree entries for comparison"))?;
+        match (old, new) {
+            (Some((Mode::Directory, x)), Some((Mode::Directory, y))) => {
+                let (a, b) = changed_tree_files(repo, x, y, budget)?;
+                prefix_files(&mut left, path, a)?;
+                prefix_files(&mut right, path, b)?;
+            }
+            _ => {
+                for (files, entry) in [(&mut left, old), (&mut right, new)] {
+                    if let Some((mode, id)) = entry {
+                        if mode == Mode::Directory {
+                            let subtree = repo.tree_files_from_root(id, budget)?;
+                            prefix_files(files, path, subtree)?;
+                        } else {
+                            files.insert(path.clone(), (mode, id));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok((left, right))
+}
+
+fn prefix_files(files: &mut Files, root: &RepoPath, children: Files) -> io::Result<()> {
+    let depth = root.as_str().split('/').count();
+    for (path, entry) in children {
+        if depth + path.as_str().split('/').count() > 256 {
+            return Err(invalid("tree review exceeds the path depth limit"));
+        }
+        let full = format!("{}/{}", root.as_str(), path.as_str())
+            .parse()
+            .map_err(io::Error::other)?;
+        files.insert(full, entry);
+    }
+    Ok(())
+}
+
 fn has_common_child_directory(left: &[TreeEntry], right: &[TreeEntry]) -> bool {
     let mut a = left
         .iter()
@@ -132,7 +194,7 @@ fn invalid(reason: &'static str) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
+    use std::{collections::BTreeMap, time::Instant};
 
     fn save(repo: &Repository, entries: Vec<TreeEntry>) -> ObjectId {
         repo.pool()
@@ -171,6 +233,42 @@ mod tests {
             .filter(|(path, value)| a.get(path) != Some(value))
             .collect();
         (left, right)
+    }
+
+    #[test]
+    fn scoped_review_prunes_equal_selected_and_omitted_trees() {
+        let t = tempfile::tempdir().unwrap();
+        let repo = Repository::initialize(t.path()).unwrap();
+        let file = blob(&repo, b"not opened");
+        let unavailable = ObjectId([0xad; 32]);
+        let tree = save(&repo, vec![entry("leaf", Mode::File, file)]);
+        let before = save(
+            &repo,
+            vec![
+                entry("common", Mode::Directory, unavailable),
+                entry("omitted", Mode::Directory, unavailable),
+                entry("selected", Mode::File, file),
+            ],
+        );
+        let after = save(
+            &repo,
+            vec![
+                entry("common", Mode::Directory, unavailable),
+                entry("omitted", Mode::Directory, ObjectId([0xae; 32])),
+                entry("selected", Mode::Directory, tree),
+            ],
+        );
+        let scope = BTreeSet::from(["common".parse().unwrap(), "selected".parse().unwrap()]);
+        let (old, new) = changed_tree_files_under(&repo, before, after, &scope, &mut 3).unwrap();
+        assert_eq!(
+            old,
+            BTreeMap::from([("selected".parse().unwrap(), (Mode::File, file))])
+        );
+        assert_eq!(
+            new,
+            BTreeMap::from([("selected/leaf".parse().unwrap(), (Mode::File, file))])
+        );
+        assert!(changed_tree_files_under(&repo, before, after, &scope, &mut 2).is_err());
     }
 
     #[test]

@@ -2,13 +2,13 @@
 use crate::{
     diff::{DiffRow, Side, diff_composed_maps},
     history::load_commit,
-    path::RepoPath,
+    path::{PathScope, RepoPath},
     project::{ManifestVersion, Project},
     project_manifest_delta::{ManifestDelta, describe_manifest_change},
     repository::Repository,
     snapshot_identity::{Pin, Snapshot},
     snapshots::{SnapshotSelector, bound_repository},
-    transition::Files,
+    transition::{Files, ordered_files},
     tree_review::changed_tree_files,
 };
 use serde::Serialize;
@@ -44,6 +44,16 @@ pub struct SnapshotDiff {
     pub to_content: String,
     pub patch: bool,
     pub paths: Vec<DiffRow>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SnapshotPathDiff {
+    pub project: Uuid,
+    pub from: String,
+    pub to: String,
+    pub paths: Vec<String>,
+    /// This report reads exact immutable metadata, not the selected Blob bodies.
+    pub payload_verified: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -95,6 +105,41 @@ impl Project {
     ) -> io::Result<SnapshotDiff> {
         let selection = self.snapshot_comparison(before, after)?;
         self.diff_composition(&selection, patch)
+    }
+
+    /// Compare mounted path identities and modes without reading Blob bodies.
+    /// Optional literal prefixes omit out-of-scope owners and subtrees.
+    pub fn diff_snapshot_paths(
+        &self,
+        before: &SnapshotSelector,
+        after: &SnapshotSelector,
+        paths: &[RepoPath],
+    ) -> io::Result<SnapshotPathDiff> {
+        let scope = (!paths.is_empty())
+            .then(|| PathScope::new(paths, "Project diff needs 1–32 literal selected paths"))
+            .transpose()?;
+        let sel = self.snapshot_comparison(before, after)?;
+        let a = mounts(&sel.before, &sel.old_manifest);
+        let b = mounts(&sel.after, &sel.new_manifest);
+        let (old, new, _) = composition_files(&a, &b, &sel.bindings, scope.as_ref())?;
+        let mut bytes = 0;
+        let mut paths = Vec::new();
+        for (path, before, after) in ordered_files(&old, &new) {
+            if before != after {
+                bytes += path.as_str().len() + 16;
+                if bytes > PATH_BUDGET {
+                    return Err(invalid("composed path diff exceeds its response budget"));
+                }
+                paths.push(path.as_str().to_owned());
+            }
+        }
+        Ok(SnapshotPathDiff {
+            project: self.info().id,
+            from: sel.before.id.to_string(),
+            to: sel.after.id.to_string(),
+            paths,
+            payload_verified: false,
+        })
     }
 
     /// Anchor both workspace names and their published layouts together.
@@ -165,27 +210,7 @@ impl Project {
     fn diff_composition(&self, selection: &Comparison, patch: bool) -> io::Result<SnapshotDiff> {
         let a = mounts(&selection.before, &selection.old_manifest);
         let b = mounts(&selection.after, &selection.new_manifest);
-        let mut repos = Repositories::new();
-        let mut budget = Budget {
-            entries: ENTRY_BUDGET,
-            paths: PATH_BUDGET,
-        };
-        let mut before = project_files(&a, &b, &selection.bindings, &mut repos, &mut budget)?;
-        let mut after = project_files(&b, &a, &selection.bindings, &mut repos, &mut budget)?;
-        for (&mount, old) in &a {
-            let Some(new) = b
-                .get(mount)
-                .filter(|new| paired(old, new) && old.tree != new.tree)
-            else {
-                continue;
-            };
-            let repo = member(&mut repos, &selection.bindings, old)?;
-            verify_pin(repo, old)?;
-            verify_pin(repo, new)?;
-            let (left, right) = changed_tree_files(repo, old.tree, new.tree, &mut budget.entries)?;
-            append(&mut before, mount, left, &mut budget)?;
-            append(&mut after, mount, right, &mut budget)?;
-        }
+        let (before, after, repos) = composition_files(&a, &b, &selection.bindings, None)?;
         let source = |side, path: &RepoPath| {
             let endpoints = match side {
                 Side::Before => &a,
@@ -221,6 +246,78 @@ impl Project {
     }
 }
 
+fn composition_files(
+    a: &Mounts<'_>,
+    b: &Mounts<'_>,
+    bindings: &Bindings,
+    scope: Option<&PathScope>,
+) -> io::Result<(Files, Files, Repositories)> {
+    let mut repos = Repositories::new();
+    let mut budget = Budget {
+        entries: ENTRY_BUDGET,
+        paths: PATH_BUDGET,
+    };
+    let mut before = project_files(a, b, bindings, &mut repos, &mut budget, scope)?;
+    let mut after = project_files(b, a, bindings, &mut repos, &mut budget, scope)?;
+    for (&mount, old) in a {
+        let Some(new) = b
+            .get(mount)
+            .filter(|new| paired(old, new) && old.tree != new.tree)
+        else {
+            continue;
+        };
+        let Some(picked) = mount_selection(scope, mount)? else {
+            continue;
+        };
+        let repo = member(&mut repos, bindings, old)?;
+        verify_pin(repo, old)?;
+        verify_pin(repo, new)?;
+        let (left, right) = match picked {
+            MountSelection::All => {
+                changed_tree_files(repo, old.tree, new.tree, &mut budget.entries)?
+            }
+            MountSelection::Selected(paths) => crate::tree_review::changed_tree_files_under(
+                repo,
+                old.tree,
+                new.tree,
+                &paths,
+                &mut budget.entries,
+            )?,
+        };
+        append(&mut before, mount, left, &mut budget)?;
+        append(&mut after, mount, right, &mut budget)?;
+    }
+    Ok((before, after, repos))
+}
+
+enum MountSelection {
+    All,
+    Selected(BTreeSet<RepoPath>),
+}
+
+fn mount_selection(scope: Option<&PathScope>, mount: &str) -> io::Result<Option<MountSelection>> {
+    let Some(scope) = scope else {
+        return Ok(Some(MountSelection::All));
+    };
+    if scope.contains(mount) {
+        return Ok(Some(MountSelection::All));
+    }
+    if !scope.may_contain(mount) {
+        return Ok(None);
+    }
+    let mut paths = BTreeSet::new();
+    for path in scope.roots() {
+        if let Some(relative) = path
+            .as_str()
+            .strip_prefix(mount)
+            .and_then(|rest| rest.strip_prefix('/'))
+        {
+            paths.insert(relative.parse().map_err(io::Error::other)?);
+        }
+    }
+    Ok(Some(MountSelection::Selected(paths)))
+}
+
 fn mounts<'a>(snapshot: &Snapshot, manifest: &'a ManifestVersion) -> Mounts<'a> {
     manifest
         .manifest
@@ -241,6 +338,7 @@ fn project_files(
     bindings: &Bindings,
     repos: &mut Repositories,
     budget: &mut Budget,
+    scope: Option<&PathScope>,
 ) -> io::Result<Files> {
     let mut files = Files::new();
     for (&mount, pin) in this {
@@ -252,9 +350,17 @@ fn project_files(
             // are visited together so they can prune identical subtrees.
             continue;
         }
+        let Some(picked) = mount_selection(scope, mount)? else {
+            continue;
+        };
         let repo = member(repos, bindings, pin)?;
         verify_pin(repo, pin)?;
-        let projected = repo.tree_files_from_root(pin.tree, &mut budget.entries)?;
+        let projected = match picked {
+            MountSelection::All => repo.tree_files_from_root(pin.tree, &mut budget.entries)?,
+            MountSelection::Selected(paths) => {
+                repo.tree_files_under_root(pin.tree, &paths, &mut budget.entries)?
+            }
+        };
         append(&mut files, mount, projected, budget)?;
     }
     Ok(files)

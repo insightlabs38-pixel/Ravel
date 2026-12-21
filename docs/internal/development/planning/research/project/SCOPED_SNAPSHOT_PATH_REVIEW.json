@@ -1,0 +1,24 @@
+{
+  "base": "e07705e42d7331fb855849398a670092e96c3e2b1951835566c72fd3da0d835d",
+  "contract": "Typed mounted-path names and modes at exact published Snapshots. Do not gain payload-verification or global rename claims merely from this scoped view. Detailed comparison, including global rename ambiguity, is unchanged.",
+  "proof": "The real Ravel/QOI changed set agrees with conventional independent Git diff-tree. After the changed codec owner went offline, the selected Ravel prefix still returned the same 26 changed names without opening omitted subtrees.",
+  "qualification": "Native Linux two Tree review units and 46 integration results, separate 1 MiB stack guard, strict all-feature and core lints. MinGW All targets checked. Fixture also covered an unavailable selected Blob, missing omitted metadata, and a file-to-directory mode transition.",
+  "reproduce": "python3 scripts/scoped-project-path-review-holdout.py RAVEL RAVEL_GIT 4f3229a684bb37d8e3199dda6edb552123de33da720477d13dad545b56852e1c QOI_GIT ffb2d2cb74a1de60819b21b939f7209aa53e91c1",
+  "baseline_comparison_command": "https://git-scm.com/docs/git-diff-tree",
+  "receipt": {
+    "from": "bdb0ea79a80ac9f16bb51c645e0e020441d3a0465ed4f7306210c5d08f5e31e4",
+    "full_exact_changed_paths": 43,
+    "independent_git_diff_tree_changed_paths": 43,
+    "matches_detailed_review_before_other_owner_went_offline": true,
+    "native_app_head": "bfd8c13f67c01fd568dff554d70060c92edd845e2dae27cbba9c52d63d79e555",
+    "native_qoi_head": "cb118b1be3639eb43da3e502e28f6be3da8d4622fdf76bd9655f86591cb1cdad",
+    "offline_other_owner_changed_paths": 4,
+    "omitted_paths_in_selected_owner": 13,
+    "payload_verified": false,
+    "qoi_git": "ffb2d2cb74a1de60819b21b939f7209aa53e91c1",
+    "ravel_git": "4f3229a684bb37d8e3199dda6edb552123de33da720477d13dad545b56852e1c",
+    "scoped_exact_changed_paths": 26,
+    "scoped_example_wall_ms": 37.87,
+    "to": "df3e56d7d9281254fb94804ade5cd889ce7f762e925169d979d740c534c143c6"
+  }
+}
