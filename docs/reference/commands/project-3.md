@@ -746,8 +746,9 @@ Arguments:
 Options:
       --at <AT>                        Directory from which to resolve repository and project context
       --into <INTO>                    
-      --compact                        Wrap the exact portable Snapshot archive in a bounded Zstd frame
+      --compact                        Use the original single-frame compact representation for compatibility
       --json                           Emit versioned JSON instead of human-readable output
+      --raw                            Keep the original uncompressed wire format instead of selecting automatically
       --byte-budget <BYTE_BUDGET>      Independently admit this many decoded native object bytes
       --object-budget <OBJECT_BUDGET>  Maximum typed objects across the full archive (default: one million)
   -h, --help                           Print help
@@ -767,7 +768,8 @@ Options:
       --include-ref <REFS>             Exact published name to include; repeat and include the primary
       --json                           Emit versioned JSON instead of human-readable output
       --into <INTO>                    
-      --compact                        Wrap the exact named-ref archive in a bounded Zstd frame
+      --compact                        Use the original single-frame compact representation for compatibility
+      --raw                            Keep the original uncompressed wire format instead of selecting automatically
       --byte-budget <BYTE_BUDGET>      Independently admit this many decoded native object bytes
       --object-budget <OBJECT_BUDGET>  Maximum typed objects across the full archive (default: one million)
   -h, --help                           Print help

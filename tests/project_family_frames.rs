@@ -82,11 +82,121 @@ fn framed_paths_and_canonical_rebuild_work_with_no_original_project() {
         &["project", "bundle-refs", "--into", raw.to_str().unwrap()],
         true,
     );
+    let later = Project::open(&project_root).unwrap();
+    let component = Repository::open(&root.join("docs")).unwrap();
+    fs::write(root.join("docs/file"), b"independent later document").unwrap();
+    component
+        .stage_files(vec!["file".parse().unwrap()])
+        .unwrap();
+    component
+        .commit_staged(
+            &branch,
+            Identity {
+                name: b"Fixture".to_vec(),
+                email: b"fixture@example.test".to_vec(),
+                seconds: 2,
+                offset_minutes: 0,
+            },
+            b"new companion commit".to_vec(),
+        )
+        .unwrap();
+    let next = later
+        .prepare_snapshot(
+            &branch,
+            Some(snapshot.parse().unwrap()),
+            &BTreeMap::from([("docs".into(), ravel::selector::Revision::Current)]),
+        )
+        .unwrap();
+    let next = later
+        .resume_snapshot(next.operation)
+        .unwrap()
+        .id
+        .to_string();
+    drop(component);
+    drop(later);
+    let next_raw = root.join("later-native");
+    invoke(
+        &project_root,
+        &[
+            "project",
+            "bundle-refs",
+            "--into",
+            next_raw.to_str().unwrap(),
+        ],
+        true,
+    );
     for name in ["engine", "docs", "project"] {
         fs::rename(root.join(name), root.join(format!("offline-{name}"))).unwrap();
     }
     let ordinary = ["project", "frame-bundle", "native", "--into", "framed"];
     invoke(root, &ordinary, true);
+    let info = invoke(root, &["project", "inspect-bundle", "framed"], true);
+    assert_eq!(info["project_archive_inspection"]["family_framed"], true);
+    assert_eq!(
+        info["project_archive_inspection"]["payload_verified"],
+        false
+    );
+    assert_eq!(info["project_archive_inspection"]["snapshot"], snapshot);
+    let full = invoke(root, &["project", "check-bundle", "framed"], true);
+    assert_eq!(
+        full["project_archive_stream_check"]["archive"]["snapshot"],
+        snapshot
+    );
+    invoke(
+        root,
+        &["project", "verify-bundle-refs", "framed", "--packed"],
+        true,
+    );
+    invoke(
+        root,
+        &[
+            "project",
+            "restore-refs",
+            "framed",
+            "--packed",
+            "--into",
+            "framed-restore",
+        ],
+        true,
+    );
+    let checked = invoke(
+        &root.join("framed-restore"),
+        &["project", "doctor", "main", "--deep"],
+        true,
+    );
+    assert_eq!(checked["verification"]["snapshot"], snapshot);
+    invoke(
+        root,
+        &[
+            "project",
+            "bundle-delta",
+            "framed",
+            "later-native",
+            "--into",
+            "increment",
+        ],
+        true,
+    );
+    invoke(
+        root,
+        &[
+            "project",
+            "restore-refs",
+            "increment",
+            "--base",
+            "framed",
+            "--packed",
+            "--into",
+            "increment-restore",
+        ],
+        true,
+    );
+    let checked = invoke(
+        &root.join("increment-restore"),
+        &["project", "doctor", "main", "--deep"],
+        true,
+    );
+    assert_eq!(checked["verification"]["snapshot"], next);
     let original = fs::read(root.join("framed")).unwrap();
     invoke(root, &ordinary, false);
     assert_eq!(fs::read(root.join("framed")).unwrap(), original);

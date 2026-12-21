@@ -17,7 +17,7 @@ use std::{
     path::Path,
 };
 
-const DEFAULT_PLACEMENT_WORK_BYTES: u64 = 1 << 30;
+pub(super) const DEFAULT_PLACEMENT_WORK_BYTES: u64 = 1 << 30;
 pub(super) const DEFAULT_DIRECTORY: u64 = 16 << 20;
 const DEFAULT_FRAME_TARGET: u64 = 4 << 20;
 pub(super) const ROW_META: u64 = 160;
@@ -174,13 +174,13 @@ fn result(
     }
 }
 
-pub(super) fn parent(out: &Path) -> &Path {
+pub(in crate::project_exchange) fn parent(out: &Path) -> &Path {
     out.parent()
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."))
 }
 
-fn publish(staged: tempfile::NamedTempFile, into: &Path) -> io::Result<()> {
+pub(super) fn publish(staged: tempfile::NamedTempFile, into: &Path) -> io::Result<()> {
     staged.as_file().sync_all()?;
     staged.persist_noclobber(into).map_err(|err| err.error)?;
     #[cfg(unix)]

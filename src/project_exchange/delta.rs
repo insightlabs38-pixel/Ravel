@@ -110,10 +110,8 @@ fn open(path: &Path) -> io::Result<File> {
 }
 
 fn open_archive(path: &Path, scratch: &Path, admission: ProjectArchiveBudget) -> io::Result<File> {
-    match bundle::compact::Input::open(
-        open(path)?,
-        admission.compact_limits(admission.objects()?)?,
-    )? {
+    let native = super::family_frames::open_native(open(path)?, scratch, admission)?;
+    match bundle::compact::Input::open(native, admission.compact_limits(admission.objects()?)?)? {
         bundle::compact::Input::Raw(file) => Ok(file),
         // Thin references retain exact raw record offsets. Decode once using
         // bounded, anonymous seekable scratch. The ordinary scanner below

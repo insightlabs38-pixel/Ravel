@@ -12,13 +12,13 @@ binary, ravel_source, qoi_source = (Path(p).resolve(strict=True) for p in sys.ar
 ravel_commit, qoi_commit = sys.argv[4:6]
 options = set(sys.argv[6:])
 assert options <= {"--compact", "--mounted", "--seekable-research", "--family-frame-research"}, "optional arguments: --compact, --mounted, --seekable-research, --family-frame-research"
-archive_flags = ["--compact"] if "--compact" in options else []
+archive_flags = ["--compact"] if "--compact" in options else ["--raw"]
 mounted = "--mounted" in options
 
 seekable_research = "--seekable-research" in options
 family_frame_research = "--family-frame-research" in options
-assert not family_frame_research or (mounted and not archive_flags and not seekable_research)
-assert not seekable_research or (mounted and not archive_flags), "seekable research needs a raw mounted archive"
+assert not family_frame_research or (mounted and "--compact" not in options and not seekable_research)
+assert not seekable_research or (mounted and "--compact" not in options), "seekable research needs a raw mounted archive"
 
 paths = ("Cargo.toml", "src/project_exchange.rs", "scripts/portable_demo.py")
 

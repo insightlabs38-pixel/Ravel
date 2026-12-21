@@ -78,7 +78,7 @@ with tempfile.TemporaryDirectory(prefix="ravel-path-families-") as temp:
                          "seeded_entropy_control": len(high_entropy)})
     snapshot = native(composition, "project", "snapshot", "create")["snapshot"]["id"]
     raw, compact = root / "raw.ravel", root / "compact.ravel"
-    result = native(composition, "project", "bundle-refs", "--into", raw)["exchange"]
+    result = native(composition, "project", "bundle-refs", "--raw", "--into", raw)["exchange"]
     native(composition, "project", "bundle-refs", "--compact", "--into", compact)
     # Reopen only archive and source-independent expected bytes in the model.
     isolated = root / "archive-only"

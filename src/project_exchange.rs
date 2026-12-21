@@ -306,6 +306,27 @@ impl Project {
         compact: bool,
         admission: ProjectArchiveBudget,
     ) -> io::Result<ProjectExchangeReceipt> {
+        self.with_snapshot_archive(snapshot, |input, bindings| {
+            write_bundle(input, bindings, into, compact, admission)
+        })
+    }
+
+    pub fn write_snapshot_backup_automatically(
+        &self,
+        snapshot: &SnapshotSelector,
+        into: &Path,
+        admission: ProjectArchiveBudget,
+    ) -> io::Result<family_frames::AutomaticProjectBackup> {
+        self.with_snapshot_archive(snapshot, |input, bindings| {
+            family_frames::write_automatic(input, bindings, into, admission)
+        })
+    }
+
+    fn with_snapshot_archive<T>(
+        &self,
+        snapshot: &SnapshotSelector,
+        write: impl FnOnce(&Selection, &ArchiveBindings) -> io::Result<T>,
+    ) -> io::Result<T> {
         let (snapshots, manifests, bindings) = self.exchange_selection(snapshot)?;
         let input = Selection {
             project: self.info().id,
@@ -313,7 +334,7 @@ impl Project {
             snapshots,
             refs: None,
         };
-        write_bundle(&input, &bindings, into, compact, admission)
+        write(&input, &bindings)
     }
 
     #[cfg(feature = "s3")]
@@ -503,6 +524,18 @@ impl Project {
     ) -> io::Result<ProjectExchangeReceipt> {
         self.with_archive_refs(primary, refs, |input, bindings| {
             write_bundle(input, bindings, into, compact, admission)
+        })
+    }
+
+    pub fn write_ref_backup_automatically(
+        &self,
+        primary: &BranchName,
+        refs: &[BranchName],
+        into: &Path,
+        admission: ProjectArchiveBudget,
+    ) -> io::Result<family_frames::AutomaticProjectBackup> {
+        self.with_archive_refs(primary, refs, |input, bindings| {
+            family_frames::write_automatic(input, bindings, into, admission)
         })
     }
 
@@ -2230,11 +2263,13 @@ fn restore_with_layout(
     before_ready: impl FnOnce(),
 ) -> io::Result<ProjectExchangeReceipt> {
     let file = crate::io::open_regular_nofollow(input)?;
+    let admission = ProjectArchiveBudget {
+        payload_bytes: layout.byte_budget,
+        objects: Some(layout.object_limit),
+    };
+    let materialized = family_frames::open_native(file, family_frames::parent(into), admission)?;
     restore_from(
-        bundle::compact::Input::open(
-            file,
-            ProjectArchiveBudget::from(layout.byte_budget).compact_limits(layout.object_limit)?,
-        )?,
+        bundle::compact::Input::open(materialized, admission.compact_limits(layout.object_limit)?)?,
         into,
         reference,
         layout,
@@ -2260,6 +2295,8 @@ pub struct ProjectArchiveInspection {
     pub repositories: usize,
     pub encoded_archive_bytes: u64,
     pub compact: bool,
+    #[serde(skip_serializing_if = "false_flag")]
+    pub family_framed: bool,
     pub named_ref_archive: bool,
     pub primary_ref: Option<String>,
     pub refs: BTreeMap<String, String>,
@@ -2301,14 +2338,22 @@ fn parse_archive_prefix(
 /// Inspect a v1 Snapshot or v2 named-ref backup without reading any
 /// repository object records or creating a restore directory.
 pub fn inspect_project_archive(input: &Path) -> io::Result<ProjectArchiveInspection> {
-    let file = crate::io::open_regular_nofollow(input)?;
+    let mut file = crate::io::open_regular_nofollow(input)?;
     let encoded_archive_bytes = file.metadata()?.len();
-    let mut reader = bundle::compact::Input::from_stream(
-        file,
-        bundle::compact::Limits::with_native((MAGIC.len() + 4 + MAX_HEADER) as u64),
-    )?;
-    let compact = matches!(reader, bundle::compact::Input::Compact(_));
-    let (selection, named_ref_archive) = parse_archive_prefix(&mut reader, None)?;
+    let family_framed = family_frames::is_family(&mut file)?;
+    let (selection, named_ref_archive, compact) = if family_framed {
+        let mut fixed = std::io::Cursor::new(family_frames::inspect_prefix(file)?);
+        let (selection, named) = parse_archive_prefix(&mut fixed, None)?;
+        (selection, named, false)
+    } else {
+        let mut reader = bundle::compact::Input::from_stream(
+            file,
+            bundle::compact::Limits::with_native((MAGIC.len() + 4 + MAX_HEADER) as u64),
+        )?;
+        let compact = matches!(reader, bundle::compact::Input::Compact(_));
+        let (selection, named) = parse_archive_prefix(&mut reader, None)?;
+        (selection, named, compact)
+    };
     let head = selection.head()?.id;
     let repositories = selection.roots()?.len();
     let (primary_ref, refs) = selection.refs.map_or_else(
@@ -2331,11 +2376,16 @@ pub fn inspect_project_archive(input: &Path) -> io::Result<ProjectArchiveInspect
         repositories,
         encoded_archive_bytes,
         compact,
+        family_framed,
         named_ref_archive,
         primary_ref,
         refs,
         payload_verified: false,
     })
+}
+
+fn false_flag(value: &bool) -> bool {
+    !*value
 }
 
 #[derive(Debug, Serialize)]
@@ -2346,7 +2396,8 @@ pub struct ProjectArchiveStreamCheck {
 }
 
 /// Check every archived repository independently, including each Snapshot's
-/// exact Commit-to-Tree pin. No recovery repositories or scratch are written.
+/// exact Commit-to-Tree pin without creating recovery repositories. Indexed
+/// wrappers can use bounded private scratch to recover their canonical stream.
 pub fn check_project_archive_streamed(
     input: &Path,
     budget: ProjectArchiveBudget,
@@ -2354,8 +2405,10 @@ pub fn check_project_archive_streamed(
 ) -> io::Result<ProjectArchiveStreamCheck> {
     use crate::bundle::stream_verify::{DEFAULT_METADATA_BUDGET, StreamVerifiedRecords};
     let object_limit = budget.objects()?;
+    let original = crate::io::open_regular_nofollow(input)?;
+    let native = family_frames::open_native(original, &std::env::temp_dir(), budget)?;
     let mut reader = HashReader::new(bundle::compact::Input::open(
-        crate::io::open_regular_nofollow(input)?,
+        native,
         budget.compact_limits(object_limit)?,
     )?);
     let (selection, _) = parse_archive_prefix(&mut reader, None)?;

@@ -91,55 +91,55 @@ bodies, not that the original archive would pass an exhaustive restore.
 This separation is useful both when constraining cost and when the
 complete archive is unavailable.
 
-## Reframe an archive for selective retrieval
+## Use the ordinary backup for selective recovery
 
-The family-framed representation is opt-in. It does not change Snapshot
-or object identities, the normal raw format, or the behavior of
-`--compact`. It puts records from related source paths near one another
-and stores an owner-and-object catalog in independently readable pages.
-This can make a source-heavy history both smaller and less costly to
-read when you need a few files. A history dominated by large binaries
-may have less to gain.
+For a routine `project bundle` or `project bundle-refs`, Ravel starts with
+an exact native archive. Small backups keep the raw representation.
+For larger backups with sufficient temporary space, Ravel compares a
+single-frame compact representation with path-family framing. It keeps
+family frames only when they are materially smaller than the compatible
+alternative and a full comparison reproduces the canonical bytes.
+The receipt identifies the actual representation. Choose `--raw` or
+`--compact` to write the original raw or single-frame representation
+for older Ravel tools or when creating the smallest practical scratch
+working set matters.
 
-Start with a **raw** native archive. Omit `--compact` when you generate
-the source; a compact file is not the input to `frame-bundle`. Save the
-independently observed Project and Snapshot IDs before moving the
-archive offsite:
+Save the independently observed Project and Snapshot IDs before moving
+the archive offsite. This example works with any representation chosen
+by the ordinary backup command:
 
 ```sh
-ravel --at review project bundle-refs --into "$PWD/project.rvproject"
-ravel project frame-bundle project.rvproject --into project.rvfamily
-ravel project recover-bundle-paths project.rvfamily --into restored-files \
+ravel --at review project bundle-refs --into project.rvproject
+ravel project inspect-bundle project.rvproject
+ravel project recover-bundle-paths project.rvproject --into restored-files \
   --expect-project PROJECT_UUID --expect-snapshot SNAPSHOT_ID \
   --path engine/Cargo.toml --path image/qoi.h
 ```
 
-A selected recovery verifies its exact Project and Snapshot selection,
-the native Commit and Tree path, and each requested file body. It does
-not verify the remaining backup. In JSON, `family_frame_work` records
-encoded and decoded work, while `verified_payload_bytes` counts selected
-native bodies. `--decode-byte-budget` limits total framed decode,
-including directory and control data; `--byte-budget` limits selected
-body bytes. The two numbers answer different questions. Objects larger
-than the normal frame target can use a private scratch file beneath the
-destination's parent, whose free space still matters.
+Selected recovery verifies the Project and Snapshot selection, the
+native Commit and Tree path, and each requested file body. It does
+not verify the remaining backup. For an indexed archive, the JSON
+`family_frame_work` receipt reports encoded and decoded work separately
+from `verified_payload_bytes`. `--decode-byte-budget` limits total
+framed decode, including directory and control data; `--byte-budget`
+limits selected native body bytes. Larger frames can use bounded
+private scratch instead of retaining a full Blob in memory.
 
-For complete recovery, expand and deep-check the native bytes, then
-use the ordinary restore flow:
+Ordinary `check-bundle`, `verify-bundle-refs`, `restore-refs`, and
+incremental backup operations accept indexed archives directly.
+When a full reader needs canonical order, prepare enough private
+scratch for its bounded reassembly. No full conversion is required
+from the operator:
 
 ```sh
-ravel project unframe-bundle project.rvfamily --into project-rebuilt.rvproject
-ravel project check-bundle project-rebuilt.rvproject
-ravel project restore-refs project-rebuilt.rvproject --packed --into restored-project
+ravel project check-bundle project.rvproject
+ravel project restore-refs project.rvproject --packed --into restored-project
 ```
 
-Neither conversion replaces an existing output. Framing uses temporary
-space to reconstruct and independently verify the full native archive
-before exposing the framed output. Unframing streams each data frame
-once into an unpublished native destination and verifies the exact
-closure before renaming. Keep the canonical backup if older tools need
-to read it, and do not assume a smaller framed file implies that full
-verification uses less disk space or completes more quickly.
+Use `frame-bundle` only to deliberately reframe an existing **raw**
+archive, or `unframe-bundle` to produce independently checked canonical
+raw bytes for a legacy receiver. Neither replaces an existing output.
+A narrower projection is not a substitute for rehearsing complete recovery.
 
 ## Recover a historical release without trusting the old host
 

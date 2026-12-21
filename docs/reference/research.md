@@ -36,7 +36,7 @@ reconstructed the complete native archive byte-for-byte and passed the
 native full checker. The CLI does not accept the original research wire format. The saved results count bytes, not duration, peak RAM or
 unverified regions outside the selected paths.
 
-The [native opt-in formatter](../guides/recovery.md#reframe-an-archive-for-selective-retrieval)
+The [native indexed formatter](../guides/recovery.md#use-the-ordinary-backup-for-selective-recovery)
 uses its own checked wire format rather than the prototype's. The
 [native run](../internal/development/planning/research/exchange/PROJECT_ARCHIVE_NATIVE_FAMILIES_RIPGREP_ZLIB_NG.json)
 stored 15.40 MB compared with 37.49 MB for the ordinary compact archive.
@@ -47,6 +47,18 @@ were unavailable. Both staged conversions survived an observed interruption and 
 The whole-archive checker and one-byte-short
 selection control passed. This is a source-heavy case, not a general
 compression ratio.
+
+The [ordinary backup trial](../internal/development/planning/research/exchange/PROJECT_ARCHIVE_AUTOMATIC_SOURCE.json)
+chose the indexed representation without a separate conversion command.
+Its full native restore and narrow recovery used the ordinary reader.
+A [negative control](../internal/development/planning/research/exchange/PROJECT_ARCHIVE_AUTOMATIC_CONTROL.json)
+combined QOI with a compressed executable package and seeded entropy:
+the standard compact archive was smaller, so the same policy kept it.
+The source-heavy comparison also took 13.66–13.78 seconds to create
+automatically versus 8.77–9.84 seconds for explicit compact in two
+opposite-order local trials. This profile trades some backup creation
+time for retained space and cheaper selections. Explicit raw and
+compact backups remain available.
 
 The [mixed native trial](../internal/development/planning/research/exchange/PROJECT_ARCHIVE_NATIVE_FAMILIES_MIXED.json)
 included two actual Ravel executable revisions. The same backup stored

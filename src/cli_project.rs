@@ -680,9 +680,12 @@ pub(super) enum ArchiveCommand {
         snapshot: ravel::snapshots::SnapshotSelector,
         #[arg(long)]
         into: PathBuf,
-        /// Wrap the exact portable Snapshot archive in a bounded Zstd frame.
+        /// Use the original single-frame compact representation for compatibility.
         #[arg(long)]
         compact: bool,
+        /// Keep the original uncompressed wire format instead of selecting automatically.
+        #[arg(long, conflicts_with = "compact")]
+        raw: bool,
         /// Independently admit this many decoded native object bytes.
         #[arg(long)]
         byte_budget: Option<u64>,
@@ -699,9 +702,12 @@ pub(super) enum ArchiveCommand {
         refs: Vec<ravel::refs::BranchName>,
         #[arg(long)]
         into: PathBuf,
-        /// Wrap the exact named-ref archive in a bounded Zstd frame.
+        /// Use the original single-frame compact representation for compatibility.
         #[arg(long)]
         compact: bool,
+        /// Keep the original uncompressed wire format instead of selecting automatically.
+        #[arg(long, conflicts_with = "compact")]
+        raw: bool,
         /// Independently admit this many decoded native object bytes.
         #[arg(long)]
         byte_budget: Option<u64>,
@@ -2210,16 +2216,18 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
             snapshot,
             into,
             compact,
+            raw,
             byte_budget,
             object_budget,
         }) => {
-            let receipt = project.write_snapshot_bundle_with_admission(
-                snapshot,
-                into,
-                *compact,
-                project_archive_admission(*byte_budget, *object_budget),
-            )?;
-            print_exchange(cli, &mut out, &receipt)
+            let admission = project_archive_admission(*byte_budget, *object_budget);
+            if *raw || *compact {
+                let receipt = project
+                    .write_snapshot_bundle_with_admission(snapshot, into, *compact, admission)?;
+                return print_exchange(cli, &mut out, &receipt);
+            }
+            let proof = project.write_snapshot_backup_automatically(snapshot, into, admission)?;
+            print_automatic_backup(cli, &mut out, &proof)
         }
         ProjectCommand::Archive(ArchiveCommand::BundleDeltaLive {
             base,
@@ -2237,17 +2245,19 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
             refs,
             into,
             compact,
+            raw,
             byte_budget,
             object_budget,
         }) => {
-            let receipt = project.write_selected_ref_bundle_with_admission(
-                primary,
-                refs,
-                into,
-                *compact,
-                project_archive_admission(*byte_budget, *object_budget),
-            )?;
-            print_exchange(cli, &mut out, &receipt)
+            let admission = project_archive_admission(*byte_budget, *object_budget);
+            if *raw || *compact {
+                let receipt = project.write_selected_ref_bundle_with_admission(
+                    primary, refs, into, *compact, admission,
+                )?;
+                return print_exchange(cli, &mut out, &receipt);
+            }
+            let proof = project.write_ref_backup_automatically(primary, refs, into, admission)?;
+            print_automatic_backup(cli, &mut out, &proof)
         }
         ProjectCommand::Show => {
             let active = project.manifest()?;
@@ -2409,6 +2419,35 @@ fn print_delta(
             "Project {}: {} reused spans, {} target bytes ({}).",
             receipt.project, receipt.reused_segments, receipt.target_bytes, receipt.target_digest
         )
+    }
+}
+
+fn print_automatic_backup(
+    cli: &crate::Cli,
+    out: &mut impl Write,
+    proof: &ravel::project_exchange::family_frames::AutomaticProjectBackup,
+) -> io::Result<()> {
+    if cli.json {
+        writeln!(
+            out,
+            "{}",
+            json!({
+                "schema": 1, "exchange": proof.exchange,
+                "representation": proof.representation,
+                "encoded_archive_bytes": proof.encoded_bytes,
+                "native_archive_bytes": proof.native_bytes,
+                "compact_control_bytes": proof.compact_control_bytes
+            })
+        )
+    } else {
+        use ravel::project_exchange::family_frames::ProjectBackupEncoding::*;
+        let label = match proof.representation {
+            Raw => "raw",
+            Compact => "single-frame compact",
+            FamilyFramed => "indexed family frames",
+        };
+        print_exchange(cli, out, &proof.exchange)?;
+        writeln!(out, "Stored {} bytes as {label}.", proof.encoded_bytes)
     }
 }
 

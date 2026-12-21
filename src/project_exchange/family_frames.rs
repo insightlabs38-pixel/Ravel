@@ -1,10 +1,16 @@
 //! Explicit storage-only Project archive framing. Native identities,
 //! existing compact archives and authoritative Project refs are unchanged.
+mod automatic;
 mod catalog;
+pub(super) use automatic::write_automatic;
+pub use automatic::{AutomaticProjectBackup, ProjectBackupEncoding};
 mod commands;
+mod compatible;
+pub(super) use commands::parent;
 pub use commands::{
     FamilyFrameBudget, ReframedGeometry, ReframedProject, frame_bundle, unframe_bundle,
 };
+pub(super) use compatible::{inspect_prefix, open_native};
 mod extent;
 mod plan;
 mod reader;

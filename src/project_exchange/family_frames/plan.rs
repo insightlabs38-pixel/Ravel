@@ -18,6 +18,23 @@ use uuid::Uuid;
 const NATIVE_RECORD: u64 = 41;
 const NATIVE_FOOTER: u64 = 32;
 
+#[derive(Debug)]
+struct PlacementLimit;
+
+impl std::fmt::Display for PlacementLimit {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("Project path-family planning budget exhausted")
+    }
+}
+
+impl std::error::Error for PlacementLimit {}
+
+pub(super) fn is_placement_exhaustion(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|source| source.is::<PlacementLimit>())
+}
+
 pub(super) struct Plan {
     pub(super) records: Vec<Record>,
     pub(super) fixed: Vec<u8>,
@@ -153,7 +170,7 @@ impl Placement<'_> {
         self.work = self
             .work
             .checked_sub(bytes)
-            .ok_or_else(|| invalid("Project path-family planning budget exhausted"))?;
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, PlacementLimit))?;
         Ok(())
     }
 
