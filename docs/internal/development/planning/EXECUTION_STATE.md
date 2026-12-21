@@ -1,15 +1,14 @@
 # Ravel execution state
 
-Code Olympics Endurance ends **21 December 2026 at 18:00 UTC**. Normal
-implementation stops at **17:45 UTC**; then verify the selected public
-source, exact milestone evidence, and downloadable release. The final
-directive authorizes non-destructive verified promotions to `main`
-and versioned GitHub Actions releases. It does not authorize submitting
-to the organizer, and there is no video requirement. The owner authorized normal development on `main` after a verified
-promotion. Continue with one exact writer, preserve CI attempts, and keep
-ZeroS3 paused. An independent version must identify the final judged
-commit. After 17:45 UTC only an actual bug or red CI justifies a
-development correction before the 18:00 UTC end.
+Code Olympics Endurance ends **21 December 2026 at 18:00 UTC**. The
+owner moved the final development cutoff to **17:30 UTC (12:30 p.m.
+EST)**. Freeze the exact revision on `main` and start its Linux milestone
+and six-platform release packaging together. Do not advance `main`
+while publication is pending. Release reconciliation must use the same
+source and finish before the event deadline. There is no organizer
+submission action: the owner already submitted the live repository.
+ZeroS3 remains paused. Continue with one exact writer; preserve
+previous CI attempts and the public `v0.1.0` fallback.
 
 The [public documentation](../../../README.md) is separate from this
 historical execution archive. Check the active development and release
@@ -146,8 +145,9 @@ refs rather than assuming that the contents of this note are a live manifest.
 - Exact `e5a74dc` completed all four native portability jobs, covering linked
   reftable and the Windows-safe exchange boundary. Windows also has real
   RustFS coverage for 513 MiB Blobs and read-only retry seed. In-place
-  file/directory topology and writable S3 retry staging are not supported
-  on Windows. [Qualification map](qualification/QUALIFICATION_MAP.md).
+  file/directory topology and writable S3 retry staging were not qualified
+  at this revision. Later native checkout proofs are in the current
+  [platform manual](../../../reference/platforms.md). [Qualification map](qualification/QUALIFICATION_MAP.md).
 - Exact private static `e3ade72` independently cold-unpacked, carried four
   compiled options, and passed native 1 MiB, portable demo, and compact
   historical path recovery. Earlier `7d249b4` separately qualified real

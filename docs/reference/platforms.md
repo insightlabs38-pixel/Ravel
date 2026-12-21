@@ -75,8 +75,11 @@ that happens to work on one machine.
   also restored checked links from an offline named-ref backup. Native
   Windows can observe relative NTFS links in status and diff,
   and stage them explicitly with `add --safe-links`. Recursive
-  staging treats directory links as leaves. This does not add
-  native in-place link transitions or Unix tooling.
+  staging treats directory links as leaves. Missing checked links can
+  be restored from either committed source or the exact staged index.
+  Scoped local Project exports preserve both physical link kinds when
+  the same selected owner supplies the full target. These features do
+  not add in-place link retargeting or Unix tooling on Windows.
 - On Windows, full trusted-host task sources can retain checked links
   when the OS permits their creation. The
   [native qualification](../internal/development/planning/qualification/WINDOWS_CHECKED_RUN_LINKS.json)

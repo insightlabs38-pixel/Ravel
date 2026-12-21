@@ -14,6 +14,25 @@ RustFS, Windows trusted-host, signing, and enforcing-kernel lanes exercise
 their specific preconditions separately. Ignored specialist fixtures do
 not become passing tests in the general run.
 
+The exact Linux milestone uses the pinned full executable to regenerate
+the command tree in check mode, resolve public documentation links,
+and execute the tutorial and three worked fixtures. The
+[manual qualification script](../../scripts/qualify-public-manual.sh)
+can also be run locally against an already built full Linux x86-64
+executable. The release workflow independently exercises the offline
+binary demo from each extracted platform archive. Use the final
+release's qualification record to distinguish the Linux milestone
+from the six package checks and earlier unsuccessful attempts.
+
+The [mixed-format offline workflow](../internal/development/planning/research/project/OFFLINE_CHECKED_WORKFLOW_RIPGREP_RAVEL.json)
+imported reviewed local bundles from ripgrep and Ravel, edited a real
+checked-link target in an independent writable Project Workspace, and
+published only after a fresh successful Run. The artifact resolves
+back to that exact Run and both source pins. The test then took the
+original owners and Runtime offline and independently recovered the
+published source and output. The [reproducer](../../scripts/offline-checked-project-workflow.py)
+takes separate pinned local Git donors.
+
 On native Windows, install Git for Windows and Rustup, then run
 `python scripts/qualify-windows.py` to execute the documented native
 lanes. The trusted host feature is optional. Linux or Windows GNU

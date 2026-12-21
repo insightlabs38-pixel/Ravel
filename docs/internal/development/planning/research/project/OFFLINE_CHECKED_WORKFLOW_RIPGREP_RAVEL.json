@@ -1,0 +1,29 @@
+{
+  "both_original_owners_and_runtime_offline": true,
+  "cold_exact_source_and_artifact_recovery": true,
+  "exact_run": "43321522-3968-4806-9f6c-68e3d9304ac3",
+  "fresh_attestation_published": true,
+  "git_bundles": {
+    "engine": {
+      "git_tip": "4f3229a684bb37d8e3199dda6edb552123de33da720477d13dad545b56852e1c",
+      "heads": 2,
+      "independent_manifest_sha256": "16003dbe45e7292f18e6f97b524d788af38ae9039578e61055b77b0865052937",
+      "tags": 1
+    },
+    "search": {
+      "git_tip": "3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f",
+      "heads": 2,
+      "independent_manifest_sha256": "ddb03e95c68e706105b616a05d96bd3d5ec8e028489ec3dbcfd23f82bd40c0c5",
+      "tags": 1
+    }
+  },
+  "local_workspace_commit": "d22b54e7d5865bc9debf108f330a796f5467f3546b01114f026c3bd3c2258155",
+  "new_snapshot": "27d2874e4eb04345fc52ebd0fa757e0846c79804704b193d595b6a63a0fe31ba",
+  "offline_artifact_sha256": "4053aca7063e937072649b113a9f18521ec2ce3bcbcd92ae6bde95583f1b8ed4",
+  "old_snapshot": "76d7ddb81c4ce498b5f836fe528b08c8c2e63a173ec0820be2c02a042d9b6c9f",
+  "physical_link_recovered": true,
+  "source_owner_head_unchanged": "d18f6cc16aa2e51c4cf3ddfea78a4a0963f8e4a654a09b77cb2f35f21c385f69",
+  "tested_engine_revision": "e7a0a8c797cf42f2d251afad3d384158f58d511fd1692c334a647467f83c48cd",
+  "unattested_publication_refused": true,
+  "verified_artifact": "013a7334657ab2fdd5f2c84b40eeb43bfceede8b195ee6a31c74dd29fa3cfe40"
+}

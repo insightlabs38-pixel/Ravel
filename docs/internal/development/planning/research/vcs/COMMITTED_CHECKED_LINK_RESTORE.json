@@ -1,11 +1,22 @@
 {
-  "source": "4459303ba25a00e4b67e7811cb04b930d61a7ea3bef498107421227ac8e672a4",
-  "native_windows": {
-    "platform": "Windows Server 2022",
-    "job": "https://github.com/insightlabs38-pixel/Ravel/actions/runs/50823600856/job/156852259422",
-    "test": "checked_restore_recreates_only_the_missing_committed_file_and_directory_links",
-    "result": "Native file and directory links were recreated from exact committed sources. The case-aliased working target, existing destination, staged link source and extra directory entry were refused without changes."
-  },
   "native_linux": "The same targeted file and directory fixture, ordinary restore/expected index controls, checked-link tests, real offline two-owner developer dogfood, 1 MiB CLI and strict lints passed.",
-  "scope": "An exact deleted link is recreated, not its target file bytes. The working target must be ordinary and a directory must have the checked inventory. There is no new Windows in-place link transition or write-from-index behavior."
+  "native_windows": {
+    "job": "https://github.com/insightlabs38-pixel/Ravel/actions/runs/50823600856/job/156852259422",
+    "platform": "Windows Server 2022",
+    "result": "Native file and directory links were recreated from exact committed sources. The case-aliased working target, existing destination, staged link source and extra directory entry were refused without changes.",
+    "test": "checked_restore_recreates_only_the_missing_committed_file_and_directory_links"
+  },
+  "scope": "An exact deleted link is recreated, not its target file bytes. The working target must be ordinary and a directory must have the checked inventory. There is no new Windows in-place link transition or write-from-index behavior.",
+  "source": "4459303ba25a00e4b67e7811cb04b930d61a7ea3bef498107421227ac8e672a4",
+  "staged_overlay": {
+    "committed_revision_remains_independently_restorable": true,
+    "linux_concurrent_index_generation_guard_test_passed": true,
+    "native_link_privilege_required": true,
+    "native_windows_job": "https://github.com/insightlabs38-pixel/Ravel/actions/runs/50827394390/job/156865478404",
+    "new_staged_file_target": true,
+    "ref_and_index_unchanged_by_restore": true,
+    "source_revision": "7da257c75336ed1e1b4a971e8e848fe9097b241334631702b63be8a03539244b",
+    "staged_directory_inventory": true,
+    "staged_link_removal_refused": true
+  }
 }
