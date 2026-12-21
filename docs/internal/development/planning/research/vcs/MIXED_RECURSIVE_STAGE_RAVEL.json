@@ -1,0 +1,17 @@
+{
+  "exact_changed_paths": [
+    "README.md",
+    "docs/guides/artifacts.md",
+    "scripts/package-local.sh"
+  ],
+  "native_after": "3f2800b97da49d5d185cfb292cfb5ea585a1c7309707c908f57ee5272cb04b09",
+  "native_before": "f8cc0ffc12b48fda6ce09199f9de3af6729f32b6ff51841bb0660d34b74e6c7e",
+  "platform": "native Linux x86-64",
+  "prior_commit_remained_exact_after_refusal": true,
+  "prior_staged_index_remained_empty": true,
+  "receiver_verified": true,
+  "reproduce": "python3 scripts/mixed-stage-ravel-holdout.py BEFORE CANDIDATE RAVEL_GIT RAVEL_COMMIT",
+  "scope": "One native recursive stage atomically captured a literal root file, a named directory, and the explicit deletion of a known tracked file. A deliberately dirty fourth path remained untouched. Literal scope admission uses the existing discovery allowance instead of the old directory-only selector count.",
+  "source_git": "4f3229a684bb37d8e3199dda6edb552123de33da720477d13dad545b56852e1c",
+  "unrelated_dirty_worktree_preserved": true
+}

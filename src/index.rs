@@ -17,7 +17,7 @@ use cap_std::{
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use serde::Serialize;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs::{File, Metadata},
     io,
     path::Path,
@@ -48,6 +48,7 @@ impl From<&StagedEntry> for StagedReceipt {
 pub enum RecursiveAdd {
     Root,
     Directories(Vec<RepoPath>),
+    Paths(Vec<RepoPath>),
 }
 
 #[derive(Debug)]
@@ -78,6 +79,73 @@ impl Default for RecursiveBudget {
             max_path_bytes: 32 << 20,
         }
     }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum DeclaredStageScope {
+    Directory,
+    File,
+    Link,
+    Missing,
+}
+
+fn declared_stage_scopes(
+    root: &Dir,
+    scope: RecursiveAdd,
+    safe_links: bool,
+    budget: RecursiveBudget,
+) -> io::Result<Option<BTreeMap<RepoPath, DeclaredStageScope>>> {
+    let (paths, mixed) = match scope {
+        RecursiveAdd::Root => return Ok(None),
+        RecursiveAdd::Directories(paths) => (paths, false),
+        RecursiveAdd::Paths(paths) => (paths, true),
+    };
+    if paths.is_empty() || (!mixed && paths.len() > 32) {
+        return invalid("recursive staging needs explicit paths (1–32 for directory-only scopes)");
+    }
+    if mixed {
+        // Bound literal selector work before filesystem classification.
+        // Directory walks still charge their visited children as before.
+        let mut arguments = Discovery::new(budget, safe_links);
+        for path in &paths {
+            arguments.enter(path.as_str().len())?;
+        }
+    }
+    let paths: BTreeSet<_> = paths.into_iter().collect();
+    #[cfg(windows)]
+    if mixed {
+        crate::checkout::verify_windows_projection_spelling(root, &paths)?;
+    }
+    let mut chosen = BTreeMap::new();
+    for path in paths {
+        let covered = path.as_str().match_indices('/').any(|(cut, _)| {
+            matches!(
+                chosen.get(&path.as_str()[..cut]),
+                Some(DeclaredStageScope::Directory | DeclaredStageScope::Missing)
+            )
+        });
+        if covered {
+            continue;
+        }
+        let kind = if mixed {
+            match stage_parent(root, &path).and_then(|(dir, leaf)| dir.symlink_metadata(leaf)) {
+                Ok(meta) if meta.is_dir() => DeclaredStageScope::Directory,
+                Ok(meta) if meta.is_file() => DeclaredStageScope::File,
+                Ok(meta) if safe_links && meta.is_symlink() => DeclaredStageScope::Link,
+                Ok(_) => return invalid("recursive staging found an unsupported explicit entry"),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    // The frozen index/tree will determine whether this
+                    // was an exact tracked leaf, a directory scope, or unknown.
+                    DeclaredStageScope::Missing
+                }
+                Err(err) => return Err(err),
+            }
+        } else {
+            DeclaredStageScope::Directory
+        };
+        chosen.insert(path, kind);
+    }
+    Ok(Some(chosen))
 }
 
 struct Discovery {
@@ -354,28 +422,12 @@ impl Repository {
                 "staging working symbolic links requires Linux or macOS",
             ));
         }
-        let roots = match scope {
-            RecursiveAdd::Root => None,
-            RecursiveAdd::Directories(paths) => {
-                if !(1..=32).contains(&paths.len()) {
-                    return invalid("recursive staging needs 1–32 directory scopes");
-                }
-                let mut roots = BTreeSet::<RepoPath>::new();
-                let mut paths = paths;
-                paths.sort_unstable();
-                for path in paths {
-                    if !path
-                        .as_str()
-                        .match_indices('/')
-                        .any(|(cut, _)| roots.contains(&path.as_str()[..cut]))
-                    {
-                        roots.insert(path);
-                    }
-                }
-                Some(roots)
-            }
-        };
         let _worktree = self.lock_worktree(false)?;
+        let root = Dir::open_ambient_dir(&self.info().root, ambient_authority())?;
+        let declared = declared_stage_scopes(&root, scope, safe_links, budget)?;
+        let roots = declared
+            .as_ref()
+            .map(|paths| paths.keys().cloned().collect::<BTreeSet<_>>());
         let mut db = database(&self.info().root.join(".ravel"), false)?;
         let tx = db.transaction().map_err(sql_error)?;
         crate::journal::ensure_idle(&tx)?;
@@ -401,11 +453,36 @@ impl Repository {
         };
         tracked.extend(staged.into_iter().map(|item| item.path));
         let removed: BTreeSet<_> = removed.into_iter().collect();
-        let root = Dir::open_ambient_dir(&self.info().root, ambient_authority())?;
         let rules = IgnoreRules::load(&root)?;
         let mut found = Discovery::new(budget, safe_links);
-        if let Some(roots) = roots {
-            for path in roots {
+        if let Some(declared) = declared {
+            for (path, kind) in declared {
+                if matches!(kind, DeclaredStageScope::File | DeclaredStageScope::Link) {
+                    found.enter(path.as_str().len())?;
+                    if !removed.contains(&path)
+                        && (!rules.matches_worktree(path.as_str(), false)?
+                            || tracked.contains(&path))
+                    {
+                        if kind == DeclaredStageScope::File {
+                            found.paths.insert(path);
+                        } else {
+                            found.links.insert(path);
+                        }
+                    }
+                    continue;
+                }
+                if kind == DeclaredStageScope::Missing
+                    && include_deletions
+                    && original
+                        .as_ref()
+                        .is_some_and(|files| files.contains_key(&path))
+                {
+                    if !missing_scoped_path(&root, &path, false, safe_links)? {
+                        return invalid("a selected tracked file reappeared during staging");
+                    }
+                    found.enter(path.as_str().len())?;
+                    continue;
+                }
                 let dir = match crate::restore::open_parent(root.try_clone()?, path.as_str()) {
                     Ok(dir) => dir,
                     Err(error) if include_deletions && error.kind() == io::ErrorKind::NotFound => {
@@ -1199,6 +1276,132 @@ mod recursive_stage_tests {
         for path in &applied.removed {
             assert!(!after.contains_key(path));
         }
+    }
+
+    #[test]
+    fn mixed_recursive_capture_combines_directories_files_and_named_tracked_deletions() {
+        use std::fs;
+        let sandbox = tempfile::tempdir().unwrap();
+        let root = sandbox.path();
+        let repo = scoped_fixture(root);
+        fs::write(root.join("README.md"), b"exact root file").unwrap();
+        fs::write(root.join("scan/new"), b"inside named directory").unwrap();
+        fs::write(root.join("another"), b"outside requested paths").unwrap();
+        fs::remove_file(root.join("elsewhere/gone")).unwrap();
+        let scope = |extra| {
+            let mut paths = vec!["README.md", "scan", "scan/new", "elsewhere/gone"];
+            paths.extend(extra);
+            RecursiveAdd::Paths(
+                paths
+                    .into_iter()
+                    .map(|path| path.parse().unwrap())
+                    .collect(),
+            )
+        };
+        let db = database(&root.join(".ravel"), false).unwrap();
+        let start = existing_generation(&db).unwrap();
+        assert!(repo.stage_recursive(scope(None)).is_err());
+        assert!(
+            repo.stage_recursive_with_deletions(scope(Some("not-present")))
+                .is_err()
+        );
+        assert!(
+            repo.stage_recursive_with_deletions(scope(Some("README.md/not-a-directory")))
+                .is_err()
+        );
+        assert!(
+            repo.stage_recursive_profile(
+                scope(None),
+                RecursiveStagePolicy {
+                    include_deletions: true,
+                    safe_links: false
+                },
+                RecursiveBudget {
+                    max_entries: 1,
+                    ..RecursiveBudget::default()
+                },
+            )
+            .is_err()
+        );
+        assert!(repo.staged_entries().unwrap().is_empty());
+        assert!(removals(&db).unwrap().is_empty());
+        assert_eq!(existing_generation(&db).unwrap(), start);
+        let applied = repo.stage_recursive_with_deletions(scope(None)).unwrap();
+        let selected = applied
+            .entries
+            .iter()
+            .map(|row| row.path.as_str())
+            .collect::<Vec<_>>();
+        assert!(selected.contains(&"README.md"));
+        assert_eq!(selected.iter().filter(|p| **p == "scan/new").count(), 1);
+        assert!(!selected.contains(&"another"));
+        assert_eq!(
+            applied.removed,
+            ["elsewhere/gone".parse::<RepoPath>().unwrap()]
+        );
+        assert_eq!(existing_generation(&db).unwrap(), start + 1);
+        assert_eq!(
+            fs::read(root.join("README.md")).unwrap(),
+            b"exact root file"
+        );
+    }
+
+    #[test]
+    fn explicit_recursive_paths_use_the_discovery_allowance_not_the_legacy_scope_count() {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path();
+        let repo = Repository::initialize(root).unwrap();
+        let paths = (0..48)
+            .map(|n| {
+                let name = format!("source-{n:02}.txt");
+                std::fs::write(root.join(&name), n.to_string()).unwrap();
+                name.parse::<RepoPath>().unwrap()
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            repo.stage_recursive_profile(
+                RecursiveAdd::Paths(paths.clone()),
+                RecursiveStagePolicy::default(),
+                RecursiveBudget {
+                    max_entries: 47,
+                    ..RecursiveBudget::default()
+                },
+            )
+            .is_err()
+        );
+        assert!(repo.staged_entries().unwrap().is_empty());
+        assert_eq!(
+            repo.stage_recursive(RecursiveAdd::Paths(paths))
+                .unwrap()
+                .len(),
+            48
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn mixed_recursive_capture_does_not_use_a_case_alias_for_an_explicit_leaf() {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path();
+        let repo = Repository::initialize(root).unwrap();
+        std::fs::create_dir(root.join("source")).unwrap();
+        std::fs::write(root.join("source/pin"), b"nested file").unwrap();
+        std::fs::write(root.join("ReadMe.TXT"), b"canonical leaf").unwrap();
+        let scope = |name: &str| {
+            RecursiveAdd::Paths(
+                ["source", name]
+                    .into_iter()
+                    .map(|path| path.parse().unwrap())
+                    .collect(),
+            )
+        };
+        assert!(repo.stage_recursive(scope("README.txt")).is_err());
+        assert!(repo.staged_entries().unwrap().is_empty());
+        let entries = repo.stage_recursive(scope("ReadMe.TXT")).unwrap();
+        assert_eq!(
+            entries.iter().map(|e| e.path.as_str()).collect::<Vec<_>>(),
+            ["ReadMe.TXT", "source/pin"]
+        );
     }
 
     #[test]

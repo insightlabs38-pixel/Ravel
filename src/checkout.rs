@@ -707,7 +707,7 @@ fn windows_exact_path(
     windows_exact_path_for(root, path, device, spelling, true)
 }
 
-#[cfg(all(windows, feature = "windows-host"))]
+#[cfg(windows)]
 pub(crate) fn verify_windows_projection_spelling(
     root: &Dir,
     paths: &std::collections::BTreeSet<RepoPath>,

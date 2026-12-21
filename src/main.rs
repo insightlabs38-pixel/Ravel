@@ -127,9 +127,9 @@ enum RepositorySetupCommand {
 
 #[derive(Subcommand)]
 enum LocalCommand {
-    /// Stage explicit root-relative files, or scan named directories.
+    /// Stage exact files or recursively scan selected paths.
     Add {
-        /// Scan files under named directories; use "." for the root.
+        /// Allow directory scopes alongside explicit files; use "." for the root.
         #[arg(long)]
         recursive: bool,
         /// Also stage missing tracked files within the named directory scopes.
@@ -1871,7 +1871,7 @@ fn add(
         let scope = if paths.len() == 1 && paths[0] == "." {
             RecursiveAdd::Root
         } else {
-            RecursiveAdd::Directories(parse()?)
+            RecursiveAdd::Paths(parse()?)
         };
         let result = repository.stage_recursive_profile(
             scope,
