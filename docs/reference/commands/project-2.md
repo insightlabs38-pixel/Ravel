@@ -2,6 +2,24 @@
 
 [All `project` reference sections](project.md)
 
+## `ravel project change-set export-review`
+
+```text
+Export exact selected draft history for independent offline review
+
+Usage: ravel project change-set export-review [OPTIONS] --into <INTO> <CHANGE_SET>
+
+Arguments:
+  <CHANGE_SET>  
+
+Options:
+      --at <AT>      Directory from which to resolve repository and project context
+      --into <INTO>  
+      --json         Emit versioned JSON instead of human-readable output
+  -h, --help         Print help
+```
+
+
 ## `ravel project change-set read-review`
 
 ```text

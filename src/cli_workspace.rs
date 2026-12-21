@@ -158,6 +158,10 @@ pub(super) enum WorkspaceCommand {
         /// An exact Project mount or path beneath it. Can be repeated.
         #[arg(long = "select", conflicts_with_all = ["components", "include_dependencies"])]
         paths: Vec<ravel::path::RepoPath>,
+        /// Keep checked links and their selected targets within each owner.
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        #[arg(long, conflicts_with_all = ["components", "include_dependencies"])]
+        safe_links: bool,
     },
 }
 pub(super) fn run(
@@ -496,8 +500,18 @@ pub(super) fn run(
             paths,
             paths_from,
             paths_byte_budget,
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            safe_links,
         } => {
             let v = p.workspace(name.as_deref())?;
+            let pinned = SnapshotSelector::Id(v.snapshot);
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            if *safe_links && paths_from.is_none() && paths.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "--safe-links requires --select or --paths-from for scoped exports",
+                ));
+            }
             if let Some(source) = paths_from {
                 if !paths.is_empty() || !components.is_empty() || *include_dependencies {
                     return Err(io::Error::new(
@@ -505,12 +519,15 @@ pub(super) fn run(
                         "--paths-from excludes --select, --component, and --include-dependencies",
                     ));
                 }
-                let export = p.materialize_path_manifest(
-                    &SnapshotSelector::Id(v.snapshot),
-                    source,
-                    paths_byte_budget.unwrap_or(1 << 20),
-                    into,
-                )?;
+                let budget = paths_byte_budget.unwrap_or(1 << 20);
+                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+                let export = if *safe_links {
+                    p.materialize_path_manifest_with_safe_links(&pinned, source, budget, into)?
+                } else {
+                    p.materialize_path_manifest(&pinned, source, budget, into)?
+                };
+                #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+                let export = p.materialize_path_manifest(&pinned, source, budget, into)?;
                 return if cli.json {
                     writeln!(out, "{}", json!({"schema":1,"workspace_export":export}))
                 } else {
@@ -525,7 +542,14 @@ pub(super) fn run(
                 };
             }
             if !paths.is_empty() {
-                let export = p.materialize_paths(&SnapshotSelector::Id(v.snapshot), paths, into)?;
+                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+                let export = if *safe_links {
+                    p.materialize_paths_with_safe_links(&pinned, paths, into)?
+                } else {
+                    p.materialize_paths(&pinned, paths, into)?
+                };
+                #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+                let export = p.materialize_paths(&pinned, paths, into)?;
                 return if cli.json {
                     writeln!(out, "{}", json!({"schema":1,"workspace_export":export}))
                 } else {

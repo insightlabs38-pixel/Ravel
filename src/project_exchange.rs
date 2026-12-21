@@ -1221,6 +1221,7 @@ impl SelectedComponent {
             name: self.name,
             repository: self.repository,
             materialized,
+            checked_links: None,
         }
     }
 
@@ -1237,6 +1238,9 @@ pub struct ComponentPathExport {
     pub name: String,
     pub repository: Uuid,
     pub materialized: crate::materialize::Materialized,
+    /// Present only for an explicitly checked local symbolic link projection.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checked_links: Option<usize>,
 }
 
 /// Read a bounded literal mounted-path manifest without following a link.
@@ -1753,14 +1757,7 @@ pub(crate) fn export_banked_component_profile(
         },
         || {},
     )?;
-    Ok(ComponentPathExport {
-        project: selected.project,
-        snapshot: selected.snapshot.to_string(),
-        component: selected.component,
-        name: selected.name,
-        repository: selected.repository,
-        materialized,
-    })
+    Ok(selected.path_receipt(materialized))
 }
 
 pub(crate) fn select_banked_component(

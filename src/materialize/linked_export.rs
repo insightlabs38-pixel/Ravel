@@ -24,16 +24,52 @@ impl Repository {
         let picks = (!paths.is_empty())
             .then(|| selected_paths(paths))
             .transpose()?;
+        self.materialize_links_from_tree(found.id, found.commit.root, picks.as_ref(), into)
+    }
+
+    /// Materialize a mounted owner without admitting the surrounding Project
+    /// as link target authority. Check the exact published Commit and Tree.
+    pub(crate) fn materialize_pinned_links(
+        &self,
+        commit: ObjectId,
+        tree: ObjectId,
+        paths: Option<&[RepoPath]>,
+        path_manifest: bool,
+        into: &Path,
+    ) -> io::Result<MaterializedWithLinks> {
+        let found = crate::history::load_commit(self, commit)?;
+        if found.root != tree {
+            return Err(invalid(
+                "selected Project Commit disagrees with its Snapshot pin",
+            ));
+        }
+        let picks = paths
+            .map(|paths| {
+                if path_manifest {
+                    selected_paths_with_limit(paths, MAX_ENTRIES)
+                } else {
+                    selected_paths(paths)
+                }
+            })
+            .transpose()?;
+        self.materialize_links_from_tree(commit, tree, picks.as_ref(), into)
+    }
+
+    fn materialize_links_from_tree(
+        &self,
+        commit: ObjectId,
+        tree: ObjectId,
+        picks: Option<&BTreeSet<String>>,
+        into: &Path,
+    ) -> io::Result<MaterializedWithLinks> {
         let mut manifest = Manifest::collect_with_links(
-            found.commit.root,
-            picks.as_ref(),
+            tree,
+            picks,
             |id| self.pool().get_metadata(id, Kind::Tree),
             true,
         )?;
-        let verified = prepare_links(&mut manifest, picks.as_ref(), &BTreeSet::new(), |_| {
-            self.pool()
-        })?;
-        write_checked(self, found.id, manifest, into, &verified)
+        let verified = prepare_links(&mut manifest, picks, &BTreeSet::new(), |_| self.pool())?;
+        write_checked(self, commit, manifest, into, &verified)
     }
 }
 

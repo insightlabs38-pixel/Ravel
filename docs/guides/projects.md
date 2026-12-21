@@ -202,6 +202,24 @@ validation before the output directory is published. The
 [3,072-file Ravel and QOI holdout](../internal/development/planning/research/project/WORKSPACE_BULK_PATH_MANIFEST_RAVEL_QOI.json)
 checks the result independently and covers an unavailable third owner.
 
+A scoped local export normally refuses symbolic links. Add
+`--safe-links` when the host permits links and the selection includes
+their targets in the same owner:
+
+```sh
+ravel --at review project workspace materialize inspection \
+  --select apps/app/config-link --select apps/app/config --safe-links \
+  --into "$PWD/selected-with-link"
+```
+
+For a directory link, select the full target directory or a containing
+scope, not just individual descendants. The same rule applies to
+`--paths-from`. The link text comes from the pinned Snapshot, not the
+working copy, and no partial composition is published if a selected
+target is missing. The option does not change remote projections or
+grant permission to write through a link. The [ripgrep workspace holdout](../internal/development/planning/research/project/WORKSPACE_SCOPED_LINKS_RIPGREP.json)
+recovered a real directory link and matched Git's bytes with the other owner offline.
+
 A writable workspace instead provisions independent component repositories
 from the Snapshot. Each checkout is named separately under the selected
 destination, which differs from the composed mount layout:

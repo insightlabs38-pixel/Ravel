@@ -439,7 +439,18 @@ impl Project {
         paths: &[crate::path::RepoPath],
         into: &Path,
     ) -> io::Result<crate::project_exchange::WorkspaceExport> {
-        self.materialize_paths_with_policy(source, paths, into, false)
+        self.materialize_paths_with_policy(source, paths, into, false, false)
+    }
+
+    /// Preserve checked local links whose targets are in the same owner's selection.
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    pub fn materialize_paths_with_safe_links(
+        &self,
+        source: &SnapshotSelector,
+        paths: &[crate::path::RepoPath],
+        into: &Path,
+    ) -> io::Result<crate::project_exchange::WorkspaceExport> {
+        self.materialize_paths_with_policy(source, paths, into, false, true)
     }
 
     /// Export an exact bulk list of mounted paths, without using argv
@@ -453,7 +464,21 @@ impl Project {
     ) -> io::Result<crate::project_exchange::WorkspaceExport> {
         let paths =
             crate::project_exchange::read_workspace_path_manifest(manifest, path_byte_budget)?;
-        self.materialize_paths_with_policy(source, &paths, into, true)
+        self.materialize_paths_with_policy(source, &paths, into, true, false)
+    }
+
+    /// Preserve checked links in a bounded mounted-path manifest.
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    pub fn materialize_path_manifest_with_safe_links(
+        &self,
+        source: &SnapshotSelector,
+        manifest: &Path,
+        path_byte_budget: u64,
+        into: &Path,
+    ) -> io::Result<crate::project_exchange::WorkspaceExport> {
+        let paths =
+            crate::project_exchange::read_workspace_path_manifest(manifest, path_byte_budget)?;
+        self.materialize_paths_with_policy(source, &paths, into, true, true)
     }
 
     fn materialize_paths_with_policy(
@@ -462,7 +487,10 @@ impl Project {
         paths: &[crate::path::RepoPath],
         into: &Path,
         path_manifest: bool,
+        safe_links: bool,
     ) -> io::Result<crate::project_exchange::WorkspaceExport> {
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        let _ = safe_links;
         use crate::project_exchange::{
             export_banked_component_profile, export_banked_workspace,
             select_local_workspace_manifest, select_local_workspace_paths,
@@ -505,6 +533,15 @@ impl Project {
             let repo = owners
                 .get(&id)
                 .ok_or_else(|| invalid("workspace export lost a verified owner"))?;
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            if safe_links {
+                let (commit, tree) = component.exact_pin();
+                let verified =
+                    repo.materialize_pinned_links(commit, tree, paths, path_manifest, stage)?;
+                let mut receipt = component.path_receipt(verified.tree);
+                receipt.checked_links = Some(verified.links);
+                return Ok(receipt);
+            }
             export_banked_component_profile(
                 component,
                 paths,
