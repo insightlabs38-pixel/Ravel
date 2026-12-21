@@ -38,7 +38,7 @@ jobs:
       - name: Exercise the Rust primitive with real Ravel directory handles
         run: cargo +1.85.1 test --locked --test windows_anchored_move
       - name: Exercise native checkout journals and process recovery
-        run: cargo +1.85.1 test --locked --lib checkout::windows_tests::
+        run: 'cargo +1.85.1 test --locked --lib checkout::windows_tests::'
       - name: Exercise topology switch and fresh recovery through the CLI
         run: cargo +1.85.1 test --locked --test checkout_portable
       - name: Recover a checked 5,003-file topology in both directions
