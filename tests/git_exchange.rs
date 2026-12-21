@@ -7106,3 +7106,209 @@ fn borrowed_bridge_uses_only_an_isolated_primary_and_explicit_offline_git_stores
         repo.verify(true).unwrap();
     }
 }
+
+#[test]
+fn exact_native_gitlink_batch_adds_repins_and_removes_in_one_inactive_commit() {
+    if !external_git() {
+        eprintln!("Git executable unavailable: the exact Gitlink batch was not exercised.");
+        return;
+    }
+    for algorithm in ["sha1", "sha256"] {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let donor = source_with_algorithm(home, "donor", algorithm);
+        let before = git(&donor, &["rev-parse", "HEAD"]);
+        fs::write(donor.join("nested/core"), b"exact updated content").unwrap();
+        git(&donor, &["add", "nested/core"]);
+        git(&donor, &["update-index", "--chmod=-x", "nested/core"]);
+        git(&donor, &["commit", "-m", "advance typed donor"]);
+        let after = git(&donor, &["rev-parse", "HEAD"]);
+        let blob = git(&donor, &["rev-parse", "HEAD:nested/core"]);
+        fs::write(donor.join("nested/core"), b"uncommitted donor content").unwrap();
+
+        let source = source_with_algorithm(home, "source", algorithm);
+        for path in ["inside/keep", "legacy/drop"] {
+            git(
+                &source,
+                &[
+                    "update-index",
+                    "--add",
+                    "--cacheinfo",
+                    &format!("160000,{before},{path}"),
+                ],
+            );
+        }
+        let config = b"[submodule \"add\"]\n\tpath = vendor/new/add\n\turl = ../local\n";
+        fs::write(source.join(".gitmodules"), config).unwrap();
+        git(&source, &["add", ".gitmodules"]);
+        git(&source, &["commit", "-m", "prepared submodule plan"]);
+        let original = git(&source, &["rev-parse", "HEAD"]);
+        let native = home.join("native");
+        cli(
+            home,
+            &[
+                "git",
+                "import",
+                source.to_str().unwrap(),
+                "--preserve-gitlinks",
+                "--into",
+                native.to_str().unwrap(),
+            ],
+        );
+        fs::rename(&source, home.join("original-offline")).unwrap();
+        let repo = Repository::open(&native).unwrap();
+        let main = "main".parse().unwrap();
+        let review = "review".parse().unwrap();
+        let start = repo.read_branch(&main).unwrap().unwrap();
+        repo.compare_and_set_branch(&review, None, start).unwrap();
+        fs::write(native.join("dirty"), b"staged").unwrap();
+        repo.stage_files(vec!["dirty".parse().unwrap()]).unwrap();
+        fs::write(native.join("dirty"), b"unstaged").unwrap();
+        let staged = repo.staged_entries().unwrap();
+        let start_arg = start.to_string();
+        let plan = home.join("pins.json");
+        let add = |path: &str, new: &str| {
+            serde_json::json!({
+                "op":"add", "path":path, "new":new, "donor":"donor"
+            })
+        };
+        let repin = |expected: &str| {
+            serde_json::json!({
+                "op":"repin", "path":"inside/keep", "expect":expected, "new":after, "donor":"donor"
+            })
+        };
+        let remove = serde_json::json!({"op":"remove", "path":"legacy/drop", "expect":before});
+        let attempt = |branch, edits: Vec<serde_json::Value>, succeeds| {
+            fs::write(
+                &plan,
+                serde_json::to_vec(&serde_json::json!({
+                    "schema":1, "algorithm":algorithm, "edits":edits
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            let output = Command::new(env!("CARGO_BIN_EXE_ravel"))
+                .arg("--json")
+                .arg("--at")
+                .arg(&native)
+                .args([
+                    "git",
+                    "edit-gitlinks",
+                    plan.to_str().unwrap(),
+                    "--branch",
+                    branch,
+                    "--expect-native",
+                    &start_arg,
+                    "-m",
+                    "Exact dependency transaction",
+                    "--author-name",
+                    "Fixture",
+                    "--author-email",
+                    "fixture@example.test",
+                ])
+                .output()
+                .unwrap();
+            assert_eq!(output.status.success(), succeeds, "{:?}", output);
+            if succeeds {
+                serde_json::from_slice(&output.stdout).unwrap()
+            } else {
+                serde_json::Value::Null
+            }
+        };
+        for edits in [
+            vec![add("new", &after), add("new/disjoint", &after)],
+            vec![add("place/new", &after), add("PLACE/other", &after)],
+            vec![add("Nested/new", &after)],
+            vec![add("blob/new", &after)],
+            vec![add("blob", &after)],
+            vec![add("special/.GITMODULES/sub", &after)],
+            vec![add("vendor/new/add", &after), repin(&after), remove.clone()],
+            vec![repin(&before), add("vendor/new/add", &blob), remove.clone()],
+        ] {
+            attempt("review", edits, false);
+            assert_eq!(repo.read_branch(&review).unwrap(), Some(start));
+        }
+        let edits = || {
+            vec![
+                add("vendor/new/add", &after),
+                repin(&before),
+                remove.clone(),
+            ]
+        };
+        attempt("main", edits(), false);
+        let receipt = attempt("review", edits(), true);
+        attempt("review", edits(), false);
+        let reviewed = repo.read_branch(&review).unwrap().unwrap();
+        assert_eq!(
+            receipt["gitlink_batch"]["native_commit"],
+            reviewed.to_string()
+        );
+        assert_eq!(
+            receipt["gitlink_batch"]["edits"].as_array().unwrap().len(),
+            3
+        );
+        assert_eq!(repo.current_branch().unwrap(), main);
+        assert_eq!(repo.read_branch(&main).unwrap(), Some(start));
+        assert_eq!(repo.staged_entries().unwrap(), staged);
+        assert_eq!(fs::read(native.join("dirty")).unwrap(), b"unstaged");
+        let facts = cli(&native, &["git", "gitlinks", "branch:review"]);
+        let pins = facts["gitlinks"].as_array().unwrap();
+        assert_eq!(
+            pins.iter()
+                .map(|pin| pin["path"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["inside/keep", "vendor/new/add"]
+        );
+        assert!(pins.iter().all(|pin| pin["commit"] == after));
+        let projection = home.join("projection");
+        cli(
+            &native,
+            &[
+                "git",
+                "materialize",
+                "branch:review",
+                "--into",
+                projection.to_str().unwrap(),
+                "--bind",
+                &format!("inside/keep={}", donor.display()),
+                "--path",
+                "inside/keep/nested/core",
+            ],
+        );
+        assert_eq!(
+            fs::read(projection.join("inside/keep/nested/core")).unwrap(),
+            b"exact updated content"
+        );
+
+        fs::rename(&donor, home.join("donor-offline")).unwrap();
+        cli(&native, &["verify", "--deep"]);
+        let result = home.join("return");
+        cli(
+            &native,
+            &[
+                "git",
+                "export",
+                "--algorithm",
+                algorithm,
+                "--into",
+                result.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(git(&result, &["rev-parse", "review^"]), original);
+        assert_eq!(git(&result, &["rev-parse", "main"]), original);
+        assert_eq!(
+            git(&result, &["ls-tree", "review", "inside/keep"]),
+            format!("160000 commit {after}\tinside/keep")
+        );
+        assert_eq!(
+            git(&result, &["ls-tree", "review", "vendor/new/add"]),
+            format!("160000 commit {after}\tvendor/new/add")
+        );
+        assert_eq!(git(&result, &["ls-tree", "review", "legacy/drop"]), "");
+        assert_eq!(
+            git(&result, &["show", "review:.gitmodules"]),
+            std::str::from_utf8(config).unwrap().trim_end()
+        );
+        git(&result, &["fsck", "--full", "--strict"]);
+    }
+}

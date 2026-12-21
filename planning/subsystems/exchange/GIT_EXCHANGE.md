@@ -1415,3 +1415,44 @@ Native symbolic links can also be [authored directly on an inactive branch](../v
 without a Git sender. The original Git ancestry and the new link's exact
 target are preserved by fresh bare export. This is not in-place native
 checkout or staging of symbolic links.
+
+### Add, move forward, and remove submodule pins atomically
+
+Use `ravel git edit-gitlinks PLAN.json --branch review --expect-native COMMIT -m "Update dependencies"`
+to make one typed Commit on an inactive branch. A schema-1 plan has one
+Git object algorithm and a list of exact edits:
+
+```json
+{
+  "schema": 1,
+  "algorithm": "sha1",
+  "edits": [
+    {"op": "add", "path": "vendor/new", "new": "NEW_GIT_COMMIT", "donor": "./new.git"},
+    {"op": "repin", "path": "vendor/existing", "expect": "OLD_GIT_COMMIT",
+     "new": "NEW_GIT_COMMIT", "donor": "./existing.git"},
+    {"op": "remove", "path": "vendor/retired", "expect": "OLD_GIT_COMMIT"}
+  ]
+}
+```
+
+Use full canonical Git Commit IDs, not the placeholders. Each added or
+revised pin must name an immutable valid Commit in the supplied local
+donor. Relative donor paths resolve from the plan. Existing expected pins
+must match. No file or directory is overwritten to create a Gitlink;
+overlapping, portability-alias and Git control-file paths refuse. The checked graph and
+exact inactive-branch compare-and-set control publication of the whole
+batch. The current branch, index and working files stay as they were.
+
+This command never fetches Git, checks out donor worktrees, or changes
+`.gitmodules`; prepare that ordinary tracked file separately.
+[Git distinguishes the tree pin and checkout configuration](https://git-scm.com/docs/gitsubmodules). Native selective export
+can bind a donor explicitly, and fresh same-algorithm Git export
+preserves the exact links and removal history without the donor.
+The one-link `git repin-link` command is unchanged.
+
+In the [real ripgrep/QOI holdout](../../research/exchange/GITLINK_BATCH_RIPGREP_QOI.json)
+a QOI pin was added, updated and removed from different paths in the
+same independently verified review history. The original ripgrep tip and
+old Gitlinks were retained, dirty donor bytes were ignored, and Git
+strictly verified the 1,434-object export with the donor offline.
+Reproduce with `scripts/gitlink-batch-real-holdout.py`.

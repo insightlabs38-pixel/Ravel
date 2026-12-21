@@ -517,6 +517,8 @@ enum GitCommand {
         #[arg(default_value = "@")]
         revision: ravel::selector::Revision,
     },
+    /// Atomically add, repin and remove exact local Gitlinks on an inactive branch.
+    EditGitlinks(EditGitlinksArgs),
     /// Commit one exact Gitlink update on an inactive native branch.
     RepinLink {
         path: ravel::path::RepoPath,
@@ -946,6 +948,25 @@ struct MergeArgs {
     author_name: Option<String>,
     #[arg(long, requires = "message")]
     author_email: Option<String>,
+}
+
+#[derive(Args)]
+struct EditGitlinksArgs {
+    /// Schema-1 JSON edit plan; donor paths are relative to this file.
+    plan: PathBuf,
+    #[arg(long)]
+    branch: ravel::refs::BranchName,
+    #[arg(long)]
+    expect_native: ravel::object::ObjectId,
+    #[arg(short, long)]
+    message: String,
+    #[arg(long)]
+    author_name: Option<String>,
+    #[arg(long)]
+    author_email: Option<String>,
+    /// Bound the exact native graph proof before ref publication.
+    #[arg(long)]
+    object_budget: Option<usize>,
 }
 
 #[derive(Args)]
@@ -2464,6 +2485,30 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
                     out,
                     "{}: {} -> {} in {}",
                     receipt.path, receipt.previous_git, receipt.next_git, receipt.native_commit
+                )
+            }
+        }
+        GitCommand::EditGitlinks(args) => {
+            let receipt = git_exchange::apply_gitlink_batch(
+                &repository_at(cli)?,
+                git_exchange::GitlinkBatchRequest {
+                    plan: &args.plan,
+                    branch: &args.branch,
+                    expect_native: args.expect_native,
+                    author: identity(args.author_name.as_deref(), args.author_email.as_deref())?,
+                    message: args.message.as_bytes().to_vec(),
+                    object_budget: args.object_budget,
+                },
+            )?;
+            if cli.json {
+                writeln!(out, "{}", json!({"schema":1,"gitlink_batch":receipt}))
+            } else {
+                writeln!(
+                    out,
+                    "{}: {} exact Gitlink edits in {}",
+                    receipt.branch,
+                    receipt.edits.len(),
+                    receipt.native_commit
                 )
             }
         }
