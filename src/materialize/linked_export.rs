@@ -2,7 +2,7 @@
 use super::*;
 
 const MAX_LINK_BYTES: usize = 16 << 20;
-type CheckedLink = (RepoPath, String, Mode);
+pub(super) type CheckedLink = (RepoPath, String, Mode);
 
 #[derive(Debug, Serialize)]
 pub struct MaterializedWithLinks {

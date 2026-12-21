@@ -1,4 +1,4 @@
-//! Exact link copies for full isolated task views, not cached projections.
+//! Exact link copies for complete and declared isolated task views.
 use super::*;
 
 #[derive(Default)]
@@ -61,10 +61,28 @@ impl LinkCopies {
         Err(invalid("isolated task checkout refuses links on this host"))
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub(super) fn publish(
         self,
         into: &Dir,
+        check: &mut impl FnMut() -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.publish_with_selection(into, None, check)
+    }
+
+    pub(super) fn publish_projected(
+        self,
+        into: &Dir,
+        selection: &BTreeSet<RepoPath>,
+        check: &mut impl FnMut() -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.publish_with_selection(into, Some(selection), check)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    fn publish_with_selection(
+        self,
+        into: &Dir,
+        selection: Option<&BTreeSet<RepoPath>>,
         check: &mut impl FnMut() -> io::Result<()>,
     ) -> io::Result<()> {
         // Validate against the copied ordinary tree before installing any links
@@ -87,6 +105,17 @@ impl LinkCopies {
                 typed_targets.insert(path.clone(), target.mode);
             }
             if target.mode == Mode::Directory {
+                if selection.is_some_and(|paths| {
+                    !paths.contains(target.path.as_str())
+                        && !target
+                            .path
+                            .match_indices('/')
+                            .any(|(end, _)| paths.contains(&target.path[..end]))
+                }) {
+                    return Err(invalid(
+                        "an isolated source directory link needs its complete target declared",
+                    ));
+                }
                 let prefix = format!("{}/", target.path);
                 if self
                     .pending
@@ -125,7 +154,12 @@ impl LinkCopies {
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-    pub(super) fn publish(self, _: &Dir, _: &mut impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    fn publish_with_selection(
+        self,
+        _: &Dir,
+        _: Option<&BTreeSet<RepoPath>>,
+        _: &mut impl FnMut() -> io::Result<()>,
+    ) -> io::Result<()> {
         Ok(())
     }
 }
@@ -232,5 +266,75 @@ mod tests {
             .is_err()
         );
         assert!(!incomplete.join("alias").is_symlink());
+    }
+
+    #[test]
+    fn declared_projected_links_require_complete_targets_and_exact_input_identity() {
+        let t = tempfile::tempdir().unwrap();
+        let from = t.path().join("from");
+        fs::create_dir_all(from.join("app/data")).unwrap();
+        fs::create_dir_all(from.join("app/extra")).unwrap();
+        for name in ["readme", "copy"] {
+            fs::write(from.join("app/data").join(name), b"same bytes").unwrap();
+        }
+        fs::write(from.join("app/extra/secret"), b"unselected").unwrap();
+        symlink("data", from.join("app/alias")).unwrap();
+        symlink("data/readme", from.join("app/direct")).unwrap();
+        let source = Dir::open_ambient_dir(&from, ambient_authority()).unwrap();
+        let view = |name: &str, inputs: &[&str]| {
+            let root = t.path().join(name);
+            fs::create_dir(&root).unwrap();
+            let into = Dir::open_ambient_dir(&root, ambient_authority()).unwrap();
+            let pipeline = crate::pipeline::Pipeline::parse(&format!(
+                "schema=1\nname='declared-links'\nisolated_jobs=2\n[[tasks]]\nname='use'\nargv=['/bin/true']\ninputs={}\ninputs_only=true\n",
+                serde_json::json!(inputs)
+            ))
+            .unwrap();
+            let result = project_sources(
+                &pipeline.tasks[0],
+                &source,
+                &into,
+                &mut Limits::default(),
+                &mut [0; 8192],
+                &mut || Ok(()),
+            );
+            (root, into, result)
+        };
+        let include = ["app/alias", "app/direct", "app/data"];
+        let (first, first_dir, result) = view("first", &include);
+        result.unwrap();
+        assert_eq!(
+            fs::read_link(first.join("app/alias")).unwrap(),
+            Path::new("data")
+        );
+        assert_eq!(
+            fs::read(first.join("app/alias/readme")).unwrap(),
+            b"same bytes"
+        );
+        assert!(!first.join("app/extra").exists());
+        let identity =
+            |dir: &Dir| projection_identity(dir, &mut [0; 8192], &mut || Ok(())).unwrap();
+        let before = identity(&first_dir);
+        let (_, identical, result) = view("identical", &include);
+        result.unwrap();
+        assert_eq!(before, identity(&identical));
+        fs::remove_file(from.join("app/direct")).unwrap();
+        symlink("data/copy", from.join("app/direct")).unwrap();
+        let (_, changed, result) = view("changed", &include);
+        result.unwrap();
+        assert_ne!(before, identity(&changed));
+        for (name, inputs) in [
+            ("partial", vec!["app/alias", "app/data/readme"]),
+            ("missing", vec!["app/direct"]),
+            (
+                "through-link",
+                vec!["app/alias", "app/alias/readme", "app/data"],
+            ),
+        ] {
+            let (out, _, result) = view(name, &inputs);
+            assert!(result.is_err(), "{name} unexpectedly passed");
+            assert!(!out.join("app/alias").is_symlink());
+            assert!(!out.join("app/direct").is_symlink());
+        }
     }
 }

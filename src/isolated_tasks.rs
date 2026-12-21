@@ -254,48 +254,53 @@ fn project_sources(
         .collect::<io::Result<_>>()?;
     #[cfg(windows)]
     crate::checkout::verify_windows_projection_spelling(source, &paths)?;
+    let mut links = LinkCopies::default();
     for path in &paths {
         check()?;
         let path = path.as_str();
-        if path.match_indices('/').any(|(end, _)| {
-            path[..end]
-                .parse::<RepoPath>()
-                .is_ok_and(|parent| paths.contains(&parent))
-        }) {
-            continue;
-        }
         let (parent, leaf) = path.rsplit_once('/').unwrap_or(("", path));
+        let components = || parent.split('/').filter(|part| !part.is_empty());
         let mut src = source.try_clone()?;
-        let mut dst = into.try_clone()?;
-        for part in parent.split('/').filter(|part| !part.is_empty()) {
+        for part in components() {
             src = open_directory(src, part)?;
-            dst = budgeted_directory(dst, part, limit)?;
         }
         let meta = src.symlink_metadata(leaf)?;
+        if path
+            .match_indices('/')
+            .any(|(end, _)| paths.contains(&path[..end]))
+        {
+            // An ancestor selector avoids duplicate copies, not validation
+            // of an exact nested declaration. Never follow a link ancestor.
+            continue;
+        }
+        let mut dst = into.try_clone()?;
+        for part in components() {
+            dst = budgeted_directory(dst, part, limit)?;
+        }
         if meta.is_dir() {
             limit.item(0)?;
             dst.create_dir(leaf)?;
             copy_sources(
                 &open_directory(src, leaf)?,
                 &open_directory(dst, leaf)?,
-                &mut PathBuf::new(),
+                &mut PathBuf::from(path),
                 0,
                 &mut SourceCopy {
                     limit,
                     buffer,
                     check,
-                    links: None,
+                    links: Some(&mut links),
                 },
             )?;
         } else if meta.is_file() {
             copy_regular(&src, &dst, leaf, limit, buffer, check)?;
+        } else if meta.is_symlink() {
+            links.collect(&src, Path::new(parent), leaf, limit)?;
         } else {
-            return Err(invalid(
-                "projected task input is not an ordinary file or directory",
-            ));
+            return Err(invalid("projected task input is not a supported file kind"));
         }
     }
-    Ok(())
+    links.publish_projected(into, &paths, check)
 }
 
 #[cfg(unix)]
@@ -359,8 +364,14 @@ fn projection_identity(
                 hash.update(b"F");
                 hash.update(&[u8::from(meta.permissions().mode() & 0o111 != 0)]);
                 hash.update(bytes.finalize().as_bytes());
+            } else if meta.is_symlink() {
+                let target =
+                    crate::native_link::observe_worktree_target(dir, Path::new(name), &meta)?;
+                hash.update(b"L");
+                hash.update(&(target.len() as u64).to_le_bytes());
+                hash.update(&target);
             } else {
-                return Err(invalid("projected input is not ordinary"));
+                return Err(invalid("projected input is not a supported file kind"));
             }
         }
         Ok(())

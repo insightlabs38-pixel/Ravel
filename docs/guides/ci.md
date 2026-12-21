@@ -108,7 +108,7 @@ or signature independently verified the bytes. See
 [architecture and trust](../reference/architecture.md).
 
 On supported native isolated runners, set `inputs_only = true` and give
-`inputs` the exact ordinary source paths a task needs. They are relative
+`inputs` the exact source paths a task needs. They are relative
 to the pinned repository root or to the composed Project mount layout.
 A task with a named working directory must declare a source path that
 provides that directory. A task at the root can leave the input list
@@ -132,8 +132,15 @@ unselected QOI owner offline.
 For native Windows trusted-host Runs, a complete source checkout can
 include a checked relative link within its own component. Windows must
 permit creating the links, and a pinned Task still receives its exact
-committed source rather than the owner's current checkout. Declared-only
-input views retain ordinary selected paths and do not follow links.
+committed source rather than the owner's current checkout. A declared task
+may preserve a checked relative link when it also declares the exact file
+target or an entire directory containing the target. A directory link
+requires the whole target directory; declaring just one of its children
+does not suffice. No selector traverses a link ancestor. Ravel does not
+silently add undeclared paths. The
+[offline ripgrep run](../internal/development/planning/research/ci/PROJECT_FOCUSED_RIPGREP_CHECKED_LINK.json)
+used the genuine `HomebrewFormula` link and its full target directory
+while an unrelated Project owner was offline.
 The [native fixture](../internal/development/planning/qualification/WINDOWS_CHECKED_RUN_LINKS.json)
 compared exact outputs for serial, full isolated, and ordinary declared
 Project tasks; none granted protected Project release authority.

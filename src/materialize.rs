@@ -87,12 +87,22 @@ pub(crate) struct ScopedInputs {
     pub(crate) commit: ObjectId,
     pub(crate) tree: ObjectId,
     manifest: Manifest,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    links: Vec<linked_export::CheckedLink>,
 }
 
 #[cfg(unix)]
 impl ScopedInputs {
     pub(crate) fn path_weight(&self) -> usize {
-        self.manifest.path_weight
+        let weight = self.manifest.path_weight;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let weight = weight
+            + self
+                .links
+                .iter()
+                .map(|(_, text, _)| text.len())
+                .sum::<usize>();
+        weight
     }
 }
 
@@ -302,7 +312,7 @@ impl Repository {
         paths: &[RepoPath],
     ) -> io::Result<ScopedInputs> {
         let selection = selected_paths(paths)?;
-        self.capture_scoped_inputs(commit, paths, Some(selection))
+        self.capture_scoped_inputs(commit, paths, Some(selection), false)
     }
 
     #[cfg(unix)]
@@ -311,6 +321,7 @@ impl Repository {
         commit: ObjectId,
         paths: &[RepoPath],
         whole: bool,
+        checked_links: bool,
     ) -> io::Result<ScopedInputs> {
         let selection = if whole {
             None
@@ -319,7 +330,7 @@ impl Repository {
             // capture. Keep the normal sparse-export CLI selection cap.
             Some(selected_paths_with_limit(paths, MAX_ENTRIES)?)
         };
-        self.capture_scoped_inputs(commit, paths, selection)
+        self.capture_scoped_inputs(commit, paths, selection, checked_links)
     }
 
     #[cfg(unix)]
@@ -328,12 +339,22 @@ impl Repository {
         commit: ObjectId,
         paths: &[RepoPath],
         selection: Option<BTreeSet<String>>,
+        checked_links: bool,
     ) -> io::Result<ScopedInputs> {
         let tree = self
             .inspect_revision(&Revision::Commit(commit))?
             .commit
             .root;
-        let manifest = Manifest::collect(self, tree, selection.as_ref())?;
+        let manifest = if checked_links && cfg!(any(target_os = "linux", target_os = "macos")) {
+            Manifest::collect_with_links(
+                tree,
+                selection.as_ref(),
+                |id| self.pool().get_metadata(id, Kind::Tree),
+                true,
+            )?
+        } else {
+            Manifest::collect(self, tree, selection.as_ref())?
+        };
         if selection.is_none() && paths.iter().any(|p| !manifest.entries.contains_key(p)) {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -351,6 +372,19 @@ impl Repository {
                 h.update(&id.0);
             }
         }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let (manifest, links) = if checked_links {
+            let mut manifest = manifest;
+            let links = linked_export::prepare_links(
+                &mut manifest,
+                selection.as_ref(),
+                &BTreeSet::new(),
+                |_| self.pool(),
+            )?;
+            (manifest, links)
+        } else {
+            (manifest, Vec::new())
+        };
         Ok(ScopedInputs {
             identity: ObjectId(*h.finalize().as_bytes()),
             repository: self.info().id,
@@ -358,6 +392,8 @@ impl Repository {
             commit,
             tree,
             manifest,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            links,
         })
     }
 
@@ -371,6 +407,12 @@ impl Repository {
             return Err(invalid(
                 "scoped inputs belong to a different repository binding",
             ));
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        for (_, text, _) in &scope.links {
+            *remaining = remaining
+                .checked_sub(text.len() as u64)
+                .ok_or_else(|| invalid("development source exceeds its logical byte budget"))?;
         }
         for &(mode, id) in scope.manifest.entries.values() {
             if mode != Mode::Directory {
@@ -395,6 +437,17 @@ impl Repository {
         }
         // A private run cannot dispatch an incomplete tree. Each copied Blob
         // is verified before exposure, without rereading an omitted subtree.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if !scope.links.is_empty() {
+            return linked_export::write_checked(
+                self,
+                scope.commit,
+                scope.manifest,
+                into,
+                &scope.links,
+            )
+            .map(|result| result.tree);
+        }
         self.write_materialized(scope.commit, scope.manifest, into, true)
     }
 

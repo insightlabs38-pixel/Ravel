@@ -1661,6 +1661,12 @@ fn native_windows_trusted_sources_keep_checked_links_without_broadening_declared
         ",'ordinary-only']\ninputs=['app/assets/item.txt','lib/pin.txt']\ninputs_only=true",
     );
     plan(
+        "project-projected-links.toml",
+        "isolated_jobs=2\n",
+        "app",
+        "]\ninputs=['app/assets','app/direct','app/relative-dir','app/view/deep/nested','lib/pin.txt']\ninputs_only=true",
+    );
+    plan(
         "project-unadmitted.toml",
         "isolated_jobs=2\n",
         "app",
@@ -1677,6 +1683,7 @@ fn native_windows_trusted_sources_keep_checked_links_without_broadening_declared
                 "project-serial.toml",
                 "project-full.toml",
                 "project-projected.toml",
+                "project-projected-links.toml",
                 "project-unadmitted.toml",
             ]
             .map(|p| p.parse().unwrap())
@@ -1745,6 +1752,7 @@ fn native_windows_trusted_sources_keep_checked_links_without_broadening_declared
         "project-serial.toml",
         "project-full.toml",
         "project-projected.toml",
+        "project-projected-links.toml",
     ]
     .iter()
     .enumerate()

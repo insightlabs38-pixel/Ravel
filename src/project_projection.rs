@@ -89,7 +89,7 @@ impl Project {
         // Missing or unsupported selections retain ordinary capture and its
         // existing independent-task diagnostics. The caller records the scope;
         // this helper never authorizes absent or unchecked ordinary inputs.
-        let Ok(capture) = self.scoped_project_inputs(plan.history, &paths) else {
+        let Ok(capture) = self.scoped_project_inputs_policy(plan.history, &paths, true) else {
             return Ok(None);
         };
         // Every path in the union belongs to at least one selected task.
@@ -124,6 +124,15 @@ impl Project {
         snapshot: ObjectId,
         picks: &[RepoPath],
     ) -> io::Result<ProjectInputs> {
+        self.scoped_project_inputs_policy(snapshot, picks, false)
+    }
+
+    fn scoped_project_inputs_policy(
+        &self,
+        snapshot: ObjectId,
+        picks: &[RepoPath],
+        checked_links: bool,
+    ) -> io::Result<ProjectInputs> {
         let mut declared_weight = PATH_BUDGET;
         let mut distinct = BTreeSet::new();
         for path in picks {
@@ -155,8 +164,12 @@ impl Project {
             let component = &manifest.manifest.components[index];
             let pin = snapshot.pins[index];
             let repo = bound_repository(&local, component.id, component.repository)?;
-            let inputs =
-                repo.scoped_inputs_for_mount(pin.commit, &selection.paths, selection.whole)?;
+            let inputs = repo.scoped_inputs_for_mount(
+                pin.commit,
+                &selection.paths,
+                selection.whole,
+                checked_links,
+            )?;
             if inputs.tree != pin.tree {
                 return Err(invalid(
                     "Project projection pin does not match the mounted commit tree",
