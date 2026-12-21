@@ -7,7 +7,7 @@ These pages reflect the full Linux x86-64 executable used to generate them. Buil
 ```text
 Merge a commit or recover a pending merge
 
-Usage: ravel merge [OPTIONS] <TARGET|--pending|--continue|--abort|--ours <OURS>|--theirs <THEIRS>|--base <BASE>|--resolve-file <RESOLVE_FILE>|--resolve-json <RESOLVE_JSON>|--resolve-pipeline <RESOLVE_PIPELINE>|--render <RENDER>>
+Usage: ravel merge [OPTIONS] <TARGET|--pending|--continue|--abort|--ours <OURS>|--theirs <THEIRS>|--base <BASE>|--resolve-file <RESOLVE_FILE>|--resolve-json <RESOLVE_JSON>|--resolve-toml <RESOLVE_TOML>|--resolve-pipeline <RESOLVE_PIPELINE>|--render <RENDER>>
 
 Arguments:
   [TARGET]  
@@ -33,6 +33,8 @@ Options:
           Resolve a path to the common ancestor's version
       --resolve-json <RESOLVE_JSON>
           Record clean structural JSON plans for selected conflict paths (repeatable)
+      --resolve-toml <RESOLVE_TOML>
+          Resolve these exact pending paths by merging committed TOML values without reformatting
       --array-pointer <ARRAY_POINTER>
           Explicit JSON pointer for an ordered array on each selected JSON conflict path
       --array-key <ARRAY_KEY>

@@ -234,6 +234,16 @@ enum LocalCommand {
         #[command(flatten)]
         keyed_array: JsonArrayArgs,
     },
+    /// Preview a three-way TOML value merge without reprinting the document.
+    MergeTomlPlan {
+        path: ravel::path::RepoPath,
+        #[arg(long)]
+        base: ravel::selector::Revision,
+        #[arg(long)]
+        ours: ravel::selector::Revision,
+        #[arg(long)]
+        theirs: ravel::selector::Revision,
+    },
     /// List branches, or create a branch at an exact revision without switching.
     Branch {
         name: Option<ravel::refs::BranchName>,
@@ -993,7 +1003,7 @@ fn json_array_rule(
 
 #[derive(Args)]
 #[group(skip)]
-#[command(group(clap::ArgGroup::new("merge_action").args(["target","pending","proceed","abort","ours","theirs","base","resolve_file","resolve_json","resolve_pipeline","render"]).required(true).multiple(false)))]
+#[command(group(clap::ArgGroup::new("merge_action").args(["target","pending","proceed","abort","ours","theirs","base","resolve_file","resolve_json","resolve_toml","resolve_pipeline","render"]).required(true).multiple(false)))]
 struct MergeArgs {
     target: Option<ravel::selector::Revision>,
     /// Inspect what would merge without creating a draft or publishing files.
@@ -1020,6 +1030,9 @@ struct MergeArgs {
     /// Record clean structural JSON plans for selected conflict paths (repeatable).
     #[arg(long, conflicts_with = "message")]
     resolve_json: Vec<ravel::path::RepoPath>,
+    /// Resolve these exact pending paths by merging committed TOML values without reformatting.
+    #[arg(long, conflicts_with = "message")]
+    resolve_toml: Vec<ravel::path::RepoPath>,
     #[command(flatten)]
     keyed_array: JsonResolutionArrayArgs,
 
@@ -1330,6 +1343,12 @@ fn main() -> ExitCode {
             theirs,
             keyed_array,
         }) => merge_json_plan(&cli, path, base, ours, theirs, keyed_array),
+        Command::Local(LocalCommand::MergeTomlPlan {
+            path,
+            base,
+            ours,
+            theirs,
+        }) => merge_toml_plan(&cli, path, base, ours, theirs),
         Command::Local(LocalCommand::Branch {
             name,
             from,
@@ -1406,6 +1425,7 @@ fn main() -> ExitCode {
         Command::Local(LocalCommand::Diff { .. }) => "DIFF",
         Command::Local(LocalCommand::DiffJson { .. }) => "DIFF_JSON",
         Command::Local(LocalCommand::MergeJsonPlan { .. }) => "MERGE_JSON_PLAN",
+        Command::Local(LocalCommand::MergeTomlPlan { .. }) => "MERGE_TOML_PLAN",
         Command::Local(LocalCommand::Branch { .. }) => "BRANCH",
         Command::Local(LocalCommand::BranchRename { .. }) => "BRANCH_RENAME",
         Command::Local(LocalCommand::Switch(_)) => "SWITCH",
@@ -3459,6 +3479,14 @@ fn merge_worktree(cli: &Cli, args: &MergeArgs, repo: &Repository) -> io::Result<
         let operation = repo.choose_json_merge_paths_keyed(&args.resolve_json, rule.as_ref())?;
         return merge_action(cli, operation, "recorded structural JSON resolution for");
     }
+    if !args.resolve_toml.is_empty() {
+        let operation = repo.choose_toml_merge_paths(&args.resolve_toml)?;
+        return merge_action(
+            cli,
+            operation,
+            "recorded structural TOML value resolution for",
+        );
+    }
     let draft = repo.pending_merge()?;
     let intent = repo.pending_switch()?.filter(|p| {
         p.plan.advances_branch()
@@ -3865,6 +3893,44 @@ fn merge_json_plan(
                 "{} {}",
                 entry.reason,
                 serde_json::to_string(&entry.pointer).map_err(io::Error::other)?
+            )?;
+        }
+        Ok(())
+    }
+}
+
+fn merge_toml_plan(
+    cli: &Cli,
+    path: &ravel::path::RepoPath,
+    base: &ravel::selector::Revision,
+    ours: &ravel::selector::Revision,
+    theirs: &ravel::selector::Revision,
+) -> io::Result<()> {
+    use std::io::IsTerminal as _;
+    let plan = repository_at(cli)?.plan_toml_merge(base, ours, theirs, path)?;
+    let mut out = io::stdout().lock();
+    if cli.json {
+        writeln!(out, "{}", json!({"schema":1,"plan":plan, "applied":false}))
+    } else if let Some(bytes) = plan.merged {
+        if out.is_terminal()
+            && bytes
+                .chars()
+                .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\t'))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "merged TOML contains terminal controls; redirect the exact bytes or use --json",
+            ));
+        }
+        out.write_all(bytes.as_bytes())
+    } else if let Some(reason) = plan.layout_conflict {
+        writeln!(out, "TOML layout conflict: {reason}")
+    } else {
+        for key in plan.conflicts {
+            writeln!(
+                out,
+                "TOML value conflict at {}",
+                serde_json::to_string(&key).map_err(io::Error::other)?
             )?;
         }
         Ok(())

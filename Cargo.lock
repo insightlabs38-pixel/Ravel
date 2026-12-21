@@ -2448,6 +2448,7 @@ dependencies = [
  "tiny_http",
  "tokio",
  "toml",
+ "toml_edit",
  "unicode-normalization",
  "url",
  "uuid",

@@ -85,6 +85,7 @@ pub mod preview;
 pub mod project;
 #[cfg(all(feature = "backend", unix))]
 mod project_backend;
+pub mod toml_merge;
 #[cfg(all(feature = "backend", unix))]
 pub use project_backend::HealthFallback;
 pub mod project_bisect;

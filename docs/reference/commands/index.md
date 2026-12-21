@@ -26,6 +26,7 @@ Commands:
   diff              Compare working, staged, or committed files
   diff-json         Compare one committed JSON file semantically, without reading the worktree
   merge-json-plan   Preview a conservative three-way merge of one committed JSON file
+  merge-toml-plan   Preview a three-way TOML value merge without reprinting the document
   branch            List branches, or create a branch at an exact revision without switching
   branch-rename     Rename a committed branch under an exact-tip guard, without moving working files
   tag               List, inspect or create immutable tags. Use tag:NAME to select a revision
@@ -83,6 +84,7 @@ Options:
 - [`ravel diff`](diff.md)
 - [`ravel diff-json`](diff-json.md)
 - [`ravel merge-json-plan`](merge-json-plan.md)
+- [`ravel merge-toml-plan`](merge-toml-plan.md)
 - [`ravel branch`](branch.md)
 - [`ravel branch-rename`](branch-rename.md)
 - [`ravel tag`](tag.md)
