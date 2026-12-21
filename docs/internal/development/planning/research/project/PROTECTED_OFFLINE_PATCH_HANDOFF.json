@@ -1,0 +1,26 @@
+{
+  "base": "f73602d38098470eefb8cebc5ac665d2b966eab2dced73aa38db4d2836498cd4",
+  "contract": "Author selected changes while the Project and both original owners are offline. Apply the exact returned patch set only to its expected published Snapshot. Patch files verify independently before any owner objects are installed. Keep owner refs, staged index and working bytes unchanged.",
+  "scenario": "Real Ravel and QOI Git histories received two independent 20-byte file updates from an offline author. Preparation created both verified child Commits and one unpublished Snapshot. The current protected pipeline read both updated inputs and emitted an exact verified artifact before publication.",
+  "controls": "A stale Snapshot, one-byte-short aggregate admission, damaged component member, mismatched set receipt, corrupted stored provenance, older Run and unattested resume cannot publish. A file-to-directory transfer also reproduced exact structural bytes in a separate native fixture.",
+  "qualification": "38 focused native Linux integration cases, both strict lint profiles, 1 MiB CLI stack and MinGW checked. The native independent Project holdout ended with a deep doctor and exact unchanged owner branch and dirty/staged state comparisons.",
+  "reproduce": "python3 scripts/protected-project-patch-set-holdout.py RAVEL RAVEL_GIT 4f3229a684bb37d8e3199dda6edb552123de33da720477d13dad545b56852e1c QOI_GIT ffb2d2cb74a1de60819b21b939f7209aa53e91c1",
+  "receipt": {
+    "artifact": "550f45f3f83a465079015b2891480dc0da191ef3dbf52031f205a589d8229e5b",
+    "artifact_sha256": "2d75bc1b199362916ccdb5fa9c4825f1c581570de5048694effb5b02ddcae191",
+    "dirty_owner_worktree_and_staged_index_unchanged": true,
+    "exact_offline_patch_set": "b0f05d0398bdfc850a458daea9768a565bb72999b46390ed86fad5e37bcfa228",
+    "native_qoi_input": "ffb2d2cb74a1de60819b21b939f7209aa53e91c1",
+    "native_ravel_input": "4f3229a684bb37d8e3199dda6edb552123de33da720477d13dad545b56852e1c",
+    "offline_capture": true,
+    "old_project_snapshot": "c4e83b60c8651a9250aeb2e89acf95c040baaca683ed7db6094a0a03c67065e3",
+    "patched_snapshot": "e2c09b2d41169f8eced6d27b63e5867b8f926f12e5ce258010816ff8d52597e4",
+    "qualified_run": "c3fd73a2-0e3c-47fd-86b7-f953d33b011f",
+    "relay_payload_bytes": 40,
+    "retained_new_children": {
+      "7f4766cd-95d8-4d96-84cf-accb0d7f9116": "47da418b995e066cfcb8bde938e910534d21a793209cca180776ca56276c0357",
+      "bfa0276d-26c8-4080-b885-7ae8e46b045f": "5cb774970425fd0816a19e1fdff5fae5ce5d5142210431c8a2b96441b8b784df"
+    },
+    "wrong_run_and_unqualified_refused": true
+  }
+}

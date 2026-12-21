@@ -2,11 +2,15 @@
 //! ordinary native patches without inventing a Project commit or moving refs.
 use super::{slice::private_destination, *};
 use crate::{
+    format::Identity,
     history::load_commit,
     object::blob_id,
-    project::Project,
+    project::{Project, load_current},
+    refs::BranchName,
     repository::sql_error,
-    snapshots::{SnapshotQueryReader, SnapshotSelector, bound_repository},
+    snapshots::{
+        SnapshotIntent, SnapshotQueryReader, SnapshotSelector, bound_repository, read_ref,
+    },
 };
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::{
@@ -89,6 +93,16 @@ pub struct ComponentPatch {
     pub name: String,
     pub file: PathBuf,
     pub patch: PatchReceipt,
+}
+
+pub struct ProjectPatchPreparation<'a> {
+    pub directory: &'a Path,
+    pub expected_set: ObjectId,
+    pub reference: &'a BranchName,
+    pub expected_snapshot: ObjectId,
+    pub author: Identity,
+    pub message: Vec<u8>,
+    pub payload_byte_budget: Option<u64>,
 }
 
 impl Project {
@@ -324,26 +338,7 @@ impl Project {
         expected_set: ObjectId,
         target: &SnapshotSelector,
     ) -> io::Result<ProjectPatchPreflight> {
-        let directory = fs::canonicalize(directory)?;
-        let root = Dir::open_ambient_dir(directory, ambient_authority())?;
-        let patchset = open_regular(&root, Path::new("patches.json"))?;
-        let raw = crate::io::read_bounded(patchset, INDEX_BYTES)?;
-        if blob_id(&raw) != expected_set {
-            return invalid("Project patch set differs from the independently expected ID");
-        }
-        let set: ProjectPatchReceipt = serde_json::from_slice(&raw).map_err(io::Error::other)?;
-        crate::io::require_canonical_json(&set, &raw, "Project patch set is not canonical")?;
-        if set.schema != 1
-            || set.project != self.info().id
-            || !(1..=MAX_COMPONENTS).contains(&set.patches.len())
-            || set.unchanged_components > MAX_COMPONENTS - set.patches.len()
-        {
-            return invalid("Project patch set does not match the recipient Project");
-        }
-        set.snapshot.parse::<ObjectId>().map_err(io::Error::other)?;
-        set.selection
-            .parse::<ObjectId>()
-            .map_err(io::Error::other)?;
+        let (root, set) = self.open_checked_patch_set(directory, expected_set)?;
         let mut db = self.connection()?;
         let read = db.transaction().map_err(sql_error)?;
         let mut reader = SnapshotQueryReader::new(&read);
@@ -390,6 +385,139 @@ impl Project {
             target_snapshot: target.id.to_string(),
             components: verified,
         })
+    }
+    /// Turn exact portable edit sets into an ordinary protected Snapshot
+    /// proposal. The owner worktrees, indexes, and branch tips never move.
+    pub fn prepare_project_patch_set(
+        &self,
+        request: ProjectPatchPreparation<'_>,
+    ) -> io::Result<SnapshotIntent> {
+        let ProjectPatchPreparation {
+            directory,
+            expected_set,
+            reference,
+            expected_snapshot,
+            author,
+            message,
+            payload_byte_budget,
+        } = request;
+        if author.name.is_empty() || author.email.is_empty() || message.is_empty() {
+            return invalid("author name, author email, and commit message are required");
+        }
+        let (input, set) = self.open_checked_patch_set(directory, expected_set)?;
+        if set.snapshot != expected_snapshot.to_string() {
+            return invalid("Project patch set must start at the exact expected Snapshot");
+        }
+        let mut db = self.connection()?;
+        let read = db.transaction().map_err(sql_error)?;
+        if read_ref(&read, reference)? != Some(expected_snapshot) {
+            return invalid("Project ref changed before patch preparation");
+        }
+        let target = SnapshotQueryReader::new(&read).row(expected_snapshot, 1024)?;
+        let manifest = load_current(&read)?;
+        if target.manifest != manifest.id {
+            return invalid("Project patch publication requires the exact current composition");
+        }
+        let bindings = crate::project::bindings(&read)?;
+        read.commit().map_err(sql_error)?;
+        let mut previous = None;
+        let mut ready = Vec::new();
+        let mut remaining = payload_byte_budget.unwrap_or(2 << 30);
+        for component in set.patches {
+            let required_file = PathBuf::from(format!("{}.rvp", component.component));
+            if component.file != required_file
+                || previous.is_some_and(|id| id >= component.component)
+            {
+                return invalid("Project patch set contains inconsistent component paths");
+            }
+            previous = Some(component.component);
+            let (binding, pin) = manifest
+                .manifest
+                .components
+                .iter()
+                .zip(&target.pins)
+                .find(|(binding, pin)| {
+                    binding.id == component.component
+                        && binding.name == component.name
+                        && pin.repository == component.repository
+                })
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "Project patch component does not match its current composition",
+                    )
+                })?;
+            let repo = bound_repository(&bindings, pin.component, pin.repository)?;
+            if load_commit(&repo, pin.commit)?.root != pin.tree {
+                return invalid("target component differs from its Snapshot Tree");
+            }
+            let expected = component
+                .patch
+                .id
+                .parse::<ObjectId>()
+                .map_err(io::Error::other)?;
+            let file = open_regular(&input, &required_file)?;
+            let stage =
+                repo.prepare_project_patch(file.into_std(), pin.commit, expected, remaining)?;
+            if stage.receipt != component.patch {
+                return invalid("verified component patch differs from the checked set receipt");
+            }
+            remaining = remaining
+                .checked_sub(stage.receipt.payload_bytes)
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "Project patch set exceeds its combined payload budget",
+                    )
+                })?;
+            ready.push((binding.name.clone(), repo, *pin, stage));
+        }
+        let mut overrides = BTreeMap::new();
+        for (name, repo, pin, stage) in ready {
+            let child = repo.write_project_patch_child(
+                pin.commit,
+                pin.tree,
+                stage,
+                author.clone(),
+                message.clone(),
+            )?;
+            overrides.insert(name, Revision::Commit(child));
+        }
+        self.prepare_snapshot_from_patch_set(
+            reference,
+            expected_snapshot,
+            manifest.id,
+            expected_set,
+            &overrides,
+        )
+    }
+
+    fn open_checked_patch_set(
+        &self,
+        directory: &Path,
+        expected_set: ObjectId,
+    ) -> io::Result<(Dir, ProjectPatchReceipt)> {
+        let directory = fs::canonicalize(directory)?;
+        let root = Dir::open_ambient_dir(directory, ambient_authority())?;
+        let patchset = open_regular(&root, Path::new("patches.json"))?;
+        let raw = crate::io::read_bounded(patchset, INDEX_BYTES)?;
+        if blob_id(&raw) != expected_set {
+            return invalid("Project patch set differs from the independently expected ID");
+        }
+        let set: ProjectPatchReceipt = serde_json::from_slice(&raw).map_err(io::Error::other)?;
+        crate::io::require_canonical_json(&set, &raw, "Project patch set is not canonical")?;
+        if set.schema != 1
+            || set.project != self.info().id
+            || !(1..=MAX_COMPONENTS).contains(&set.patches.len())
+            || set.unchanged_components > MAX_COMPONENTS - set.patches.len()
+        {
+            return invalid("Project patch set does not match the recipient Project");
+        }
+        set.snapshot.parse::<ObjectId>().map_err(io::Error::other)?;
+        set.selection
+            .parse::<ObjectId>()
+            .map_err(io::Error::other)?;
+        Ok((root, set))
     }
 }
 

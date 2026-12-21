@@ -41,12 +41,17 @@ pub struct SnapshotIntent {
     pub revert_components: Vec<Uuid>,
     pub workspace_origin: Option<Uuid>,
     pub workspace_base: Option<ObjectId>,
+    pub patch_set: Option<ObjectId>,
 }
 
 #[derive(Clone, Copy)]
 enum SnapshotOrigin<'a> {
     Ordinary,
     UnprotectedCreate,
+    PatchSet {
+        manifest: ObjectId,
+        set: ObjectId,
+    },
     ChangeSet(Uuid, ObjectId),
     Restack(&'a crate::change_sets::restack::RestackReceipt),
     Queue(&'a crate::change_sets::QueuePreparation),
@@ -823,6 +828,22 @@ impl Project {
         )
     }
 
+    pub(crate) fn prepare_snapshot_from_patch_set(
+        &self,
+        reference: &BranchName,
+        expected: ObjectId,
+        manifest: ObjectId,
+        set: ObjectId,
+        overrides: &BTreeMap<String, Revision>,
+    ) -> io::Result<SnapshotIntent> {
+        self.prepare_snapshot_inner(
+            reference,
+            Some(expected),
+            overrides,
+            SnapshotOrigin::PatchSet { manifest, set },
+        )
+    }
+
     fn prepare_snapshot_inner(
         &self,
         reference: &BranchName,
@@ -862,6 +883,20 @@ impl Project {
                 ));
             }
         }
+        let patch_set = if let SnapshotOrigin::PatchSet {
+            manifest: captured,
+            set,
+        } = origin
+        {
+            if captured != manifest.id || expected.is_none() || overrides.is_empty() {
+                return Err(stale(
+                    "Project layout or patch base changed before preparation",
+                ));
+            }
+            Some(set)
+        } else {
+            None
+        };
         let local = bindings(&tx)?;
         let parent = expected
             .map(|id| read_snapshot(&tx, id))
@@ -1112,6 +1147,25 @@ impl Project {
             )
             .map_err(sql_error)?;
         }
+        if let Some(set) = patch_set {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS snapshot_patch_sources(
+                    operation TEXT PRIMARY KEY REFERENCES snapshot_intents(operation),
+                    patch_set BLOB NOT NULL CHECK(length(patch_set)=32),
+                    binding BLOB NOT NULL CHECK(length(binding)=32)
+                ) WITHOUT ROWID, STRICT;",
+            )
+            .map_err(sql_error)?;
+            tx.execute(
+                "INSERT INTO snapshot_patch_sources VALUES(?1,?2,?3)",
+                params![
+                    op.to_string(),
+                    &set.0[..],
+                    &patch_source_binding(op, snapshot.id, set).0[..]
+                ],
+            )
+            .map_err(sql_error)?;
+        }
         // A crash or uncertain commit may already have made the intent visible.
         // Keep all roots in that case; abort or publication releases them.
         roots.keep = true;
@@ -1124,6 +1178,7 @@ impl Project {
             snapshot,
             revert_of,
             revert_components,
+            patch_set,
             workspace_origin: workspace_source.map(|(workspace, _)| workspace),
             workspace_base: workspace_source
                 .and_then(|(_, base)| (Some(base) != expected).then_some(base)),
@@ -1260,6 +1315,7 @@ impl Project {
             || durable.expected != intent.expected
             || durable.revert_of != intent.revert_of
             || durable.revert_components != intent.revert_components
+            || durable.patch_set != intent.patch_set
             || durable.workspace_origin != intent.workspace_origin
             || durable.workspace_base != intent.workspace_base
             || load_current(&tx)?.id != intent.snapshot.manifest
@@ -1739,6 +1795,12 @@ pub(crate) fn read_intent(c: &Connection, operation: Uuid) -> io::Result<Option<
             return Err(invalid("invalid reconciled workspace base provenance"));
         }
     }
+    let patch_set = read_patch_source(c, operation, snapshot.id)?;
+    if patch_set.is_some()
+        && (expected.is_none() || revert_of.is_some() || workspace_origin.is_some())
+    {
+        return Err(invalid("invalid portable patch set Snapshot provenance"));
+    }
     Ok(Some(SnapshotIntent {
         operation,
         reference: reference.parse().map_err(io::Error::other)?,
@@ -1749,7 +1811,50 @@ pub(crate) fn read_intent(c: &Connection, operation: Uuid) -> io::Result<Option<
         revert_components,
         workspace_origin,
         workspace_base,
+        patch_set,
     }))
+}
+
+fn patch_source_binding(operation: Uuid, snapshot: ObjectId, set: ObjectId) -> ObjectId {
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"ravel:snapshot-patch-source:v1\0");
+    hash.update(operation.as_bytes());
+    hash.update(&snapshot.0);
+    hash.update(&set.0);
+    ObjectId(*hash.finalize().as_bytes())
+}
+
+fn read_patch_source(
+    c: &Connection,
+    operation: Uuid,
+    snapshot: ObjectId,
+) -> io::Result<Option<ObjectId>> {
+    let exists: bool = c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='snapshot_patch_sources')",
+        [],
+        |row| row.get(0),
+    ).map_err(sql_error)?;
+    if !exists {
+        return Ok(None);
+    }
+    let row = c
+        .query_row(
+            "SELECT patch_set,binding FROM snapshot_patch_sources WHERE operation=?1",
+            [operation.to_string()],
+            |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?)),
+        )
+        .optional()
+        .map_err(sql_error)?;
+    let Some((set, binding)) = row else {
+        return Ok(None);
+    };
+    let set = oid(set)?;
+    if patch_source_binding(operation, snapshot, set) != oid(binding)? {
+        return Err(invalid(
+            "stored Project patch provenance does not match its exact proposal",
+        ));
+    }
+    Ok(Some(set))
 }
 
 fn read_revert_scope(c: &Connection, operation: Uuid) -> io::Result<Vec<Uuid>> {

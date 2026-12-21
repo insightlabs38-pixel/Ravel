@@ -2,7 +2,7 @@
 //! bodies privately, then stage one index transaction without touching files.
 use crate::{
     bundle::{self, HashReader, HashWriter, compact},
-    format::{Kind, Mode},
+    format::{Kind, MetadataObject, Mode},
     index,
     object::ObjectId,
     path::{PathScope, RepoPath},
@@ -25,7 +25,7 @@ mod preimages;
 mod project_slice;
 pub use project_slice::{
     ComponentPatch, ProjectComponentPreflight, ProjectEditReceipt, ProjectPatchPreflight,
-    ProjectPatchReceipt, SealedProjectPatches,
+    ProjectPatchPreparation, ProjectPatchReceipt, SealedProjectPatches,
 };
 mod slice;
 mod topology;
@@ -87,6 +87,13 @@ struct Header {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     tree_preimages: Vec<TreeBefore>,
     rows: Vec<Row>,
+}
+
+struct ReadyPatch {
+    changes: Changes,
+    pool: LoosePool,
+    _private: tempfile::TempDir,
+    receipt: PatchReceipt,
 }
 
 struct Changes {
@@ -456,6 +463,73 @@ impl Repository {
             destination: expect.to_string(),
             staged: false,
         })
+    }
+
+    // Consume and check the exact opened patch once. Staged body bytes
+    // remain private until every selected owner admits its input.
+    fn prepare_project_patch(
+        &self,
+        input: std::fs::File,
+        parent: ObjectId,
+        expected: ObjectId,
+        budget: u64,
+    ) -> io::Result<ReadyPatch> {
+        let mut reader = native_input(input, Some(budget))?;
+        let header = read_header(&mut reader)?;
+        if header.from.parse::<ObjectId>().map_err(io::Error::other)? != parent {
+            return invalid("Project patch does not start at the exact pinned parent");
+        }
+        let changes = header.changes()?;
+        self.check_patch_preimages(parent, &changes, true, header.topology)?;
+        self.verify_patch_preimage_bodies(&changes)?;
+        let private = tempfile::Builder::new()
+            .prefix(".project-patch-ready-")
+            .tempdir_in(self.pool().root())?;
+        let pool = LoosePool::open(private.path())?;
+        let (total, checksum) = read_patch_bodies(&pool, &changes, &mut reader, Some(budget))?;
+        check_patch_id(Some(expected), checksum)?;
+        Ok(ReadyPatch {
+            receipt: receipt(header, &changes, total, checksum),
+            changes,
+            pool,
+            _private: private,
+        })
+    }
+
+    fn write_project_patch_child(
+        &self,
+        parent: ObjectId,
+        tree: ObjectId,
+        ready: ReadyPatch,
+        author: crate::format::Identity,
+        message: Vec<u8>,
+    ) -> io::Result<ObjectId> {
+        let mut population = self.pool().record_population();
+        for &id in ready.changes.bodies.keys() {
+            population.install_private_patch_blob(&ready.pool, id)?;
+        }
+        let mut replacements = Vec::new();
+        let mut removals = Vec::new();
+        for (path, _, after) in ready.changes.edits {
+            if let Some((mode, id)) = after {
+                replacements.push(index::StagedEntry { path, mode, id });
+            } else {
+                removals.push(path);
+            }
+        }
+        let root = self.edit_tree(Some(tree), replacements, removals)?;
+        if root == tree {
+            return invalid("Project patch leaves its pinned root unchanged");
+        }
+        self.pool()
+            .put_metadata(&MetadataObject::Commit(crate::format::Commit {
+                git_witness: None,
+                root,
+                parents: vec![parent],
+                committer: author.clone(),
+                author,
+                message,
+            }))
     }
 
     fn check_patch_preimages(

@@ -95,6 +95,25 @@ pub(super) enum PatchCommand {
         #[arg(long)]
         snapshot: ravel::snapshots::SnapshotSelector,
     },
+    /// Prepare one exact Project Snapshot from a portable patch set; do not move owner refs.
+    PrepareProjectSet {
+        directory: PathBuf,
+        #[arg(long)]
+        expect_set: ravel::object::ObjectId,
+        #[arg(long)]
+        expect: ravel::object::ObjectId,
+        #[arg(long = "ref", default_value = "main")]
+        reference: ravel::refs::BranchName,
+        #[arg(short, long)]
+        message: String,
+        #[arg(long)]
+        author_name: Option<String>,
+        #[arg(long)]
+        author_email: Option<String>,
+        /// Total decoded replacement bytes across all component patches; defaults to 2 GiB.
+        #[arg(long)]
+        payload_byte_budget: Option<u64>,
+    },
     /// Verify and stage a patch against the exact active tip; leave files untouched.
     Stage {
         file: PathBuf,
@@ -289,6 +308,30 @@ pub(super) fn run(cli: &crate::Cli, command: &PatchCommand) -> io::Result<()> {
                     checked.target_snapshot
                 )
             }
+        }
+        PatchCommand::PrepareProjectSet {
+            directory,
+            expect_set,
+            expect,
+            reference,
+            message,
+            author_name,
+            author_email,
+            payload_byte_budget,
+        } => {
+            let at = cli.at.clone().map_or_else(std::env::current_dir, Ok)?;
+            let project = crate::cli_project::project_at(&at)?;
+            let intent =
+                project.prepare_project_patch_set(ravel::patch::ProjectPatchPreparation {
+                    directory,
+                    expected_set: *expect_set,
+                    reference,
+                    expected_snapshot: *expect,
+                    author: crate::identity(author_name.as_deref(), author_email.as_deref())?,
+                    message: message.as_bytes().to_vec(),
+                    payload_byte_budget: *payload_byte_budget,
+                })?;
+            crate::cli_snapshot::output_intent(cli, &mut out, &intent)
         }
         PatchCommand::Stage {
             file,

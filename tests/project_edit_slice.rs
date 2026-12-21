@@ -274,7 +274,137 @@ fn pinned_project_edit_slice_captures_atomically_without_any_component_owners() 
     let failure = verify(set);
     assert!(!failure.status.success());
     assert!(String::from_utf8_lossy(&failure.stderr).contains("expected logical ID"));
-    fs::write(member, original).unwrap();
+    fs::write(&member, &original).unwrap();
+
+    // Importing a patch set received while offline prepares one new exact
+    // composition without checking out or staging any component owner.
+    let review = "review".parse().unwrap();
+    project
+        .fork_snapshot(&review, &ravel::snapshots::SnapshotSelector::Id(base.id))
+        .unwrap();
+    let base_id = base.id.to_string();
+    let args = [
+        "patch",
+        "prepare-project-set",
+        output.to_str().unwrap(),
+        "--expect-set",
+        set,
+        "--ref",
+        "review",
+        "--expect",
+        &base_id,
+        "--message",
+        "Adopt an independently received edit slice",
+        "--author-name",
+        "Fixture",
+        "--author-email",
+        "fixture@example.test",
+    ];
+    let refused_current = cli(
+        &project_dir,
+        &[
+            "patch",
+            "prepare-project-set",
+            output.to_str().unwrap(),
+            "--expect-set",
+            set,
+            "--expect",
+            &newer.id.to_string(),
+            "--message",
+            "No implicit rebase",
+            "--author-name",
+            "Fixture",
+            "--author-email",
+            "fixture@example.test",
+        ],
+    );
+    assert!(!refused_current.status.success());
+    let bytes: u64 = done["patches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["patch"]["payload_bytes"].as_u64().unwrap())
+        .sum();
+    let low = (bytes - 1).to_string();
+    let mut options = args.to_vec();
+    options.extend(["--payload-byte-budget", &low]);
+    assert!(!cli(&project_dir, &options).status.success());
+    let incomplete = &done["patches"][1]["file"];
+    let incomplete = output.join(incomplete.as_str().unwrap());
+    let preserved = fs::read(&incomplete).unwrap();
+    fs::write(&incomplete, &preserved[..preserved.len() - 1]).unwrap();
+    assert!(!cli(&project_dir, &args).status.success());
+    fs::write(&incomplete, preserved).unwrap();
+    assert_eq!(project.snapshot_ref(&review).unwrap(), Some(base.id));
+    assert_eq!(project.snapshot_ref(&main).unwrap(), Some(newer.id));
+    assert!(
+        !project
+            .snapshot_intents(100)
+            .unwrap()
+            .iter()
+            .any(|p| p.patch_set.is_some())
+    );
+    let exact = bytes.to_string();
+    let mut args = args.to_vec();
+    args.extend(["--payload-byte-budget", &exact]);
+    let accepted = json(cli(&project_dir, &args))["intent"].clone();
+    let op = accepted["operation"].as_str().unwrap();
+    let prepared: uuid::Uuid = op.parse().unwrap();
+    assert_eq!(accepted["patch_set"], set);
+    assert_eq!(accepted["expected"], base_id);
+    assert_eq!(project.snapshot_ref(&review).unwrap(), Some(base.id));
+    for (_, _, owner, _, _) in &owners {
+        assert!(owner.staged_entries().unwrap().is_empty());
+    }
+    let db = rusqlite::Connection::open(project_dir.join(".ravel-project/state.sqlite")).unwrap();
+    let proof: Vec<u8> = db
+        .query_row(
+            "SELECT binding FROM snapshot_patch_sources WHERE operation=?1",
+            [op],
+            |row| row.get(0),
+        )
+        .unwrap();
+    db.execute(
+        "UPDATE snapshot_patch_sources SET binding=zeroblob(32) WHERE operation=?1",
+        [op],
+    )
+    .unwrap();
+    assert!(
+        !cli(&project_dir, &["project", "snapshot", "resume", op])
+            .status
+            .success()
+    );
+    assert_eq!(project.snapshot_ref(&review).unwrap(), Some(base.id));
+    db.execute(
+        "UPDATE snapshot_patch_sources SET binding=?2 WHERE operation=?1",
+        rusqlite::params![op, proof],
+    )
+    .unwrap();
+    let restored = project.resume_snapshot(prepared).unwrap();
+    assert_eq!(restored.parents, [base.id]);
+    assert_eq!(restored.manifest, base.manifest);
+    assert_eq!(restored.id.to_string(), accepted["snapshot"]["id"]);
+    let output_root = root.join("adopted-edit-set");
+    project
+        .materialize_snapshot(
+            &ravel::snapshots::SnapshotSelector::Id(restored.id),
+            &output_root,
+        )
+        .unwrap();
+    assert_eq!(
+        fs::read(output_root.join("work/app/src/selected")).unwrap(),
+        b"app edited away from the project"
+    );
+    assert_eq!(
+        fs::read(output_root.join("work/lib/src/obsolete/replacement")).unwrap(),
+        b"expanded formerly ordinary path"
+    );
+    assert_eq!(
+        fs::read(output_root.join("work/quiet/src/selected")).unwrap(),
+        b"quiet retained baseline"
+    );
+    assert_eq!(project.snapshot_ref(&main).unwrap(), Some(newer.id));
+
     for (ordinal, (name, location, owner, old, _)) in owners.iter().enumerate() {
         let head = if ordinal == 0 { advanced } else { *old };
         assert_eq!(owner.read_branch(&main).unwrap(), Some(head));

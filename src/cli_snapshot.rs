@@ -744,6 +744,9 @@ pub(super) fn output_intent(
                 )?;
             }
         }
+        if let Some(set) = intent.patch_set {
+            writeln!(out, "Prepared from exact portable patch set {set}")?;
+        }
         if let Some(workspace) = intent.workspace_origin {
             writeln!(out, "Captured from independent workspace {workspace}")?;
         }
@@ -763,6 +766,9 @@ fn intent_json(intent: &SnapshotIntent) -> Value {
        "snapshot":snapshot_json(&intent.snapshot)});
     if !intent.revert_components.is_empty() {
         result["revert_components"] = json!(intent.revert_components);
+    }
+    if let Some(set) = intent.patch_set {
+        result["patch_set"] = json!(set.to_string());
     }
     if let Some(workspace) = intent.workspace_origin {
         result["workspace_origin"] = json!(workspace);
