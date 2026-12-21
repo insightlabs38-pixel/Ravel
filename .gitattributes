@@ -1,0 +1,3 @@
+# Preserve licensing and upstream notice text byte for byte.
+/LICENSE -text
+/packaging/notices/*.txt -text

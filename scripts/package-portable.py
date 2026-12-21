@@ -151,7 +151,7 @@ def pack(commit, output, profile, expected_target):
         content = temp / "content"
         content.mkdir()
         archive = temp / "source.zip"
-        subprocess.run(["git", "archive", "--format=zip", "-o", str(archive), revision],
+        subprocess.run(["git", "-c", "core.autocrlf=false", "-c", "core.eol=lf", "archive", "--format=zip", "-o", str(archive), revision],
                        cwd=root, check=True)
         unpack_source(archive, source)
         features = package_features(profile, target, (source / "Cargo.toml").read_text(encoding="utf-8"))
