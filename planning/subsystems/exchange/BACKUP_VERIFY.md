@@ -294,3 +294,34 @@ and typed indexes. The real history retained 13.32 MB of metadata.
 One local history run took 1.15 seconds streamed versus 9.95 seconds
 for the packed restore rehearsal; these are different operations,
 not interchangeable guarantees.
+
+## Recover selected Project files while offline
+
+```sh
+ravel project recover-bundle-paths BACKUP \
+  --expect-project PROJECT_UUID --expect-snapshot FULL_SNAPSHOT_ID \
+  --component app --path src/main.rs --into NEW_DIRECTORY
+```
+
+Use independently recorded Project and Snapshot IDs. This accepts both
+raw single-Snapshot and raw named-ref archives. Named-ref archives can
+serve an exact historical Snapshot as well as a tip. Repeat `--path` for
+more files. The result is a fresh plain directory, not a repository,
+Project installation, or dependency checkout.
+
+The receiver scans bounded record headers, seeks past bodies it does not
+need, and verifies the requested native Commit, its pinned Tree, visited
+subtrees, and every returned file before publishing. `--object-budget`
+bounds scanned headers; `--byte-budget` bounds verified bodies. The
+receipt reports `full_archive_verified: false`: an unrelated body or
+footer is intentionally not checked, and a compact archive requires the
+full restore path. Use `project check-bundle` separately to validate the
+entire backup.
+
+In the [QOI and Ravel holdout](../../research/exchange/PROJECT_ARCHIVE_PATH_RECOVERY.json),
+the original Project and both repositories were removed before recovery.
+The selected QOI header matched Git and an independent full packed restore.
+Path recovery verified 18,964 body bytes after scanning 937 record headers;
+the full restore verified 37.94 MB. One local run took 15 ms versus 453 ms
+for full packed restore, which provides a different verification scope.
+Reproduce with `scripts/project-archive-path-recovery-holdout.py`.

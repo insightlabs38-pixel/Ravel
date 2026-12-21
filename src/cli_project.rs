@@ -285,6 +285,27 @@ pub(super) struct ProjectReleaseCompareArgs {
     after_run: uuid::Uuid,
 }
 
+#[derive(clap::Args)]
+pub(super) struct ProjectRecoverBundlePathsArgs {
+    archive: PathBuf,
+    #[arg(long)]
+    expect_project: uuid::Uuid,
+    #[arg(long)]
+    expect_snapshot: ObjectId,
+    #[arg(long)]
+    component: String,
+    #[arg(long, required = true)]
+    path: Vec<ravel::path::RepoPath>,
+    #[arg(long)]
+    into: PathBuf,
+    /// Bound bytes read for the selected Commit, Trees and Blobs.
+    #[arg(long)]
+    byte_budget: Option<u64>,
+    /// Bound record headers scanned before reaching the selected repository.
+    #[arg(long)]
+    object_budget: Option<usize>,
+}
+
 #[derive(Subcommand)]
 pub(super) enum ProjectCommand {
     /// Initialize a Project without converting any repository.
@@ -350,6 +371,8 @@ pub(super) enum ProjectCommand {
         #[arg(long)]
         metadata_budget: Option<u64>,
     },
+    /// Recover exact files from one component without restoring an entire raw Project bundle.
+    RecoverBundlePaths(ProjectRecoverBundlePathsArgs),
     /// Read an offline release manifest and estimate required budgets without opening its payloads.
     InspectReleaseArchive {
         archive: PathBuf,
@@ -853,6 +876,33 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
             )
         };
     }
+    if let ProjectCommand::RecoverBundlePaths(args) = command {
+        let proof = ravel::project_exchange::export_archive_paths(
+            &args.archive,
+            &args.into,
+            ravel::project_exchange::ArchivePathSelection {
+                project: args.expect_project,
+                snapshot: args.expect_snapshot,
+                component: &args.component,
+                paths: &args.path,
+                byte_budget: args.byte_budget,
+                object_budget: args.object_budget,
+            },
+        )?;
+        return if cli.json {
+            writeln!(
+                out,
+                "{}",
+                json!({"schema":1,"project_archive_path_export":proof})
+            )
+        } else {
+            writeln!(
+                out,
+                "Recovered {} exact files from {} at {}. Other archive payloads and the footer were not verified.",
+                proof.selection.materialized.files, proof.selection.name, proof.selection.snapshot,
+            )
+        };
+    }
     if let ProjectCommand::InspectBundle { archive } = command {
         let proof = ravel::project_exchange::inspect_project_archive(archive)?;
         let mut out = io::stdout().lock();
@@ -1260,6 +1310,7 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
         | ProjectCommand::InspectReleaseArchive { .. }
         | ProjectCommand::InspectBundle { .. }
         | ProjectCommand::CheckBundle { .. }
+        | ProjectCommand::RecoverBundlePaths(_)
         | ProjectCommand::RestoreReleaseSource { .. }
         | ProjectCommand::ExportReleaseOutputs(ProjectExportReleaseOutputsArgs { .. })
         | ProjectCommand::PreviewReleaseArchive(ProjectPreviewReleaseArchiveArgs { .. })

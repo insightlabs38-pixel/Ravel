@@ -24,10 +24,12 @@ use uuid::Uuid;
 
 pub mod delta;
 mod fetch;
+mod offline_paths;
 #[cfg(feature = "s3")]
 pub(crate) use fetch::ProjectReceivePlan;
 pub(crate) use fetch::fetch_filesystem_project;
 pub use fetch::{ProjectFetchProvider, ProjectFetchReceipt};
+pub use offline_paths::{ArchivePathSelection, ProjectArchivePathExport, export_archive_paths};
 
 const MAGIC: &[u8] = b"RAVEL-PROJECT-BUNDLE\x01";
 const REF_MAGIC: &[u8] = b"RAVEL-PROJECT-BUNDLE\x02";
@@ -1622,7 +1624,14 @@ pub(crate) fn select_banked_component(
     name: &str,
 ) -> io::Result<SelectedComponent> {
     let input = checked_bank_header(header, project, snapshot)?;
-    let head = input.head()?;
+    select_archive_component(&input, input.head()?, name)
+}
+
+fn select_archive_component(
+    input: &Selection,
+    head: &Snapshot,
+    name: &str,
+) -> io::Result<SelectedComponent> {
     let manifest = input
         .manifests
         .get(&head.manifest)
@@ -1662,8 +1671,8 @@ pub(crate) fn select_banked_component(
         })
         .collect::<io::Result<Vec<_>>>()?;
     Ok(SelectedComponent {
-        project,
-        snapshot,
+        project: input.project,
+        snapshot: head.id,
         component: component.id,
         name: component.name.clone(),
         repository: pin.repository,
