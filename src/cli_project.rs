@@ -377,6 +377,51 @@ pub(super) struct ReleasePlanArgs {
     artifact_budget: Option<u64>,
 }
 
+#[derive(Clone)]
+struct ComponentGitFormat {
+    name: String,
+    algorithm: ravel::git_exchange::GitAlgorithm,
+}
+
+impl std::str::FromStr for ComponentGitFormat {
+    type Err = io::Error;
+    fn from_str(value: &str) -> io::Result<Self> {
+        let (name, algorithm) = value
+            .split_once('=')
+            .filter(|(name, _)| !name.is_empty())
+            .ok_or_else(|| invalid("component format requires NAME=sha1 or NAME=sha256"))?;
+        Ok(Self {
+            name: name.into(),
+            algorithm: algorithm.parse()?,
+        })
+    }
+}
+
+#[derive(clap::Args)]
+pub(super) struct ProjectGitHandoffArgs {
+    snapshot: ravel::snapshots::SnapshotSelector,
+    #[arg(long)]
+    into: PathBuf,
+    /// Refuse if the selected ref has moved from this exact Snapshot.
+    #[arg(long)]
+    expect: Option<ObjectId>,
+    /// Select a component by its exact name (repeatable); default all.
+    #[arg(long = "component")]
+    components: Vec<String>,
+    /// Default bare Git object format (sha1 or sha256).
+    #[arg(long, default_value = "sha1")]
+    algorithm: ravel::git_exchange::GitAlgorithm,
+    /// Override the object format of a selected component (NAME=sha1 or NAME=sha256).
+    #[arg(long = "component-format")]
+    algorithms: Vec<ComponentGitFormat>,
+    /// Typed object/graph budget per component; default one million.
+    #[arg(long)]
+    object_budget: Option<usize>,
+    /// Explicit oversized-Blob streaming budget per component.
+    #[arg(long)]
+    large_blob_budget: Option<u64>,
+}
+
 #[derive(Subcommand)]
 pub(super) enum ProjectCommand {
     /// Initialize a Project without converting any repository.
@@ -387,6 +432,8 @@ pub(super) enum ProjectCommand {
     Status,
     /// Emit the portable Project manifest.
     Manifest,
+    /// Publish one exact packed Git repository per selected Project component.
+    GitHandoff(ProjectGitHandoffArgs),
     /// Apply an explicitly edited strict TOML manifest at an expected version.
     Apply {
         input: PathBuf,
@@ -1360,6 +1407,40 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
     }
     let project = project_at(&at)?;
     match command {
+        ProjectCommand::GitHandoff(args) => {
+            let mut algorithms = std::collections::BTreeMap::new();
+            for value in &args.algorithms {
+                if algorithms
+                    .insert(value.name.clone(), value.algorithm)
+                    .is_some()
+                {
+                    return Err(invalid("a Git component format was specified twice"));
+                }
+            }
+            let receipt = project.export_git_handoff(
+                &args.snapshot,
+                &args.into,
+                &ravel::project_git_handoff::GitHandoffOptions {
+                    expected: args.expect,
+                    components: args.components.clone(),
+                    default_algorithm: args.algorithm,
+                    algorithms,
+                    object_budget: args.object_budget,
+                    large_blob_budget: args.large_blob_budget,
+                },
+            )?;
+            if cli.json {
+                writeln!(out, "{}", json!({"schema":1,"git_handoff":receipt}))
+            } else {
+                writeln!(
+                    out,
+                    "Exported {} Git repositories from exact Project Snapshot {}.",
+                    receipt.components.len(),
+                    receipt.snapshot
+                )
+            }
+        }
+
         #[cfg(any(unix, all(windows, feature = "windows-host")))]
         ProjectCommand::RebuildReleaseArchive(ProjectRebuildReleaseArchiveArgs { .. }) => {
             Err(invalid("expected an offline release archive"))

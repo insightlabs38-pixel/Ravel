@@ -1,0 +1,385 @@
+//! One independently verifiable Git repository per frozen Project component.
+use crate::{
+    git_exchange::{self, GitAlgorithm, GitExportOptions},
+    object::ObjectId,
+    project::{METADATA, Project, bindings},
+    selector::Revision,
+    snapshots::{SnapshotSelector, bound_repository},
+};
+use serde::Serialize;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs, io,
+    path::{Path, PathBuf},
+};
+use uuid::Uuid;
+
+#[derive(Debug, Default)]
+pub struct GitHandoffOptions {
+    pub expected: Option<ObjectId>,
+    pub components: Vec<String>,
+    pub default_algorithm: GitAlgorithm,
+    pub algorithms: BTreeMap<String, GitAlgorithm>,
+    pub object_budget: Option<usize>,
+    pub large_blob_budget: Option<u64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ProjectGitHandoff {
+    pub schema: u8,
+    pub project: Uuid,
+    pub snapshot: String,
+    pub complete_component_set: bool,
+    pub components: Vec<GitHandoffComponent>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct GitHandoffComponent {
+    pub name: String,
+    pub component: Uuid,
+    pub native_repository: Uuid,
+    pub mount: String,
+    pub native_commit: String,
+    pub native_tree: String,
+    pub git_path: String,
+    pub git_head: String,
+    pub git_algorithm: &'static str,
+    pub git_objects: usize,
+}
+
+impl Project {
+    /// Publish a fresh directory of packed Git repositories implementing
+    /// this exact Project Snapshot's component pins. The portable manifest
+    /// relates their histories without inventing a monorepo or moving refs.
+    pub fn export_git_handoff(
+        &self,
+        source: &SnapshotSelector,
+        into: &Path,
+        options: &GitHandoffOptions,
+    ) -> io::Result<ProjectGitHandoff> {
+        let snapshot = self.resolve_snapshot(source)?;
+        if options
+            .expected
+            .is_some_and(|expected| expected != snapshot.id)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "Project Snapshot no longer matches the expected handoff source",
+            ));
+        }
+        let manifest = self.snapshot_manifest(snapshot.manifest)?.manifest;
+        let selected: BTreeSet<_> = options.components.iter().map(String::as_str).collect();
+        if selected.len() != options.components.len() {
+            return Err(invalid(
+                "a Git handoff component was selected more than once",
+            ));
+        }
+        let choices: Vec<_> = manifest
+            .components
+            .iter()
+            .filter(|component| selected.is_empty() || selected.contains(component.name.as_str()))
+            .collect();
+        if choices.is_empty()
+            || !selected.is_empty() && choices.len() != selected.len()
+            || options
+                .algorithms
+                .keys()
+                .any(|name| !choices.iter().any(|item| &item.name == name))
+        {
+            return Err(invalid(
+                "Git handoff names a component outside the selected Snapshot scope",
+            ));
+        }
+        let into = checked_target(into)?;
+        if into.starts_with(self.info().root.join(METADATA)) {
+            return Err(invalid(
+                "Git handoff cannot publish inside its source Project metadata",
+            ));
+        }
+        let binding = bindings(&self.connection()?)?;
+        let mut owners = Vec::new();
+        for component in choices {
+            let pin = snapshot
+                .pins
+                .iter()
+                .find(|pin| pin.component == component.id && pin.repository == component.repository)
+                .ok_or_else(|| invalid("Git handoff lacks an exact component pin"))?;
+            let repository = bound_repository(&binding, component.id, component.repository)?;
+            if into.starts_with(repository.info().root.join(".ravel")) {
+                return Err(invalid(
+                    "Git handoff cannot publish inside source repository metadata",
+                ));
+            }
+            if crate::history::load_commit(&repository, pin.commit)?.root != pin.tree {
+                return Err(invalid(
+                    "Git handoff component tree differs from its Snapshot pin",
+                ));
+            }
+            owners.push((component, *pin, repository));
+        }
+        owners.sort_by(|a, b| a.0.name.cmp(&b.0.name));
+        let all = owners.len() == manifest.components.len();
+        let branch = "main".parse().map_err(io::Error::other)?;
+        crate::bundle::restore_new(
+            &into,
+            |staging| {
+                let requirements = staging.join("components");
+                fs::create_dir(&requirements)?;
+                let mut rows = Vec::with_capacity(owners.len());
+                for (component, pin, repo) in &owners {
+                    let algorithm = options
+                        .algorithms
+                        .get(&component.name)
+                        .copied()
+                        .unwrap_or(options.default_algorithm);
+                    // UUID rather than a user-provided spelling is portable
+                    // even for component names reserved by some filesystems.
+                    let name = format!("{}.git", component.id);
+                    let bare_path = requirements.join(&name);
+                    let selected = Revision::Commit(pin.commit);
+                    let export = GitExportOptions {
+                        algorithm,
+                        packed: true,
+                        durable: true,
+                        object_budget: options.object_budget,
+                        ..Default::default()
+                    };
+                    let exported = if let Some(bytes) = options.large_blob_budget {
+                        git_exchange::export_with_large_blob_budget(
+                            repo,
+                            Some((&selected, &branch)),
+                            &bare_path,
+                            export,
+                            bytes,
+                        )?
+                    } else {
+                        git_exchange::export_revision_with_options(
+                            repo, &selected, &branch, &bare_path, export,
+                        )?
+                    };
+                    let native_commit = pin.commit.to_string();
+                    if exported.branches != 1
+                        || exported.source_revision.as_deref() != Some(native_commit.as_str())
+                    {
+                        return Err(invalid(
+                            "Git handoff export does not describe the exact component Commit",
+                        ));
+                    }
+                    let git = gix::open_opts(
+                        &bare_path,
+                        gix::open::Options::isolated().open_path_as_is(true),
+                    )
+                    .map_err(io::Error::other)?;
+                    let git_head = git.head_id().map_err(io::Error::other)?.to_string();
+                    rows.push(GitHandoffComponent {
+                        name: component.name.clone(),
+                        component: component.id,
+                        native_repository: pin.repository,
+                        mount: component.mount.clone(),
+                        native_commit,
+                        native_tree: pin.tree.to_string(),
+                        git_path: format!("components/{name}"),
+                        git_head,
+                        git_algorithm: exported.algorithm,
+                        git_objects: exported.objects,
+                    });
+                }
+                let receipt = ProjectGitHandoff {
+                    schema: 1,
+                    project: snapshot.project,
+                    snapshot: snapshot.id.to_string(),
+                    complete_component_set: all,
+                    components: rows,
+                };
+                crate::io::publish_new(
+                    &staging.join("handoff.json"),
+                    &serde_json::to_vec_pretty(&receipt).map_err(io::Error::other)?,
+                )?;
+                Ok(receipt)
+            },
+            || crate::bundle::restore_cut("before-project-git-handoff"),
+        )
+    }
+}
+
+fn checked_target(into: &Path) -> io::Result<PathBuf> {
+    let name = into
+        .file_name()
+        .ok_or_else(|| invalid("Git handoff needs a new named directory"))?;
+    let parent = into
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    Ok(parent.canonicalize()?.join(name))
+}
+
+fn invalid(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
+mod tests {
+    use super::*;
+    use crate::{format::Identity, project::ComponentSpec, repository::Repository};
+    use std::process::Command;
+
+    fn component(root: &Path, name: &str) -> Repository {
+        let root = root.join(name);
+        fs::create_dir(&root).unwrap();
+        let repo = Repository::initialize(&root).unwrap();
+        commit(&repo, name);
+        repo
+    }
+
+    fn commit(repo: &Repository, content: &str) -> ObjectId {
+        fs::write(repo.info().root.join("f"), content).unwrap();
+        repo.stage_files(vec!["f".parse().unwrap()]).unwrap();
+        repo.commit_staged(
+            &"main".parse().unwrap(),
+            Identity {
+                name: b"Fixture".to_vec(),
+                email: b"fixture@example.test".to_vec(),
+                seconds: 1,
+                offset_minutes: 0,
+            },
+            b"independent tracked history".to_vec(),
+        )
+        .unwrap()
+    }
+
+    fn git(repo: &Path, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .trim_end()
+            .to_owned()
+    }
+
+    #[test]
+    fn project_handoff_cut_child() {
+        let Some(base) = std::env::var_os("RAVEL_TEST_GIT_HANDOFF_PROJECT") else {
+            return;
+        };
+        let base = PathBuf::from(base);
+        Project::open(&base.join("project"))
+            .unwrap()
+            .export_git_handoff(
+                &"main".parse().unwrap(),
+                &base.join("cut"),
+                &GitHandoffOptions::default(),
+            )
+            .unwrap();
+        panic!("Project Git handoff publication cut did not fire");
+    }
+
+    #[test]
+    fn packed_mixed_format_project_handoff_is_pinned_selective_and_atomic() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let app = component(root, "app");
+        let lib = component(root, "lib");
+        let project_root = root.join("project");
+        fs::create_dir(&project_root).unwrap();
+        let project = Project::initialize(&project_root, "handoff").unwrap();
+        for (repo, name) in [(&app, "app"), (&lib, "lib")] {
+            project
+                .add_component(
+                    repo,
+                    ComponentSpec {
+                        name: name.into(),
+                        mount: format!("mount/{name}"),
+                        role: "source".into(),
+                        requires: Vec::new(),
+                    },
+                )
+                .unwrap();
+        }
+        let reference = "main".parse().unwrap();
+        let intent = project
+            .prepare_unprotected_snapshot(&reference, None, &BTreeMap::new())
+            .unwrap();
+        let snapshot = project.resume_snapshot(intent.operation).unwrap();
+        let latest = commit(&app, "native successor");
+        fs::write(app.info().root.join("f"), "uncommitted work").unwrap();
+        let options = GitHandoffOptions {
+            expected: Some(snapshot.id),
+            algorithms: BTreeMap::from([("app".into(), GitAlgorithm::Sha256)]),
+            ..Default::default()
+        };
+        let source = SnapshotSelector::Id(snapshot.id);
+        let into = root.join("handoff");
+        assert!(
+            project
+                .export_git_handoff(
+                    &source,
+                    &root.join("bad"),
+                    &GitHandoffOptions {
+                        expected: Some(ObjectId([0; 32])),
+                        ..Default::default()
+                    }
+                )
+                .is_err()
+        );
+        assert!(!root.join("bad").exists());
+
+        let cut = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "project_git_handoff::tests::project_handoff_cut_child",
+            ])
+            .env("RAVEL_TEST_GIT_HANDOFF_PROJECT", root)
+            .env("RAVEL_TEST_BUNDLE_CUT", "before-project-git-handoff")
+            .output()
+            .unwrap();
+        assert_eq!(cut.status.code(), Some(81), "{cut:?}");
+        assert!(!root.join("cut").exists());
+
+        let receipt = project
+            .export_git_handoff(&source, &into, &options)
+            .unwrap();
+        assert!(receipt.complete_component_set);
+        assert_eq!(receipt.components.len(), 2);
+        assert_eq!(receipt.components[0].name, "app");
+        assert_ne!(receipt.components[0].native_commit, latest.to_string());
+        assert!(
+            project
+                .export_git_handoff(&source, &into, &options)
+                .is_err()
+        );
+        let one = project
+            .export_git_handoff(
+                &source,
+                &root.join("one"),
+                &GitHandoffOptions {
+                    components: vec!["lib".into()],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(!one.complete_component_set);
+        assert_eq!(one.components[0].name, "lib");
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(into.join("handoff.json")).unwrap()).unwrap();
+        assert_eq!(manifest, serde_json::to_value(&receipt).unwrap());
+
+        fs::rename(app.info().root.as_path(), root.join("app-offline")).unwrap();
+        fs::rename(lib.info().root.as_path(), root.join("lib-offline")).unwrap();
+        for row in receipt.components {
+            let path = into.join(row.git_path);
+            let algorithm = if row.name == "app" { "sha256" } else { "sha1" };
+            assert_eq!(
+                git(&path, &["rev-parse", "--show-object-format"]),
+                algorithm
+            );
+            assert_eq!(git(&path, &["rev-parse", "HEAD"]), row.git_head);
+            assert_eq!(git(&path, &["show", "HEAD:f"]), row.name);
+            git(&path, &["fsck", "--full", "--strict"]);
+        }
+    }
+}

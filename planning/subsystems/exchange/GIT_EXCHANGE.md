@@ -25,6 +25,41 @@ Import verifies and syncs every object, then commits refs and mappings together 
 
 The independent packed fixtures in both formats test exact Git refs on both sides, a real two-parent merge, annotated and lightweight tags, differing timezone offsets, executable mode, binary bytes and `git fsck --full --strict`. The separate fixture removes Git from PATH and still round-trips through the Rust adapter.
 
+## Hand off a pinned Project to independent Git repositories
+
+```sh
+ravel --at PROJECT project git-handoff SNAPSHOT --expect EXACT_SNAPSHOT_ID \
+  --component app --component library --component-format app=sha256 \
+  --into NEW_DIRECTORY
+```
+
+Omit `--component` to hand off every component. Each chosen repository
+has one packed bare Git branch named `main`, rooted at its exact
+Snapshot Commit, with complete reachable ancestry. SHA-1 is the default
+for each repository; use repeatable `--component-format NAME=sha256`
+overrides for owners using SHA-256. The branches are not combined into
+one Git history. No remote fetch, checkout, ref update, or dirty working
+file is involved. Unrelated branches and tag refs are not copied.
+
+`handoff.json` binds each owning repository ID, path, native Commit and
+Tree to its Git format and tip. The command read-checks the resulting
+Git tips and publishes the entire directory at once without replacing a
+preexisting destination. The Git repositories are usable without the
+original Project or repositories. A handoff is not a restorable native
+Project archive: it does not convey Project refs or release authority.
+The existing Git object and large Blob budgets can be raised explicitly
+and apply independently to each selected repository.
+
+Independent Git verified exact tips and ordered parent history for 825
+Ravel and 381 QOI Commits, including 12,616 objects, after the three
+original source directories were moved offline. It ran strict fsck on
+both outputs. [Real receipt](../../research/exchange/PROJECT_GIT_HANDOFF_RAVEL_QOI.json).
+
+Reproduce the mixed-format Git verification with
+`python3 scripts/project-git-handoff-holdout.py RAVEL_BINARY RAVEL_GIT QOI_GIT RAVEL_SHA256`.
+The QOI donor must have a SHA-1 HEAD; the Ravel donor uses the explicitly
+selected SHA-256 Commit.
+
 ## Local performance receipts
 
 Rust 1.85.1 optimized binary on the Linux x86-64 development runner, Git 2.56.1, three independent fresh destinations per corpus. All exports matched selected ref IDs and passed strict Git verification. These are small-corpus receipts, not platform-wide expectations.

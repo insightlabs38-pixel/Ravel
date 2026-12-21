@@ -14,7 +14,9 @@ the exact remote `develop`, one writer. Preserve CI attempts; do not promote
   ripgrep/QOI strict fsck verified 1,434 objects after a native Gitlink batch
   added, repinned and removed exact dependencies with the donor offline.
   Committed review shows exact Gitlink changes without a donor.
-  [Git scope and evidence](subsystems/exchange/GIT_EXCHANGE.md).
+  One exact Snapshot can also export independently usable, packed Git
+  repositories for selected owners in different object formats, without
+  moving source refs. [Git scope and evidence](subsystems/exchange/GIT_EXCHANGE.md).
 - Native Project exchange recovered 328,390 objects (6.73 GB decoded) from
   real QEMU/QOI on RustFS, preserving both owner pins and 13 Gitlinks.
   Independent Garage verified whole and selected packed recovery.
@@ -54,7 +56,10 @@ the exact remote `develop`, one writer. Preserve CI attempts; do not promote
 
 - Exact committed development definitions ignore dirty worktrees and
   pin one repository Commit or Project Snapshot. Real Docker refused
-  live retargeting and accepted a new pin after shutdown.
+  live retargeting and accepted a new pin after shutdown. Exact per-service
+  tracked inputs now mount read-only at a fixed path; restarts still used
+  those bytes after both owners went offline in the
+  [hosted Docker test](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50724088071/job/156522788248).
   [Scope](subsystems/development/DEV_ENVIRONMENT.md).
 - Exact content-only backup import restores an artifact into independent
   Runtimes, without a Run, cache claim or release approval. The same
@@ -68,12 +73,12 @@ the exact remote `develop`, one writer. Preserve CI attempts; do not promote
 
 ## Qualification
 
-- Exact `c71e212`: 816 integrated Linux tests including both dedicated
+- Exact `ec1968c`: 817 integrated Linux tests including both dedicated
   reftable checks, no failures, 99 dedicated ignores, unchanged 1 MiB
   stack, and protected build/fetch/rollback and independent historical
-  artifact recovery. Hosted default, native Linux restricted policy,
-  Windows trusted pipeline, Windows RustFS/seed, Docker and S3 passed.
-  [Qualification map](qualification/QUALIFICATION_MAP.md).
+  artifact recovery. Exact `c71e212` also passed hosted default, native
+  Linux restricted policy, Windows trusted pipeline, Windows RustFS/seed,
+  Docker and S3. [Qualification map](qualification/QUALIFICATION_MAP.md).
 - Exact `f873548` is an independently unpacked static Linux fallback.
   807 local tests, no failures; native Windows pipeline directly tested
   the large spooled static artifact and all four native portability

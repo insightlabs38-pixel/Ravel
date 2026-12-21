@@ -18,6 +18,7 @@ on:
       - 'src/project_exchange/**'
       - 'src/bundle/**'
       - 'src/git_exchange.rs'
+      - 'src/project_git_handoff.rs'
       - 'src/git_exchange/**'
       - 'src/format.rs'
       - 'tests/git_exchange.rs'

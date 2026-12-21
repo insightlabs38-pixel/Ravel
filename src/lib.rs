@@ -91,6 +91,7 @@ pub mod project_diff;
 mod project_events;
 pub mod project_exchange;
 pub mod project_follow;
+pub mod project_git_handoff;
 pub mod project_history;
 pub mod project_manifest;
 pub mod project_manifest_delta;
