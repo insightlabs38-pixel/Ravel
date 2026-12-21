@@ -252,7 +252,9 @@ tag ID. `tag --show NAME --json` separates the release message and states
 that Git signature trust was not evaluated. Native archive/restore
 preserves the annotation. Ordinary Tags keep their bytes, while old
 readers reject the new signed annotation rather than stripping it.
-Tagged non-Commit targets are still unsupported.
+To retain annotated non-Commit targets, also select
+[`--preserve-object-tags`](#annotated-tags-of-files-and-trees).
+Lightweight non-Commit refs are not admitted.
 
 Independent Git verified real SSH signatures after a native backup and
 offline reverse export on both Git formats. A separate full
