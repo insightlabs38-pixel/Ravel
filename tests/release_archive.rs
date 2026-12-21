@@ -2027,3 +2027,136 @@ fn project_delivery_pages_by_stable_component_before_counting_matches() {
         .unwrap();
     assert_eq!(repository.matches.len(), 2);
 }
+
+#[test]
+fn selected_offline_release_rebuild_captures_only_declared_inputs_after_full_verification() {
+    use ravel::release_archive::{
+        ArchiveRebuild, ReleaseSourceBudget, rebuild_static_generation_archive,
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("project");
+    fs::create_dir(&root).unwrap();
+    let project = Project::initialize(&root, "source-projection").unwrap();
+    let branch = "main".parse().unwrap();
+    let config = r#"schema=1
+name="projection"
+isolated_jobs=2
+[[tasks]]
+name="prepare"
+argv=["/bin/sh","-c","test ! -e deps/lib/large.bin && cat apps/site/input > prepared"]
+inputs=["apps/site/input"]
+outputs=["prepared"]
+deterministic_host_cache=true
+[[tasks]]
+name="join"
+needs=["prepare"]
+argv=["/bin/sh","-c","cat prepared deps/lib/input > index.html"]
+inputs=["deps/lib/input"]
+outputs=["index.html"]
+deterministic_host_cache=true
+[[tasks]]
+name="full"
+argv=["/bin/sh","-c","test -s deps/lib/large.bin && printf wide > index.html"]
+outputs=["index.html"]
+"#;
+    let mut owners = Vec::new();
+    for (name, mount, bytes) in [
+        ("site", "apps/site", b"app\n".as_slice()),
+        ("lib", "deps/lib", b"library\n".as_slice()),
+    ] {
+        let path = temp.path().join(name);
+        fs::create_dir(&path).unwrap();
+        let repo = Repository::initialize(&path).unwrap();
+        fs::write(path.join("input"), bytes).unwrap();
+        let mut add = vec!["input".parse().unwrap()];
+        if name == "site" {
+            fs::write(path.join("pipeline.toml"), config).unwrap();
+            add.push("pipeline.toml".parse().unwrap());
+        } else {
+            fs::write(path.join("large.bin"), vec![19; 1 << 20]).unwrap();
+            add.push("large.bin".parse().unwrap());
+        }
+        repo.stage_files(add).unwrap();
+        repo.commit_staged(&branch, identity(), b"inputs".to_vec())
+            .unwrap();
+        project
+            .add_component(
+                &repo,
+                ComponentSpec {
+                    name: name.into(),
+                    mount: mount.into(),
+                    role: "source".into(),
+                    requires: vec![],
+                },
+            )
+            .unwrap();
+        owners.push(path);
+    }
+    let pending = project
+        .prepare_snapshot(&branch, None, &BTreeMap::new())
+        .unwrap();
+    let snapshot = project.resume_snapshot(pending.operation).unwrap().id;
+    let anchor = SnapshotSelector::Id(snapshot);
+    let config_path = "pipeline.toml".parse().unwrap();
+    let plan = project
+        .pipeline_plan(&anchor, "site", &config_path)
+        .unwrap();
+    let store = RunStore::open(&root.join(".ravel-project"), true).unwrap();
+    let base = store
+        .run_trusted_host(&plan, |into| {
+            project.materialize_snapshot(&anchor, into).map(|_| ())
+        })
+        .unwrap();
+    assert_eq!(base.state, "succeeded");
+    let spec = ReleaseSpec::parse(
+        "schema=1\nmigration='none'\n[[services]]\nname='site'\ntask='join'\n[[services]]\nname='wide'\ntask='full'\n",
+    ).unwrap();
+    project.rollout_init("test", 27639).unwrap();
+    let deployment = project
+        .rollout_promote("test", None, &anchor, base.id, &spec)
+        .unwrap();
+    let archive = temp.path().join("release");
+    let receipt = project
+        .export_static_generation("test", deployment.id, &archive)
+        .unwrap();
+    drop(store);
+    drop(project);
+    for source in owners.iter().chain(std::iter::once(&root)) {
+        fs::rename(source, source.with_extension("offline")).unwrap();
+    }
+
+    let expected = receipt.id.parse().unwrap();
+    let rebuild = |services: &[String]| {
+        rebuild_static_generation_archive(
+            &archive,
+            expected,
+            ArchiveRebuild {
+                location: Some(("site", &config_path)),
+                services,
+                docker: false,
+                artifact_budget: None,
+                output_budget: None,
+                source_budget: ReleaseSourceBudget::default(),
+                packed_source: false,
+                max_output_differences: 10,
+            },
+        )
+        .unwrap()
+    };
+    let selected = rebuild(&["site".into()]);
+    assert!(selected.matches);
+    assert!(!selected.publication_eligible);
+    assert!(!selected.rebuilt.full_coverage);
+    assert_ne!(selected.rebuilt.id, base.id);
+    let projection = selected.source_projection.unwrap();
+    assert_eq!(
+        projection.declared_paths,
+        ["apps/site/input", "deps/lib/input"]
+    );
+    assert_eq!(projection.source_bytes, 12);
+    assert_eq!(selected.services[0].service, "site");
+    let overall = rebuild(&[]);
+    assert!(overall.matches);
+    assert!(overall.source_projection.is_none());
+    assert_eq!(overall.services.len(), 2);
+}

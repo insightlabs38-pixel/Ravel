@@ -38,8 +38,9 @@ pub use preview::{ArchivePreview, ArchivePreviewProof, preview_static_generation
 pub use rebuild::{
     ArchiveOutputComparison, ArchiveOutputDifference, ArchiveOutputIdentity,
     ArchivePipelineLocation, ArchiveRebuild, ArchiveRebuildPlan, ArchiveRebuildReceipt,
-    ArchiveRebuiltService, ArchiveTaskPrerequisite, plan_static_generation_rebuild,
-    plan_static_generation_rebuild_profile, rebuild_static_generation_archive,
+    ArchiveRebuiltService, ArchiveSourceProjection, ArchiveTaskPrerequisite,
+    plan_static_generation_rebuild, plan_static_generation_rebuild_profile,
+    rebuild_static_generation_archive,
 };
 
 const MANIFEST: &str = "REPRODUCTION.json";

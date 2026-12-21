@@ -46,15 +46,20 @@ C
     needs=''
     gate=''
     prefix=''
+    projected=''
     if [[ "$arm" == varied ]]; then variant='pwd > index.html'; fi
     if [[ "$arm" == selective ]]; then
         policy='isolated_jobs=2'
         needs="needs=['prepare']"
+        projected="inputs=['engine/Cargo.toml','engine/codec.c','companion/qoi.h']
+deterministic_host_cache=true"
         prefix='test -s checked-input && '
         gate="[[tasks]]
 name='prepare'
-argv=['/bin/sh','-ec','printf exact > checked-input']
-outputs=['checked-input']"
+argv=['/bin/sh','-ec','test -s engine/Cargo.toml && printf exact > checked-input']
+inputs=['engine/Cargo.toml']
+outputs=['checked-input']
+deterministic_host_cache=true"
         external="$d/recoverable-host-tool"
         printf '#!/bin/sh\nprintf independent > index.html\n' >"$external"
         chmod 700 "$external"
@@ -68,6 +73,7 @@ $gate
 [[tasks]]
 name='already-built'
 $needs
+$projected
 argv=['/bin/sh','-ec','${prefix}test -s engine/Cargo.toml && cc -std=c11 -O2 -I companion engine/codec.c -o qoi-roundtrip && ./qoi-roundtrip > index.html']
 outputs=['index.html','qoi-roundtrip']
 [[tasks]]
@@ -90,6 +96,10 @@ TOML
     r engine add Cargo.toml codec.c config/build/exact.toml aaa-decoy.toml >/dev/null
     r companion init >/dev/null
     r companion add qoi.h >/dev/null
+    if [[ "$arm" == selective && -n "${RAVEL_REBUILD_UNSELECTED_ASSET:-}" ]]; then
+        cp "$RAVEL_REBUILD_UNSELECTED_ASSET" "$d/companion/unselected.bin"
+        r companion add unselected.bin >/dev/null
+    fi
     if [[ "$arm" == varied ]]; then
         cp "$d/engine/config/build/exact.toml" "$d/companion/mirror-config.txt"
         r companion add mirror-config.txt >/dev/null
@@ -111,7 +121,7 @@ TOML
     if [[ "$arm" == selective ]]; then
         mv "$external" "$external-offline"
         "$bin" --json project rebuild-release-archive "$d/archive" --expect "$archive" --trusted-host >"$d/full.json"
-        jq -e '.archive_rebuild.matches == false and .archive_rebuild.rebuilt.state == "failed"' "$d/full.json" >/dev/null
+        jq -e '.archive_rebuild.matches == false and .archive_rebuild.rebuilt.state == "failed" and (.archive_rebuild | has("source_projection") | not)' "$d/full.json" >/dev/null
         scope=(--service codec)
         if "$bin" --json project rebuild-release-archive "$d/archive" --expect "$archive" --plan --service missing >/dev/null 2>&1; then exit 1; fi
         if "$bin" --json project rebuild-release-archive "$d/archive" --expect "$archive" --plan --service codec --service codec >/dev/null 2>&1; then exit 1; fi
@@ -119,7 +129,7 @@ TOML
     "$bin" --json project rebuild-release-archive "$d/archive" --expect "$archive" --plan "${scope[@]}" >"$d/plan.json"
     "$bin" --json project rebuild-release-archive "$d/archive" --expect "$archive" --trusted-host "${scope[@]}" >"$d/proof.json"
     python3 - "$d/proof.json" "$arm" "$engine_pin" "$companion_pin" "$d/plan.json" <<'PY'
-import json, sys
+import json, os, sys
 from pathlib import Path
 report = json.loads(Path(sys.argv[1]).read_text())["archive_rebuild"]
 arm = sys.argv[2]
@@ -137,6 +147,9 @@ assert not report["publication_eligible"] and not report["rebuilt"]["full_covera
 assert report["rebuilt"]["id"] != report["archive"]["run"]
 if arm == "selective":
     assert services == {"codec": True}
+    projection = report["source_projection"]
+    assert projection["declared_paths"] == ["companion/qoi.h", "engine/Cargo.toml", "engine/codec.c"]
+    assert 0 < projection["source_bytes"] < 32768
     assert [task["task"] for task in plan["prerequisites"]] == ["prepare", "already-built"]
     assert plan["prerequisites"][1]["needs"] == ["prepare"]
     assert plan["selected_services"] == report["selected_services"] == ["codec"]
@@ -144,6 +157,7 @@ if arm == "selective":
     assert attempts == {"prepare": "succeeded", "already-built": "succeeded", "environment": "blocked"}
     assert report["rebuilt"]["impact"]["archived_task_selection"]["full"] is False
 else:
+    assert "source_projection" not in report
     assert services == {"codec": True, "environment": arm == "equal"}
 assert report["matches"] == (arm != "varied")
 details = {service["service"]: service["output_comparison"] for service in report["services"]}
@@ -163,6 +177,10 @@ print(json.dumps({"arm": arm, "archive": report["archive"]["id"], "engine_commit
                   "archived_source_bytes": report["archive"]["source_bytes"],
                   "rebuilt_service_matches": services, "verified_config_location": plan["location"],
                   "unneeded_executable_offline": arm == "selective",
+                  "captured_source_projection": report.get("source_projection"),
+                  "unselected_asset_bytes": (
+                      Path(os.environ["RAVEL_REBUILD_UNSELECTED_ASSET"]).stat().st_size
+                      if arm == "selective" and os.environ.get("RAVEL_REBUILD_UNSELECTED_ASSET") else 0),
                   "output_comparison": details}, sort_keys=True))
 PY
     mv "$d/archive" "$d/archive-$arm"
