@@ -1,0 +1,14 @@
+{
+  "scenario": "One exact tracked file expands into 5,003 separately checked file entries in 79 directories and collapses back on the same worktree.",
+  "baseline": "The previously qualified 4,096-leaf implementation refused this ordinary switch before creating a pending journal.",
+  "candidate": "Use the existing canonical worktree path-byte and journal-row ceilings rather than a fixed limit on one topology group. Re-derive the journal's typed rows before constructing the Windows group validation.",
+  "platform": "Native Linux x86-64",
+  "dedicated_runtime_seconds": 3.92,
+  "observations": [
+    "The expansion was interrupted while creating the private subtree, before exposing it.",
+    "The collapse was interrupted after moving the exact old directory to private backup.",
+    "Restart resumed only the recorded transitions; both branch tips, every generated file, an unrelated local file and removal of private staging were verified."
+  ],
+  "reproduce": "cargo test --locked --all-features --lib wide_topology_reuses_the_existing_bounded_plan -- --ignored",
+  "scope": "Ordinary previously supported topology transitions only. This is not a power-loss claim or an admission change for unrelated commands."
+}

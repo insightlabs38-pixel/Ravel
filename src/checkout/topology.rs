@@ -82,11 +82,12 @@ impl Groups {
                 directories: BTreeSet::new(),
             });
             if group.direction != direction
-                || group.leaves.len() >= 4096
                 || group.leaves.insert(suffix.clone(), (i, state)).is_some()
                 || !result.members.insert(i)
             {
-                return Err(invalid("worktree topology exceeds its group bound"));
+                return Err(invalid(
+                    "worktree topology has inconsistent directions or members",
+                ));
             }
             for (n, _) in suffix.as_str().match_indices('/') {
                 group.directories.insert(suffix.as_str()[..n].to_owned());

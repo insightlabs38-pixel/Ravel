@@ -41,3 +41,5 @@ jobs:
         run: cargo +1.85.1 test --locked --lib checkout::windows_tests::
       - name: Exercise topology switch and fresh recovery through the CLI
         run: cargo +1.85.1 test --locked --test checkout_portable
+      - name: Recover a checked 5,003-file topology in both directions
+        run: cargo +1.85.1 test --locked --lib wide_topology_reuses_the_existing_bounded_plan -- --ignored

@@ -106,8 +106,6 @@ impl Repository {
             };
         };
         let plan = &pending.plan;
-        #[cfg(windows)]
-        self.validate_windows_checkout(plan)?;
         #[cfg(any(unix, windows))]
         {
             if let Some(replay) = plan.replay_source() {
@@ -134,6 +132,11 @@ impl Repository {
         } else if plan.changes != plan.derived_changes(self)? {
             return Err(invalid("switch journal differs from its immutable trees"));
         }
+        // The immutable planner charges full paths and their directory
+        // prefixes before allocating another topology grouping from a journal.
+        // Recovery never trusts raw switch rows as a capacity reservation.
+        #[cfg(windows)]
+        self.validate_windows_checkout(plan)?;
         let root = Dir::open_ambient_dir(&self.info().root, ambient_authority())?;
         let metadata = open_parent(root.try_clone()?, ".ravel")?;
         let key = format!("switch-{operation}");
@@ -852,6 +855,164 @@ mod topology_test_fixture {
     use super::*;
     use crate::format::Identity;
     use std::{fs, path::Path};
+
+    #[test]
+    fn wide_topology_cut_child() {
+        let Some(root) = std::env::var_os("RAVEL_WIDE_TOPOLOGY_ROOT") else {
+            return;
+        };
+        let id = std::env::var("RAVEL_WIDE_TOPOLOGY_OPERATION")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let event = std::env::var("RAVEL_WIDE_TOPOLOGY_EVENT").unwrap();
+        let selected: usize = std::env::var("RAVEL_WIDE_TOPOLOGY_INDEX")
+            .unwrap()
+            .parse()
+            .unwrap();
+        Repository::open(Path::new(&root))
+            .unwrap()
+            .apply_switch_with(id, |phase, row| {
+                if phase == event && row == selected {
+                    std::process::exit(74);
+                }
+            })
+            .unwrap();
+        panic!("wide topology did not reach the requested process cut");
+    }
+
+    #[test]
+    #[ignore = "dedicated 5,003-file topology and restart workload"]
+    fn wide_topology_reuses_the_existing_bounded_plan_in_both_directions() {
+        use crate::format::{Commit, MetadataObject, TreeEntry};
+        use std::process::Command;
+
+        const FILES: usize = 5003;
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path();
+        let repo = Repository::initialize(root).unwrap();
+        let id = Identity {
+            name: b"Fixture".to_vec(),
+            email: b"fixture@example.test".to_vec(),
+            seconds: 1,
+            offset_minutes: 0,
+        };
+        let main = "main".parse().unwrap();
+        let documentation = "documentation".parse().unwrap();
+        fs::write(root.join("manual"), b"one tracked file").unwrap();
+        fs::write(root.join("local-note"), b"not part of the transition").unwrap();
+        repo.stage_files(vec!["manual".parse().unwrap()]).unwrap();
+        let before = repo
+            .commit_staged(&main, id.clone(), b"before".to_vec())
+            .unwrap();
+        let pool = repo.pool();
+        let text = |n: usize| format!("checked independent manual section {n:04}\n").into_bytes();
+        let name = |n: usize| format!("part-{n:04}.md");
+        let mut groups = Vec::new();
+        for (bucket, start) in (0..FILES).step_by(64).enumerate() {
+            let mut leaves = Vec::new();
+            for number in start..(start + 64).min(FILES) {
+                let body = text(number);
+                let blob = pool.put_blob(body.as_slice(), body.len() as u64).unwrap();
+                leaves.push(TreeEntry {
+                    name: name(number).into_bytes(),
+                    mode: Mode::File,
+                    child: blob,
+                });
+            }
+            let subtree = pool.put_metadata(&MetadataObject::Tree(leaves)).unwrap();
+            groups.push(TreeEntry {
+                name: format!("bucket-{bucket:02}").into_bytes(),
+                mode: Mode::Directory,
+                child: subtree,
+            });
+        }
+        let files = pool.put_metadata(&MetadataObject::Tree(groups)).unwrap();
+        let checked_root = pool
+            .put_metadata(&MetadataObject::Tree(vec![TreeEntry {
+                name: b"manual".to_vec(),
+                mode: Mode::Directory,
+                child: files,
+            }]))
+            .unwrap();
+        let after = pool
+            .put_metadata(&MetadataObject::Commit(Commit {
+                git_witness: None,
+                root: checked_root,
+                parents: vec![before],
+                message: b"wide checked file to directory".to_vec(),
+                author: id.clone(),
+                committer: id,
+            }))
+            .unwrap();
+        repo.compare_and_set_branch(&documentation, None, after)
+            .unwrap();
+        if let Some(previous) = std::env::var_os("RAVEL_WIDE_TOPOLOGY_BEFORE") {
+            let result = Command::new(previous)
+                .arg("--at")
+                .arg(root)
+                .args(["switch", "documentation"])
+                .output()
+                .unwrap();
+            assert!(
+                !result.status.success()
+                    && String::from_utf8_lossy(&result.stderr)
+                        .contains("topology exceeds its group bound"),
+                "{result:?}"
+            );
+            assert!(repo.pending_switch().unwrap().is_none());
+            assert_eq!(fs::read(root.join("manual")).unwrap(), b"one tracked file");
+        }
+        let cut = |operation: Uuid, event: &str, row: usize| {
+            let child = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "checkout::topology_test_fixture::wide_topology_cut_child",
+                ])
+                .env("RAVEL_WIDE_TOPOLOGY_ROOT", root)
+                .env("RAVEL_WIDE_TOPOLOGY_OPERATION", operation.to_string())
+                .env("RAVEL_WIDE_TOPOLOGY_EVENT", event)
+                .env("RAVEL_WIDE_TOPOLOGY_INDEX", row.to_string())
+                .output()
+                .unwrap();
+            assert_eq!(child.status.code(), Some(74), "{event}: {child:?}");
+        };
+
+        let expand = repo.record_switch_intent(&documentation).unwrap();
+        let expanded = repo.pending_switch().unwrap().unwrap();
+        assert_eq!(expanded.plan.changes.len(), FILES + 1);
+        cut(expand, "directory-stage-entry", FILES / 2);
+        assert_eq!(fs::read(root.join("manual")).unwrap(), b"one tracked file");
+        assert_eq!(repo.verify(true).unwrap().pending_worktree, Some(expand));
+        repo.apply_pending_switch(expand).unwrap();
+        assert_eq!(repo.current_branch().unwrap(), documentation);
+        for number in 0..FILES {
+            let path = root
+                .join("manual")
+                .join(format!("bucket-{:02}", number / 64))
+                .join(name(number));
+            assert_eq!(fs::read(path).unwrap(), text(number));
+        }
+        assert!(repo.workspace_status(false).unwrap().is_empty());
+
+        let collapse = repo.record_switch_intent(&main).unwrap();
+        cut(collapse, "directory-backup", 0);
+        assert_eq!(repo.current_branch().unwrap(), documentation);
+        assert_eq!(repo.verify(true).unwrap().pending_worktree, Some(collapse));
+        repo.apply_pending_switch(collapse).unwrap();
+        assert_eq!(repo.current_branch().unwrap(), main);
+        assert_eq!(repo.read_branch(&main).unwrap(), Some(before));
+        assert_eq!(repo.read_branch(&documentation).unwrap(), Some(after));
+        assert_eq!(fs::read(root.join("manual")).unwrap(), b"one tracked file");
+        assert_eq!(
+            fs::read(root.join("local-note")).unwrap(),
+            b"not part of the transition"
+        );
+        assert!(repo.verify(true).unwrap().pending_worktree.is_none());
+        for op in [expand, collapse] {
+            assert!(!root.join(format!(".ravel/switch-{op}")).exists());
+        }
+    }
 
     pub(super) fn expansion_fixture(
         root: &Path,
