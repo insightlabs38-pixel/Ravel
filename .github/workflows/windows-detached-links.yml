@@ -1,0 +1,26 @@
+name: Windows checked detached links
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/windows-detached-links.yml'
+      - 'src/materialize/linked_export.rs'
+      - 'src/materialize/bound_gitlinks.rs'
+      - 'tests/git_exchange.rs'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  links:
+    runs-on: windows-2022
+    timeout-minutes: 12
+    env:
+      GIT_DEFAULT_HASH: sha256
+      RAVEL_REQUIRE_WINDOWS_LINKS: '1'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.85.1 --profile minimal
+      - run: cargo +1.85.1 test --locked --test git_exchange windows_detached_link_export_preserves_checked_file_and_directory_targets

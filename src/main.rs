@@ -2284,7 +2284,7 @@ fn materialize(
         };
     }
     if safe_links {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         {
             let report = repo.materialize_with_safe_links(revision, into, paths)?;
             let mut out = io::stdout().lock();
@@ -2298,10 +2298,10 @@ fn materialize(
                 )
             };
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "safe linked exports require a qualified Linux or macOS host",
+            "safe linked exports require Linux, macOS, or native Windows link support",
         ));
     }
     if !paths.is_empty() {

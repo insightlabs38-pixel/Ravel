@@ -176,12 +176,6 @@ impl Repository {
         if safe_links && literal_links {
             return Err(invalid("choose safe links or literal links, not both"));
         }
-        if safe_links && !cfg!(any(target_os = "linux", target_os = "macos")) {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "safe link export with Gitlink donors requires Linux or macOS",
-            ));
-        }
         let found = self.inspect_revision(revision)?;
         let mut manifest = Manifest::collect_policy(
             found.commit.root,
@@ -364,7 +358,6 @@ impl Repository {
                 .ok_or_else(|| invalid("selected LFS payloads exceed the output byte budget"))?;
         }
         let literal_count = literal_links.then(|| manifest.links_as_files());
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
         let verified = if safe_links {
             let mounts = receipts.iter().map(|pin| pin.path.clone()).collect();
             super::linked_export::prepare_links(&mut manifest, picks.as_ref(), &mounts, pool_for)?
@@ -392,7 +385,6 @@ impl Repository {
                     files,
                     directories,
                 };
-                #[cfg(any(target_os = "linux", target_os = "macos"))]
                 if !verified.is_empty() {
                     super::linked_export::publish_links(private, &verified)?;
                 }
@@ -407,10 +399,7 @@ impl Repository {
             streamed_donor_bytes: large_blob_budget
                 .zip(remaining_large)
                 .map(|(total, left)| total - left),
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
             links: safe_links.then_some(verified.len()),
-            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-            links: None,
             literal_links: literal_count,
             lfs_payload_bytes: (!lfs.bindings.is_empty()).then_some(lfs_payload_bytes),
         })

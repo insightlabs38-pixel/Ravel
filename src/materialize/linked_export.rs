@@ -2,6 +2,7 @@
 use super::*;
 
 const MAX_LINK_BYTES: usize = 16 << 20;
+type CheckedLink = (RepoPath, String, Mode);
 
 #[derive(Debug, Serialize)]
 pub struct MaterializedWithLinks {
@@ -41,7 +42,7 @@ pub(super) fn write_checked(
     commit: ObjectId,
     manifest: Manifest,
     into: &Path,
-    verified: &[(RepoPath, String)],
+    verified: &[CheckedLink],
 ) -> io::Result<MaterializedWithLinks> {
     crate::bundle::restore_new(
         into,
@@ -69,7 +70,7 @@ pub(super) fn prepare_links<'pool>(
     picks: Option<&BTreeSet<String>>,
     mounts: &BTreeSet<String>,
     pool_for: impl Fn(ObjectId) -> &'pool crate::pool::LoosePool,
-) -> io::Result<Vec<(RepoPath, String)>> {
+) -> io::Result<Vec<CheckedLink>> {
     let links: BTreeSet<&str> = manifest
         .entries
         .iter()
@@ -77,7 +78,7 @@ pub(super) fn prepare_links<'pool>(
         .map(|(path, _)| path.as_str())
         .collect();
     let mut retained = 0usize;
-    let mut verified = Vec::<(RepoPath, String)>::with_capacity(links.len().min(1_024));
+    let mut verified = Vec::<CheckedLink>::with_capacity(links.len().min(1_024));
     for &path in &links {
         let (_, id) = manifest.entries[path];
         let mut contents = Vec::new();
@@ -94,8 +95,8 @@ pub(super) fn prepare_links<'pool>(
         })?;
         let text = String::from_utf8(contents)
             .map_err(|_| invalid("exported symbolic link target must be UTF-8"))?;
-        validate(path, &text, manifest, &links, picks, mounts)?;
-        verified.push((path.parse().map_err(io::Error::other)?, text));
+        let mode = validate(path, &text, manifest, &links, picks, mounts)?;
+        verified.push((path.parse().map_err(io::Error::other)?, text, mode));
     }
     drop(links);
     manifest
@@ -104,9 +105,9 @@ pub(super) fn prepare_links<'pool>(
     Ok(verified)
 }
 
-pub(super) fn publish_links(private: &Path, verified: &[(RepoPath, String)]) -> io::Result<()> {
+pub(super) fn publish_links(private: &Path, verified: &[CheckedLink]) -> io::Result<()> {
     let root = Dir::open_ambient_dir(private, ambient_authority())?;
-    for (path, target) in verified {
+    for (path, target, _mode) in verified {
         let (parent, name) = entry_location(path);
         let directory = if parent.is_empty() {
             root.try_clone()?
@@ -115,10 +116,47 @@ pub(super) fn publish_links(private: &Path, verified: &[(RepoPath, String)]) -> 
         };
         // Destination uses the already opened no-follow parent.
         // Source is exact verified literal data, not dereferenced.
+        #[cfg(unix)]
         rustix::fs::symlinkat(target.as_str(), &directory, name)?;
+        #[cfg(windows)]
+        create_windows_link(&directory, name, target, *_mode)?;
         sync_dir(&directory)?;
     }
     sync_dir(&root)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn create_windows_link(directory: &Dir, name: &str, target: &str, mode: Mode) -> io::Result<()> {
+    // Windows differentiates directory and file link reparse records.
+    // The exact typed destination is already checked from the manifest.
+    let native_target = target.replace('/', "\\");
+    let result = if mode == Mode::Directory {
+        directory.symlink_dir(Path::new(&native_target), name)
+    } else {
+        directory.symlink_file(Path::new(&native_target), name)
+    };
+    if let Err(error) = result {
+        return Err(if error.raw_os_error() == Some(1314) {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Windows denied symbolic link creation; use --literal-links without this privilege",
+            )
+        } else {
+            error
+        });
+    }
+    let actual = directory.read_link_contents(name)?;
+    if actual.has_root()
+        || !directory.symlink_metadata(name)?.file_type().is_symlink()
+        || actual
+            .to_str()
+            .is_none_or(|text| text.replace('\\', "/") != target)
+    {
+        return Err(invalid(
+            "Windows did not preserve the verified relative link target",
+        ));
+    }
     Ok(())
 }
 
@@ -139,7 +177,7 @@ fn validate(
     links: &BTreeSet<&str>,
     picks: Option<&BTreeSet<String>>,
     mounts: &BTreeSet<String>,
-) -> io::Result<()> {
+) -> io::Result<Mode> {
     let refuse = |reason: &str| {
         io::Error::new(
             io::ErrorKind::InvalidData,
@@ -180,7 +218,7 @@ fn validate(
     }
     let target = at.join("/");
     match manifest.entries.get(target.as_str()) {
-        Some((Mode::File | Mode::Executable, _)) => Ok(()),
+        Some((Mode::File | Mode::Executable, _)) => Ok(Mode::File),
         Some((Mode::Directory, _)) => {
             // This also refuses an alias to an ancestor, and makes directory
             // cycles impossible without traversing another link.
@@ -211,7 +249,7 @@ fn validate(
             {
                 return Err(refuse("a directory target contains another symbolic link"));
             }
-            Ok(())
+            Ok(Mode::Directory)
         }
         _ => Err(refuse("the target is missing, unselected, or another link")),
     }

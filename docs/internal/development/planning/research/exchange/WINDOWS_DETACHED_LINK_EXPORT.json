@@ -1,0 +1,7 @@
+{
+  "base": "78a5d3ed371754f1552bf279b0dcee1675668c2f478d5fe3ed92461b8cc43ff5",
+  "contract": "The existing explicit detached safe-link export can use native Windows file and directory reparse links. Link kind comes from the checked destination Tree; read back the relative target before exposing the fresh directory. Without OS permission the operation leaves no destination and offers a separately explicit literal representation.",
+  "platform_reference": "https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-createsymboliclinkw",
+  "scope": "Standalone detached exports plus explicit Gitlink-donor detached exports. No Windows worktree staging, checkout or protected execution with live symbolic links was enabled.",
+  "qualified": "Six native Linux link, Gitlink, literal and constrained CI regressions; strict all-feature/core lints; 1 MiB CLI sanity. MinGW Windows x64 build checked. The separate dedicated native Windows job must confirm a real file and directory link rather than treat permission refusal as success."
+}

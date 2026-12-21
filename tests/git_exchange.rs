@@ -8122,3 +8122,179 @@ fn sha256_self_contained_reference_delta_migrates_without_git() {
     );
     git(&returned, &["fsck", "--full", "--strict"]);
 }
+
+#[cfg(windows)]
+#[test]
+fn windows_detached_link_export_preserves_checked_file_and_directory_targets() {
+    use std::os::windows::fs::FileTypeExt;
+    if !external_git() {
+        assert!(std::env::var_os("RAVEL_REQUIRE_WINDOWS_LINKS").is_none());
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let source = source(home, "windows-link-shapes");
+    let add_link = |name: &str, bytes: &[u8]| {
+        fs::write(source.join("untracked-link-data"), bytes).unwrap();
+        let id = git(&source, &["hash-object", "-w", "untracked-link-data"]);
+        git(
+            &source,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("120000,{id},{name}"),
+            ],
+        );
+        fs::remove_file(source.join("untracked-link-data")).unwrap();
+    };
+    add_link("dir-link", b"nested");
+    add_link("aliases/file-link", b"../blob");
+    git(
+        &source,
+        &["commit", "-m", "retain two portable link shapes"],
+    );
+    let pinned = git(&source, &["rev-parse", "HEAD"]);
+    let native = home.join("native");
+    cli(
+        home,
+        &[
+            "git",
+            "import",
+            source.to_str().unwrap(),
+            "--from-commit",
+            &pinned,
+            "--into",
+            native.to_str().unwrap(),
+        ],
+    );
+    let called = |at: &Path, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .args(["--json", "--at"])
+            .arg(at)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let detached = home.join("export");
+    let args = [
+        "materialize",
+        "@",
+        "--into",
+        detached.to_str().unwrap(),
+        "--safe-links",
+    ];
+    let mut omitted = args.to_vec();
+    omitted.extend(["--path", "aliases/file-link"]);
+    let missing = called(&native, &omitted);
+    assert!(!missing.status.success() && !detached.exists());
+    assert!(
+        String::from_utf8_lossy(&missing.stderr).contains("missing, unselected, or another link"),
+        "{missing:?}",
+    );
+    let observation = called(&native, &args);
+    if !observation.status.success() {
+        assert!(
+            String::from_utf8_lossy(&observation.stderr).contains("denied symbolic link creation"),
+            "{observation:?}"
+        );
+        assert!(!detached.exists());
+        cli(
+            &native,
+            &[
+                "materialize",
+                "@",
+                "--into",
+                detached.to_str().unwrap(),
+                "--literal-links",
+            ],
+        );
+        assert_eq!(fs::read(detached.join("dir-link")).unwrap(), b"nested");
+        assert!(
+            std::env::var_os("RAVEL_REQUIRE_WINDOWS_LINKS").is_none(),
+            "The mandatory native symlink lane could not create a real reparse link"
+        );
+        return;
+    }
+    let outcome: serde_json::Value = serde_json::from_slice(&observation.stdout).unwrap();
+    assert_eq!(outcome["linked_export"]["links"], 2);
+    let check = |root: &Path| {
+        let dir = root.join("dir-link");
+        let file = root.join("aliases/file-link");
+        assert!(
+            fs::symlink_metadata(&dir)
+                .unwrap()
+                .file_type()
+                .is_symlink_dir()
+        );
+        assert!(
+            fs::symlink_metadata(&file)
+                .unwrap()
+                .file_type()
+                .is_symlink_file()
+        );
+        assert_eq!(
+            fs::read_link(&file)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .replace('\\', "/"),
+            "../blob"
+        );
+        assert_eq!(fs::read(dir.join("core")).unwrap(), b"original text\n");
+        assert_eq!(fs::read(&file).unwrap(), b"\0binary\r\n");
+    };
+    check(&detached);
+    assert!(!called(&native, &args).status.success());
+    check(&detached);
+    let superproject = source_with_algorithm(home, "windows-link-binding", "sha1");
+    git(
+        &superproject,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{pinned},deps/component"),
+        ],
+    );
+    git(
+        &superproject,
+        &["commit", "-m", "mount the exact checked links"],
+    );
+    let bound_repo = home.join("bound-native");
+    cli(
+        home,
+        &[
+            "git",
+            "import",
+            superproject.to_str().unwrap(),
+            "--preserve-gitlinks",
+            "--into",
+            bound_repo.to_str().unwrap(),
+        ],
+    );
+    let bound_output = home.join("donor-export");
+    let binding = format!("deps/component={}", source.display());
+    let bound = cli(
+        &bound_repo,
+        &[
+            "git",
+            "materialize",
+            "--into",
+            bound_output.to_str().unwrap(),
+            "--bind",
+            &binding,
+            "--safe-links",
+        ],
+    );
+    assert_eq!(bound["materialized"]["links"], 2);
+    check(&bound_output.join("deps/component"));
+    assert!(!native.join("dir-link").exists());
+    assert!(
+        Repository::open(&native)
+            .unwrap()
+            .staged_entries()
+            .unwrap()
+            .is_empty()
+    );
+}

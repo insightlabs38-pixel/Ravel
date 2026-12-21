@@ -21,9 +21,9 @@ use std::{
 };
 use uuid::Uuid;
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod linked_export;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub use linked_export::MaterializedWithLinks;
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
