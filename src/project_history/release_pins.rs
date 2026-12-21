@@ -16,7 +16,8 @@ use std::{collections::BTreeMap, fs, io};
 use uuid::Uuid;
 
 use super::{
-    SnapshotGenerationEvidence, SnapshotServiceEvidence, invalid, native_pins::PinAncestry,
+    SnapshotGenerationEvidence, SnapshotServiceEvidence, invalid,
+    native_pins::{PinAncestry, bound_component},
 };
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -187,7 +188,7 @@ impl Generation {
 
 impl Project {
     pub fn rollout_pin_evidence(&self, query: &RolloutPinQuery) -> io::Result<RolloutPinPage> {
-        self.rollout_commit_evidence_inner(query, PinMatch::Exact)
+        self.rollout_commit_evidence_inner(query, PinMatch::Exact, None)
     }
 
     /// Find recorded deployments whose exact component pin carries the
@@ -197,7 +198,7 @@ impl Project {
         &self,
         query: &RolloutPinQuery,
     ) -> io::Result<RolloutPinPage> {
-        self.rollout_commit_evidence_inner(query, PinMatch::Carries)
+        self.rollout_commit_evidence_inner(query, PinMatch::Carries, None)
     }
 
     /// Find recorded deployments whose exact component pin contains a
@@ -206,13 +207,31 @@ impl Project {
         &self,
         query: &RolloutPinQuery,
     ) -> io::Result<RolloutPinPage> {
-        self.rollout_commit_evidence_inner(query, PinMatch::Ancestry)
+        self.rollout_commit_evidence_inner(query, PinMatch::Ancestry, None)
+    }
+
+    pub(super) fn rollout_component_delivery(
+        &self,
+        query: &RolloutPinQuery,
+        component: Uuid,
+        carries: bool,
+    ) -> io::Result<RolloutPinPage> {
+        self.rollout_commit_evidence_inner(
+            query,
+            if carries {
+                PinMatch::Carries
+            } else {
+                PinMatch::Ancestry
+            },
+            Some(component),
+        )
     }
 
     fn rollout_commit_evidence_inner(
         &self,
         query: &RolloutPinQuery,
         mode: PinMatch,
+        component: Option<Uuid>,
     ) -> io::Result<RolloutPinPage> {
         let contains = mode != PinMatch::Exact;
         if query.repository.is_nil() {
@@ -229,11 +248,7 @@ impl Project {
         let mut graph = PinAncestry::new(&local);
         let mut graph_budget = 1_000_000usize;
         let traced = if mode == PinMatch::Carries {
-            let component = local
-                .iter()
-                .find(|(_, (bound, _))| *bound == query.repository)
-                .map(|(component, _)| *component)
-                .ok_or_else(|| invalid("native repository is not bound in this Project"))?;
+            let component = bound_component(&local, component, query.repository)?;
             Some(crate::snapshots::bound_repository(
                 &local,
                 component,
@@ -277,11 +292,10 @@ impl Project {
                         ));
                     }
                     let mut components = Vec::new();
-                    for pin in snapshot
-                        .pins
-                        .into_iter()
-                        .filter(|pin| pin.repository == query.repository)
-                    {
+                    for pin in snapshot.pins.into_iter().filter(|pin| {
+                        pin.repository == query.repository
+                            && component.is_none_or(|c| c == pin.component)
+                    }) {
                         let selected = if let Some(tracer) = tracer.as_mut() {
                             tracer.verify_pin(pin.commit, pin.tree)?;
                             matches!(

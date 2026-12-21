@@ -31,6 +31,25 @@ pub(super) fn component_pin(
         .copied()
 }
 
+/// Repository-wide queries can start from any recorded binding. A
+/// component-scoped query must use precisely that historical owner.
+pub(super) fn bound_component(
+    bindings: &BTreeMap<Uuid, (Uuid, PathBuf)>,
+    component: Option<Uuid>,
+    repository: Uuid,
+) -> io::Result<Uuid> {
+    bindings
+        .iter()
+        .find(|(id, (bound, _))| *bound == repository && component.is_none_or(|c| c == **id))
+        .map(|(id, _)| *id)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "native repository is not bound to the requested Project owner",
+            )
+        })
+}
+
 type Owner = (Uuid, Uuid);
 type Bindings = BTreeMap<Uuid, (Uuid, PathBuf)>;
 type Proofs = BTreeMap<ObjectId, Proof>;
@@ -65,20 +84,12 @@ impl<'a> PinAncestry<'a> {
 
     pub(super) fn verify_bound_targets(
         &mut self,
+        component: Option<Uuid>,
         repository: Uuid,
         target: ObjectId,
         fix: Option<ObjectId>,
     ) -> io::Result<()> {
-        let (&component, _) = self
-            .bindings
-            .iter()
-            .find(|(_, (bound, _))| *bound == repository)
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::NotFound,
-                    "native repository is not bound in this Project",
-                )
-            })?;
+        let component = bound_component(self.bindings, component, repository)?;
         let repo = match self.repos.entry((component, repository)) {
             Entry::Occupied(repo) => repo.into_mut(),
             Entry::Vacant(repo) => {

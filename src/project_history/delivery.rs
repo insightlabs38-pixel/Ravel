@@ -100,19 +100,18 @@ impl Project {
             rows: published_refs,
             evidence,
         } = self.delivery_refs(q)?;
-        let mut pending = self.change_set_exposure(ChangeSetExposureQuery {
-            repository: owner.repository,
-            target: q.commit,
-            fix: None,
-            before: q.pending_before,
-            scan: q.scan,
-            limit: q.limit,
-            equivalent: q.carries,
-        })?;
-        pending.matches.retain_mut(|row| {
-            row.pins.retain(|pin| pin.component == owner.component);
-            !row.pins.is_empty()
-        });
+        let pending = self.change_set_exposure_for_component(
+            ChangeSetExposureQuery {
+                repository: owner.repository,
+                target: q.commit,
+                fix: None,
+                before: q.pending_before,
+                scan: q.scan,
+                limit: q.limit,
+                equivalent: q.carries,
+            },
+            Some(owner.component),
+        )?;
         let rollout_query = RolloutPinQuery {
             repository: owner.repository,
             commit: q.commit,
@@ -121,16 +120,8 @@ impl Project {
             limit: q.limit,
             retained: q.retained,
         };
-        let mut rollouts = if q.carries {
-            self.rollout_carries_change_evidence(&rollout_query)?
-        } else {
-            self.rollout_contains_commit_evidence(&rollout_query)?
-        };
-        rollouts.matches.retain_mut(|row| {
-            row.components
-                .retain(|component| *component == owner.component);
-            !row.components.is_empty()
-        });
+        let rollouts =
+            self.rollout_component_delivery(&rollout_query, owner.component, q.carries)?;
         let observed_rollouts = self.delivery_observations(&rollouts.matches)?;
         Ok(DeliveryReport {
             project: self.info().id,
@@ -159,7 +150,7 @@ impl Project {
             let owner = component_pin(&head, catalog.manifest(head.manifest)?, q.component)
                 .ok_or_else(|| invalid("delivery anchor does not pin the requested component"))?;
             let mut graph = PinAncestry::new(&local);
-            graph.verify_bound_targets(owner.repository, q.commit, None)?;
+            graph.verify_bound_targets(Some(owner.component), owner.repository, q.commit, None)?;
             let native = q
                 .carries
                 .then(|| bound_repository(&local, owner.component, owner.repository))

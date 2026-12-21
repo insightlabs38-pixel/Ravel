@@ -1,5 +1,8 @@
 //! Exact ancestry in draft selections and prepared Project Change Sets.
-use super::{invalid, native_pins::PinAncestry};
+use super::{
+    invalid,
+    native_pins::{PinAncestry, bound_component},
+};
 use crate::{
     change_sets::{self, ChangeSet, SetPhase},
     change_trace::{ChangeTracer, DEFAULT_TRACE_BUDGET, Presence, State},
@@ -69,6 +72,14 @@ impl Project {
         &self,
         q: ChangeSetExposureQuery,
     ) -> io::Result<ChangeSetExposurePage> {
+        self.change_set_exposure_for_component(q, None)
+    }
+
+    pub(super) fn change_set_exposure_for_component(
+        &self,
+        q: ChangeSetExposureQuery,
+        component: Option<Uuid>,
+    ) -> io::Result<ChangeSetExposurePage> {
         if q.repository.is_nil()
             || !(1..=4096).contains(&q.scan)
             || !(1..=q.scan).contains(&q.limit)
@@ -125,14 +136,10 @@ impl Project {
         };
         let local = bindings(&tx)?;
         let mut graph = PinAncestry::new(&local);
-        graph.verify_bound_targets(q.repository, q.target, q.fix)?;
+        graph.verify_bound_targets(component, q.repository, q.target, q.fix)?;
         let mut budget = 1_000_000usize;
         let traced = if q.equivalent {
-            let component = local
-                .iter()
-                .find(|(_, (bound, _))| *bound == q.repository)
-                .map(|(component, _)| *component)
-                .ok_or_else(|| invalid("native repository is not bound in this Project"))?;
+            let component = bound_component(&local, component, q.repository)?;
             Some(crate::snapshots::bound_repository(
                 &local,
                 component,
@@ -184,10 +191,10 @@ impl Project {
                 (None, draft_pins(&tx, project, &set)?)
             };
             let mut exposed = Vec::new();
-            for effective in pins
-                .into_iter()
-                .filter(|candidate| candidate.pin.repository == q.repository)
-            {
+            for effective in pins.into_iter().filter(|candidate| {
+                candidate.pin.repository == q.repository
+                    && component.is_none_or(|c| c == candidate.pin.component)
+            }) {
                 let pin = effective.pin;
                 let (verified, relevant, work) = graph.contains_commit(
                     pin.component,

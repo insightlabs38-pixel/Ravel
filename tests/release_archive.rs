@@ -1860,3 +1860,170 @@ fn spooled_project_policy_can_promote_and_recover_an_artifact_above_512_mib() {
     .unwrap();
     assert!(!restored.join(".ravel-project/runtime").exists());
 }
+
+#[test]
+fn project_delivery_pages_by_stable_component_before_counting_matches() {
+    use ravel::{
+        change_sets::ChangeSelection,
+        changes::RevisionCapture,
+        project_history::{DeliveryQuery, RolloutPinQuery},
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let owner = temp.path().join("source");
+    fs::create_dir(&owner).unwrap();
+    let repo = Repository::initialize(&owner).unwrap();
+    let main = "main".parse().unwrap();
+    fs::write(owner.join("file"), b"original\n").unwrap();
+    fs::write(
+        owner.join("pipeline.toml"),
+        b"schema=1\nname='delivery'\n[[tasks]]\nname='build'\nargv=['/bin/sh','-c','cat app/file > index.html']\noutputs=['index.html']\n",
+    )
+    .unwrap();
+    repo.stage_files(vec![
+        "file".parse().unwrap(),
+        "pipeline.toml".parse().unwrap(),
+    ])
+    .unwrap();
+    let commit = repo
+        .commit_staged(&main, identity(), b"original".to_vec())
+        .unwrap();
+    let change = repo
+        .create_change("proposal", "update file", &Revision::Current)
+        .unwrap();
+    fs::write(owner.join("file"), b"changed\n").unwrap();
+    let revision = repo
+        .revise_change(
+            "proposal",
+            RevisionCapture {
+                expected: change.current.id,
+                include: vec!["file".parse().unwrap()],
+                remove: vec![],
+                author: identity(),
+                message: "candidate".into(),
+            },
+        )
+        .unwrap();
+
+    let root = temp.path().join("project");
+    fs::create_dir(&root).unwrap();
+    let project = Project::initialize(&root, "delivery").unwrap();
+    let mount = || {
+        project
+            .add_component(
+                &repo,
+                ComponentSpec {
+                    name: "app".into(),
+                    mount: "app".into(),
+                    role: "source".into(),
+                    requires: vec![],
+                },
+            )
+            .unwrap()
+    };
+    let capture = |base| {
+        let pending = project
+            .prepare_snapshot(&main, base, &BTreeMap::new())
+            .unwrap();
+        SnapshotSelector::Id(project.resume_snapshot(pending.operation).unwrap().id)
+    };
+    let older = mount();
+    let old_snapshot = capture(None);
+    project.remove_component("app").unwrap();
+    let newer = mount();
+    assert_ne!(older.id, newer.id);
+    assert_eq!(older.repository, newer.repository);
+    let SnapshotSelector::Id(old_id) = old_snapshot else {
+        unreachable!()
+    };
+    let new_snapshot = capture(Some(old_id));
+    let selection = BTreeMap::from([(
+        "app".into(),
+        ChangeSelection {
+            change: "proposal".into(),
+            revision: Some(revision.id),
+        },
+    )]);
+    let old_set = project
+        .create_change_set("older", "previous component", &old_snapshot, &selection)
+        .unwrap();
+    let new_set = project
+        .create_change_set("newer", "replacement component", &new_snapshot, &selection)
+        .unwrap();
+    let store = RunStore::open(&root.join(".ravel-project"), true).unwrap();
+    let spec =
+        ReleaseSpec::parse("schema=1\nmigration='none'\n[[services]]\nname='app'\ntask='build'\n")
+            .unwrap();
+    project.rollout_init("preview", 27621).unwrap();
+    let promote = |snapshot: &SnapshotSelector, expected| {
+        let plan = project
+            .pipeline_plan(snapshot, "app", &"pipeline.toml".parse().unwrap())
+            .unwrap();
+        let run = store
+            .run_trusted_host(&plan, |into| {
+                project.materialize_snapshot(snapshot, into).map(|_| ())
+            })
+            .unwrap();
+        project
+            .rollout_promote("preview", expected, snapshot, run.id, &spec)
+            .unwrap()
+    };
+    let old_generation = promote(&old_snapshot, None);
+    let new_generation = promote(&new_snapshot, Some(old_generation.id));
+
+    // Newest Change Set wins repository-wide; it is not the old component.
+    // The scan budget counts examined rows, but the matching limit must not.
+    let request = |anchor: &SnapshotSelector, carries, scan| {
+        project
+            .delivery_evidence(&DeliveryQuery {
+                component: "app",
+                commit,
+                anchor,
+                references: std::slice::from_ref(&main),
+                carries,
+                retained: true,
+                pending_before: None,
+                rollout_after: None,
+                scan,
+                limit: 1,
+            })
+            .unwrap()
+    };
+    for carries in [false, true] {
+        let old = request(&old_snapshot, carries, 2);
+        assert_eq!(old.component, older.id);
+        assert_eq!(old.pending.scanned, 2);
+        assert_eq!(old.pending.matches[0].id, old_set.id);
+        assert_eq!(old.pending.matches[0].pins[0].component, older.id);
+        assert!(old.pending.next_before.is_none());
+        assert_eq!(old.published_refs[0].relation, "component_not_pinned");
+
+        let bounded = request(&old_snapshot, carries, 1);
+        assert_eq!(bounded.pending.scanned, 1);
+        assert!(bounded.pending.matches.is_empty());
+        assert_eq!(bounded.pending.next_before, Some(new_set.id));
+
+        // Rollout cursors traverse generation UUID order, not creation order.
+        // Ask for whichever component lies behind the competing first match.
+        let (later, generation, component) = if old_generation.id > new_generation.id {
+            (&old_snapshot, old_generation.id, older.id)
+        } else {
+            (&new_snapshot, new_generation.id, newer.id)
+        };
+        let delivered = request(later, carries, 2);
+        assert_eq!(delivered.rollouts.scanned, 2);
+        assert_eq!(delivered.rollouts.matches[0].generation.id, generation);
+        assert_eq!(delivered.rollouts.matches[0].components, [component]);
+        assert!(delivered.rollouts.next.is_none());
+    }
+    let repository = project
+        .rollout_pin_evidence(&RolloutPinQuery {
+            repository: repo.info().id,
+            commit,
+            after: None,
+            scan: 2,
+            limit: 2,
+            retained: true,
+        })
+        .unwrap();
+    assert_eq!(repository.matches.len(), 2);
+}
