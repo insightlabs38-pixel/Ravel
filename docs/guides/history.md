@@ -80,6 +80,16 @@ a committed JSON file. On an exact pending JSON conflict,
 intended array is an ordered sequence of uniquely keyed records, specify
 the JSON pointer and string key using `--array-pointer` and `--array-key`.
 Those options are not a general rule for reconciling arbitrary arrays.
+Ravel can reconcile independently anchored additions and removals in
+one array. An inserted sequence must still have its exact adjacent base
+anchors on the side that inserted it. Competing sequences at one gap,
+a new key placed in different gaps, or deleting an independently edited
+record still requires human resolution. An exact one-sided order is
+retained without guessing when the other side left that array intact. The
+[dependency-record holdout](../internal/development/planning/research/vcs/KEYED_MIXED_MEMBERSHIP_CARGO_RAVEL.json)
+merged two additions, two deletions, and two independent edits from
+Ravel's pinned Cargo dependency records. Both side orders returned the
+same result, and resolving the pending merge kept both exact parents.
 For a known pipeline definition, `merge --resolve-pipeline PATH` uses the
 typed pipeline merge instead of treating task declarations as unrelated
 text. Inspect the plan and run the merged pipeline before treating it as

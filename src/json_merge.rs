@@ -11,7 +11,7 @@ use crate::{
 use serde::Serialize;
 use serde_json::{Map, Value};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     io::{self, Write},
 };
 
@@ -100,10 +100,15 @@ impl JsonArrayRule {
     fn align<'value>(
         &self,
         [base, ours, theirs]: [&'value Value; 3],
-    ) -> io::Result<ArrayAlignment<'_, 'value>> {
+    ) -> io::Result<Option<ArrayAlignment<'_, 'value>>> {
         let base = self.checked_rows(base)?;
         let ours = self.checked_rows(ours)?;
         let theirs = self.checked_rows(theirs)?;
+        if base == ours || base == theirs || ours == theirs {
+            // All rows were schema-checked. Ordinary three-way equality
+            // will select the exact array without inferring an order.
+            return Ok(None);
+        }
         let disjoint;
         let order = if same_keys(&ours, &theirs) && extends_keys(&base, &ours) {
             &ours
@@ -114,11 +119,13 @@ impl JsonArrayRule {
         } else if let Some(ordered) = merge_disjoint_insertions(&base, &ours, &theirs) {
             disjoint = ordered;
             &disjoint
-        } else if let Some(rows) = align_base_subsets(&base, &ours, &theirs) {
-            return Ok(ArrayAlignment {
+        } else if let Some(rows) = align_base_subsets(&base, &ours, &theirs)
+            .or_else(|| align_mixed_membership(&base, &ours, &theirs))
+        {
+            return Ok(Some(ArrayAlignment {
                 pointer: &self.pointer,
                 rows,
-            });
+            }));
         } else {
             return Err(self
                 .invalid("membership or order changed ambiguously; use ordinary file resolution"));
@@ -147,10 +154,10 @@ impl JsonArrayRule {
         {
             return Err(self.invalid("validated row alignment lost a key"));
         }
-        Ok(ArrayAlignment {
+        Ok(Some(ArrayAlignment {
             pointer: &self.pointer,
             rows,
-        })
+        }))
     }
 }
 
@@ -244,6 +251,87 @@ fn align_base_subsets<'a>(
         })
         .collect();
     (ours.next().is_none() && theirs.next().is_none()).then_some(rows)
+}
+
+struct SideProjection<'rows, 'value> {
+    retained: Vec<Option<&'value Value>>,
+    insertions: BTreeMap<usize, &'rows [Row<'value>]>,
+}
+
+/// Return a side's membership in the original base order. An insertion
+/// must still have the exact adjacent base anchors (or a true array edge)
+/// in the side that made it. A missing anchor on that side could hide more
+/// than one intended gap, so it does not yield an inferred order.
+fn project_membership<'rows, 'value>(
+    positions: &BTreeMap<&str, usize>,
+    side: &'rows [Row<'value>],
+) -> Option<SideProjection<'rows, 'value>> {
+    let mut retained = vec![None; positions.len()];
+    let mut insertions = BTreeMap::new();
+    let mut next = 0;
+    let mut start = 0;
+    for (offset, &(key, value)) in side.iter().enumerate() {
+        let Some(&position) = positions.get(key) else {
+            continue;
+        };
+        if position < next {
+            return None;
+        }
+        if start < offset {
+            if next != position {
+                return None;
+            }
+            insertions.insert(position, &side[start..offset]);
+        }
+        retained[position] = Some(value);
+        next = position + 1;
+        start = offset + 1;
+    }
+    if start < side.len() {
+        if next != retained.len() {
+            return None;
+        }
+        insertions.insert(next, &side[start..]);
+    }
+    Some(SideProjection {
+        retained,
+        insertions,
+    })
+}
+
+fn align_mixed_membership<'value>(
+    base: &[Row<'value>],
+    ours: &[Row<'value>],
+    theirs: &[Row<'value>],
+) -> Option<Vec<[Option<&'value Value>; 3]>> {
+    let positions: BTreeMap<_, _> = base.iter().enumerate().map(|(n, row)| (row.0, n)).collect();
+    let ours = project_membership(&positions, ours)?;
+    let theirs = project_membership(&positions, theirs)?;
+    let mut used = BTreeSet::new();
+    let mut merged = Vec::with_capacity(base.len());
+    for (gap, anchor) in base
+        .iter()
+        .map(Some)
+        .chain(std::iter::once(None))
+        .enumerate()
+    {
+        let left = ours.insertions.get(&gap).copied().unwrap_or_default();
+        let right = theirs.insertions.get(&gap).copied().unwrap_or_default();
+        if !left.is_empty() && !right.is_empty() && !same_keys(left, right) {
+            return None;
+        }
+        for index in 0..left.len().max(right.len()) {
+            let (a, b) = (left.get(index), right.get(index));
+            if !used.insert(a.or(b)?.0) {
+                return None;
+            }
+            merged.push([None, a.map(|row| row.1), b.map(|row| row.1)]);
+        }
+        if let Some(anchor) = anchor {
+            merged.push([Some(anchor.1), ours.retained[gap], theirs.retained[gap]]);
+        }
+    }
+    Some(merged)
 }
 
 struct ArrayAlignment<'rule, 'value> {
@@ -390,7 +478,10 @@ impl Repository {
         } else {
             ours_mode
         };
-        let alignment = rule.map(|rule| rule.align([&a, &b, &c])).transpose()?;
+        let alignment = rule
+            .map(|rule| rule.align([&a, &b, &c]))
+            .transpose()?
+            .flatten();
         let mut conflicts = Vec::new();
         let value = merge(
             Some(&a),
@@ -536,4 +627,58 @@ fn merge(
         theirs: side(theirs),
     });
     Ok(None)
+}
+
+#[cfg(test)]
+mod membership_geometry_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn document(names: &[&str]) -> Value {
+        json!({"rows": names.iter().map(|name| json!({"identity":name})).collect::<Vec<_>>()})
+    }
+
+    fn plan(
+        base: &Value,
+        left: &Value,
+        right: &Value,
+    ) -> io::Result<(Option<Value>, Vec<JsonConflict>)> {
+        let rule = JsonArrayRule::new("/rows", "identity")?;
+        let alignment = rule.align([base, left, right])?;
+        let mut conflicts = Vec::new();
+        let value = merge(
+            Some(base),
+            Some(left),
+            Some(right),
+            "",
+            &mut conflicts,
+            alignment.as_ref(),
+        )?;
+        Ok((value, conflicts))
+    }
+
+    #[test]
+    fn original_adjacent_anchors_allow_mixed_edits_without_guessing_at_gaps() {
+        let base = document(&["a", "b", "c", "d", "e"]);
+        let left = document(&["a", "x", "b", "c", "e"]);
+        let right = document(&["a", "b", "d", "y", "e"]);
+        for (ours, theirs) in [(&left, &right), (&right, &left)] {
+            let (merged, conflicts) = plan(&base, ours, theirs).unwrap();
+            assert!(conflicts.is_empty());
+            assert_eq!(merged, Some(document(&["a", "x", "b", "y", "e"])));
+        }
+        for ambiguous in [
+            // There were originally two possible gaps around the omitted c.
+            document(&["a", "b", "unknown-gap", "d", "e"]),
+            // The same new identity would have to appear at two boundaries.
+            document(&["a", "b", "d", "x", "e"]),
+            // Both sides add different orders inside one original gap.
+            document(&["a", "z", "b", "d", "e"]),
+            // Neither side has identical array content to the original.
+            document(&["b", "a", "d", "e"]),
+        ] {
+            assert!(plan(&base, &left, &ambiguous).is_err(), "{ambiguous}");
+            assert!(plan(&base, &ambiguous, &left).is_err(), "{ambiguous}");
+        }
+    }
 }

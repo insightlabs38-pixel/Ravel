@@ -577,10 +577,44 @@ fn ordered_keyed_json_rows_resolve_disjoint_fields_without_hiding_conflicts() {
         .plan_json_merge_keyed(&a, &omit, &other_omission, &path, Some(&rule))
         .unwrap();
     assert_eq!(both.merged.unwrap().pointer(rows), Some(&json!([])));
-    assert!(
-        repo.plan_json_merge_keyed(&a, &omit, &added, &path, Some(&rule))
-            .is_err()
-    );
+    // An exact insertion remains ordered if the other side removes an
+    // anchor. A concurrent edit to the removed row is still a conflict.
+    let conflict = repo
+        .plan_json_merge_keyed(&a, &omit, &added, &path, Some(&rule))
+        .unwrap();
+    assert!(conflict.merged.is_none());
+    assert_eq!(conflict.conflicts[0].pointer, "/route~1sets/~0prod/2");
+    assert_eq!(conflict.conflicts[0].reason, "delete_modify");
+
+    let mut safe = ours_value.clone();
+    add_row(&mut safe, 1);
+    let insertion = Revision::Commit(make(&safe, vec![base]));
+    drop_row(&mut safe, 2);
+    for (left, right) in [(&omit, &insertion), (&insertion, &omit)] {
+        let plan = repo
+            .plan_json_merge_keyed(&a, left, right, &path, Some(&rule))
+            .unwrap();
+        assert_eq!(plan.merged.as_ref(), Some(&safe));
+    }
+
+    // A one-sided exact array reorder remains one-sided even when the
+    // other owner changes a different property in the committed file.
+    let mut reorder = base_value.clone();
+    reorder
+        .pointer_mut(rows)
+        .unwrap()
+        .as_array_mut()
+        .unwrap()
+        .reverse();
+    let exact_reorder = Revision::Commit(make(&reorder, vec![base]));
+    let mut unrelated = base_value.clone();
+    unrelated["outside"] = json!("other independent change");
+    let other_field = Revision::Commit(make(&unrelated, vec![base]));
+    reorder["outside"] = unrelated["outside"].clone();
+    let preserved = repo
+        .plan_json_merge_keyed(&a, &exact_reorder, &other_field, &path, Some(&rule))
+        .unwrap();
+    assert_eq!(preserved.merged, Some(reorder));
 
     for invalid in ["route/sets", "/route~4sets", "/route~", "/route\n"] {
         assert!(JsonArrayRule::new(invalid, "name").is_err());
