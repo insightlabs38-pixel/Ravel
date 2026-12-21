@@ -115,6 +115,7 @@ impl RepositoryResumePin {
 pub(super) enum ImmutableOutputKind {
     Artifact,
     Release,
+    PinBackup,
 }
 
 #[derive(Deserialize, Eq, PartialEq, Serialize)]

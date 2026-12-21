@@ -775,6 +775,20 @@ struct S3PinBackupFetchArgs {
     into: PathBuf,
     #[command(flatten)]
     admission: S3PinBackupAdmission,
+    /// Retain checked parts in a private cache bound to this exact backup.
+    #[arg(long)]
+    resume_dir: Option<PathBuf>,
+    /// Limit retained encoded part bytes, independently of archive budgets.
+    #[arg(long, requires = "resume_dir")]
+    resume_byte_budget: Option<u64>,
+}
+
+#[cfg(feature = "s3")]
+#[derive(clap::Args)]
+struct S3PinBackupInspectArgs {
+    id: ObjectId,
+    #[command(flatten)]
+    admission: S3PinBackupAdmission,
 }
 
 #[cfg(feature = "s3")]
@@ -792,6 +806,8 @@ enum S3Command {
     PinBackupPush(S3PinBackupPushArgs),
     /// Recover an exact portable artifact backup into a new directory.
     PinBackupFetch(S3PinBackupFetchArgs),
+    /// Inspect one exact backup manifest and budget requirements without requesting any parts.
+    PinBackupInspect(S3PinBackupInspectArgs),
     /// Publish an immutable verified static release archive.
     ReleasePush {
         archive: PathBuf,
@@ -1187,6 +1203,11 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
             resume_byte_budget,
             ..
         })
+        | S3Command::PinBackupFetch(S3PinBackupFetchArgs {
+            resume_dir,
+            resume_byte_budget,
+            ..
+        })
         | S3Command::ReleaseFetch {
             resume_dir,
             resume_byte_budget,
@@ -1313,9 +1334,22 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
             )?})
         }
         S3Command::PinBackupFetch(args) => {
-            json!({"schema":1,"artifact_pin_backup":remote.fetch_pin_backup(
-                args.id, &args.into, args.admission.artifact_budget,
+            let (archive, resume) = remote.fetch_pin_backup_resuming(
+                args.id,
+                &args.into,
+                args.admission.artifact_budget,
                 args.admission.transfer_byte_budget,
+                resume_dir,
+            )?;
+            if let Some(stats) = resume {
+                json!({"schema":1,"artifact_pin_backup":archive,"resume":stats})
+            } else {
+                json!({"schema":1,"artifact_pin_backup":archive})
+            }
+        }
+        S3Command::PinBackupInspect(args) => {
+            json!({"schema":1,"pin_backup_admission":remote.inspect_pin_backup(
+                args.id, args.admission.artifact_budget, args.admission.transfer_byte_budget,
             )?})
         }
         S3Command::ReleasePush {

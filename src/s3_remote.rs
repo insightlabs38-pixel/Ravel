@@ -33,7 +33,7 @@ mod provider_probe;
 pub use project_bank::ProjectFetchOptions;
 pub use provider_probe::ConditionalWriteProbe;
 mod pin_backup;
-pub use pin_backup::PinBackupTransfer;
+pub use pin_backup::{PinBackupAdmission, PinBackupTransfer};
 mod ref_page;
 pub use ref_page::S3RefPage;
 mod repository_ranges;

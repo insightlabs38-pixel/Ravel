@@ -391,13 +391,12 @@ pub(crate) struct PinBackupWire {
     pub pack: ObjectId,
 }
 
-/// Admit a sealed manifest without assuming any remote part exists.
+/// Inspect the pinned manifest without making a claim about any payload.
 #[cfg(feature = "s3")]
-pub(crate) fn admit_pin_backup_wire(
+pub(crate) fn inspect_pin_backup_wire(
     manifest: &str,
     expected: ObjectId,
-    budget: Option<u64>,
-) -> io::Result<()> {
+) -> io::Result<PinBackupReceipt> {
     if manifest.len() as u64 > MAX_METADATA_BYTES {
         return Err(invalid(
             "artifact pin backup metadata exceeds its wire budget",
@@ -405,8 +404,11 @@ pub(crate) fn admit_pin_backup_wire(
     }
     let wire = manifest.as_bytes();
     require_backup_id(wire, Some(expected))?;
-    decode_manifest(wire)?.inventory(budget.unwrap_or(DEFAULT_ARTIFACT_BYTES))?;
-    Ok(())
+    let manifest = decode_manifest(wire)?;
+    let ids = manifest.inventory(u64::MAX)?;
+    let mut observation = manifest.receipt(wire, &ids);
+    observation.verified = false;
+    Ok(observation)
 }
 
 #[cfg(feature = "s3")]
@@ -697,6 +699,80 @@ mod provider_tests {
     use crate::s3_remote::{S3Config, S3Remote};
     use std::io::Read;
 
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "child of the isolated RustFS interruption case"]
+    fn resume_cut_child() {
+        let Some(arguments) = std::env::var_os("RAVEL_TEST_EXACT_PIN_BACKUP_RESUME") else {
+            return;
+        };
+        let fields: serde_json::Value =
+            serde_json::from_str(&arguments.into_string().unwrap()).unwrap();
+        let field = |key: &str| fields[key].as_str().unwrap();
+        let config = S3Config {
+            endpoint: field("endpoint"),
+            bucket: field("bucket"),
+            region: "us-east-1",
+            prefix: field("prefix"),
+        };
+        S3Remote::open(&config)
+            .unwrap()
+            .fetch_pin_backup_resuming(
+                field("backup").parse().unwrap(),
+                Path::new(field("into")),
+                None,
+                None,
+                Some(Path::new(field("resume"))),
+            )
+            .unwrap();
+        panic!("missing native interruption cut");
+    }
+
+    #[cfg(unix)]
+    fn exercise_resume(config: &S3Config<'_>, expected: ObjectId, wire: u64, scratch: &Path) {
+        for (cut, exit, reused) in [("part", 97, 1), ("publication", 81, 2)] {
+            let progress = scratch.join(format!("{cut}-resume"));
+            let target = scratch.join(format!("{cut}-receiver"));
+            let child_args = serde_json::json!({
+                "endpoint":config.endpoint,"bucket":config.bucket,"prefix":config.prefix,
+                "backup":expected.to_string(),"into":target,"resume":progress
+            });
+            // Each child only uses the test's private fixture and fresh target.
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "artifacts::pin_archive::provider_tests::resume_cut_child",
+                ])
+                .env("RAVEL_TEST_EXACT_PIN_BACKUP_RESUME", child_args.to_string());
+            if cut == "part" {
+                child.env("RAVEL_TEST_RESUME_PART_SCRATCH", "linked");
+            } else {
+                child.env("RAVEL_TEST_BUNDLE_CUT", "before-directory");
+            }
+            assert_eq!(child.output().unwrap().status.code(), Some(exit));
+            assert!(!target.exists(), "{cut} exposed a partial output");
+            let read_only = cut == "publication";
+            let remote = S3Remote::open(config)
+                .unwrap()
+                .with_read_only_resume(read_only);
+            let (receipt, stats) = remote
+                .fetch_pin_backup_resuming(expected, &target, None, Some(wire), Some(&progress))
+                .unwrap();
+            let stats = stats.unwrap();
+            assert_eq!(receipt.backup, expected.to_string());
+            assert_eq!(
+                (stats.reused_parts, stats.fetched_parts),
+                (reused, 2 - reused)
+            );
+            println!(
+                "Resumed {cut} cut: {} checked parts reused, {} fetched, read-only {read_only}",
+                stats.reused_parts, stats.fetched_parts
+            );
+        }
+    }
+
     #[test]
     #[ignore = "requires the isolated loopback RustFS fixture"]
     fn exact_pin_pack_roundtrip_against_real_rustfs() {
@@ -708,13 +784,13 @@ mod provider_tests {
         );
         let bucket = std::env::var("RAVEL_S3_TEST_BUCKET").unwrap();
         let prefix = format!("ravel-pin-backup/{}", Uuid::new_v4());
-        let remote = S3Remote::initialize(&S3Config {
+        let config = S3Config {
             endpoint: &endpoint,
             bucket: &bucket,
             region: "us-east-1",
             prefix: &prefix,
-        })
-        .unwrap();
+        };
+        let remote = S3Remote::initialize(&config).unwrap();
         let scratch = tempfile::tempdir().unwrap();
         let tmp = scratch.path();
         let metadata = tmp.join(".ravel-project");
@@ -784,6 +860,28 @@ mod provider_tests {
             .unwrap();
         assert!(fresh.descriptor_new);
         assert_eq!(fresh.distinct_parts, 2);
+        let inspection = remote
+            .inspect_pin_backup(expected, Some(size as u64 - 1), Some(wire - 1))
+            .unwrap();
+        assert_eq!(inspection.encoded_transfer_bytes, wire);
+        assert_eq!(inspection.manifest.logical_payload_bytes, size as u64);
+        assert!(
+            !inspection.manifest.verified && !inspection.artifact_fits && !inspection.transfer_fits
+        );
+        assert_eq!(
+            (
+                inspection.distinct_parts,
+                inspection.part_requests_without_resume
+            ),
+            (2, 2)
+        );
+        let never = tmp.join("budget-refused-cache");
+        assert!(
+            remote
+                .fetch_pin_backup_resuming(expected, &target, None, Some(wire - 1), Some(&never))
+                .is_err()
+        );
+        assert!(!never.exists());
         let reused = remote
             .push_pin_backup(&archive, expected, None, Some(wire))
             .unwrap();
@@ -818,6 +916,42 @@ mod provider_tests {
         assert_eq!(received.read(&mut chunk[..1]).unwrap(), 0);
         assert!(!metadata.exists());
         assert!(!archive.exists());
+        #[cfg(unix)]
+        exercise_resume(&config, expected, wire, tmp);
+        #[cfg(windows)]
+        {
+            // Model a transferred read-only seed on Windows without enabling
+            // Unix-only writable retention. The restored pack and each part
+            // must still match the pinned remote descriptor.
+            let source = fs::read(target.join(PAYLOAD)).unwrap();
+            let seed = tmp.join("portable-seed");
+            fs::create_dir(&seed).unwrap();
+            fs::write(
+                seed.join("immutable-output-resume.json"),
+                serde_json::to_vec(&serde_json::json!({
+                    "schema":1,"remote":remote.id(),"kind":"pin_backup","content":expected.to_string()
+                })).unwrap(),
+            ).unwrap();
+            for chunk in source.chunks(8 << 20) {
+                fs::write(
+                    seed.join(format!("part-{}", crate::object::blob_id(chunk))),
+                    chunk,
+                )
+                .unwrap();
+            }
+            let read_only = S3Remote::open(&config).unwrap().with_read_only_resume(true);
+            let replay = tmp.join("read-only-receiver");
+            let (proof, stats) = read_only
+                .fetch_pin_backup_resuming(expected, &replay, None, Some(wire), Some(&seed))
+                .unwrap();
+            let stats = stats.unwrap();
+            assert_eq!(proof.backup, expected.to_string());
+            assert_eq!((stats.reused_parts, stats.fetched_parts), (2, 0));
+            assert_eq!(fs::read(replay.join(PAYLOAD)).unwrap(), source);
+            assert_eq!(fs::read_dir(&seed).unwrap().count(), 3);
+            assert!(!seed.join("resume.lock").exists());
+            println!("Read-only portable seed reused both verified parts without a writer.");
+        }
         println!(
             "RustFS recovered {size} logical bytes, {wire} wire bytes, two parts and two names; no Runtime or local source archive"
         );

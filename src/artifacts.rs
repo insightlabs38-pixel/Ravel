@@ -21,7 +21,7 @@ pub(crate) use census::CensusObservation;
 pub use census::{ArtifactCensus, ArtifactCensusIssue, ArtifactFootprint, ArtifactRoleCensus};
 #[cfg(feature = "s3")]
 pub(crate) use pin_archive::{
-    PIN_BACKUP_MANIFEST, PIN_BACKUP_PAYLOAD, admit_pin_backup_wire,
+    PIN_BACKUP_MANIFEST, PIN_BACKUP_PAYLOAD, inspect_pin_backup_wire,
     open_verified_pin_backup_transport,
 };
 pub use pin_archive::{

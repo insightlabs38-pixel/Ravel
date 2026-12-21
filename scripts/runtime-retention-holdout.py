@@ -61,6 +61,12 @@ def remote_roundtrip(root, scope, archive, receipt, artifact, image):
         assert fresh["descriptor_new"] and fresh["uploaded_bytes"] > 0, fresh
     else:
         assert not fresh["descriptor_new"] and fresh["uploaded_bytes"] == 0, fresh
+    admission = cli(root, *command, "pin-backup-inspect", expected,
+                    "--artifact-budget", str(logical - 1),
+                    "--transfer-byte-budget", str(wire_size - 1))["pin_backup_admission"]
+    assert admission["manifest"]["backup"] == expected and not admission["manifest"]["verified"]
+    assert not admission["artifact_fits"] and not admission["transfer_fits"]
+    assert admission["encoded_transfer_bytes"] == wire_size
     sender = root / f"pin-backup-sender-offline-{scope}"
     archive.rename(sender)
     assert not archive.exists()
@@ -71,9 +77,23 @@ def remote_roundtrip(root, scope, archive, receipt, artifact, image):
     assert "encoded transfer byte budget" in cli(
         root, *fetch, "--transfer-byte-budget", str(wire_size - 1), reject=True)
     assert not target.exists()
-    assert cli(root, *fetch, "--artifact-budget", str(logical),
-               "--transfer-byte-budget", str(wire_size))["artifact_pin_backup"] == receipt
+    seed = root / f"transport-seed-{scope}"
+    seed_args = ("--resume-dir", seed, "--resume-byte-budget", str(payload_size)) if os.name == "posix" else ()
+    done = cli(root, *fetch, "--artifact-budget", str(logical),
+               "--transfer-byte-budget", str(wire_size), *seed_args)
+    assert done["artifact_pin_backup"] == receipt
     cli(root, *fetch, reject=True)
+    replay = None
+    if seed_args:
+        assert done["resume"]["fetched_bytes"] == payload_size
+        before = {x.name: x.stat().st_mtime_ns for x in seed.iterdir()}
+        replay_result = cli(root, *command, "pin-backup-fetch", expected,
+                            "--into", root / f"verified-replay-{scope}", "--resume-read-only",
+                            *seed_args)
+        assert replay_result["artifact_pin_backup"] == receipt
+        replay = replay_result["resume"]
+        assert replay["fetched_bytes"] == 0 and replay["reused_bytes"] == payload_size
+        assert before == {x.name: x.stat().st_mtime_ns for x in seed.iterdir()}
     for name in ("pins.json", "payload.pack"):
         with (sender / name).open("rb") as source, (target / name).open("rb") as received:
             assert hashlib.file_digest(source, "sha256").digest() == hashlib.file_digest(received, "sha256").digest()
@@ -88,7 +108,8 @@ def remote_roundtrip(root, scope, archive, receipt, artifact, image):
     return {"encoded_bytes": wire_size, "native_pack_bytes": payload_size,
             "distinct_parts": fresh["distinct_parts"], "uploaded_body_bytes": fresh["uploaded_bytes"],
             "new_descriptor": fresh["descriptor_new"], "recovered_byte_exact": True,
-            "sender_archive_and_runtime_offline": True, "separate_exact_budgets": True}
+            "sender_archive_and_runtime_offline": True, "separate_exact_budgets": True,
+            "descriptor_inspected_without_payload": True, "read_only_replay": replay}
 
 
 with tempfile.TemporaryDirectory(prefix="ravel-retention-", dir=scratch) as tmp:

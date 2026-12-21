@@ -950,6 +950,7 @@ or `project rollout backup-artifacts`. At an initialized S3 prefix:
 
 ```sh
 ravel remote s3 ... pin-backup-push BACKUP_DIR --expect BACKUP_ID
+ravel remote s3 ... pin-backup-inspect BACKUP_ID
 ravel remote s3 ... pin-backup-fetch BACKUP_ID --into NEW_DIR
 ravel pipeline recover-artifact-pin NEW_DIR --pin NAME \
   --expect-backup BACKUP_ID --expect-artifact ARTIFACT_ID --into RECOVERED
@@ -972,3 +973,21 @@ A second Runtime's identical archive uploaded no new body bytes. Garage
 2.6.0 refused initialization because the conditional-write prerequisite
 did not hold in that fixture; the existing explicit read-only mirror lane
 is separate.
+
+
+Inspect reads only the pinned descriptor and reports declared part counts,
+logical bytes, encoded bytes and how they compare to both budgets. It
+does not verify or retrieve the pack. With fetch, an explicit
+`--resume-dir PRIVATE_DIR` can save verified parts on Unix. The stage
+binds the exact remote and backup ID and is separate from the destination.
+`--resume-byte-budget` limits retained parts, not logical or encoded
+admission. `--resume-read-only` reuses a matching existing seed without
+creating a writer lease; missing parts are verified from the provider.
+A resumed transfer still checks the complete pack before publication.
+
+The [resumption holdout](../../research/exchange/S3_PORTABLE_PIN_RESUME.jsonl)
+cut a process after linking its first verified part, then recovered with
+one reuse and one GET. A second cut just before publication recovered
+with two cached parts and no GETs. The real executable and QOI replay
+used all five verified parts without fetching payload bytes or modifying
+the read-only seed.
