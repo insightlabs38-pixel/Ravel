@@ -417,6 +417,61 @@ def final_run_pair(repo, revision):
     return milestone, release, unsuccessful
 
 
+# A successful rerun replaces the run-level conclusion in the listing.
+# Retrieve immutable earlier attempts only after the final pair has passed.
+FINAL_FAILURES = {"failure", "cancelled", "timed_out", "action_required",
+                  "startup_failure", "stale", "skipped", "neutral"}
+
+
+def tracked_attempts(repo, revision, runs):
+    failures, unavailable = [], []
+    for row in sorted(runs, key=lambda entry: entry["id"]):
+        run = row["id"]
+        latest = row.get("run_attempt", 1)
+        for attempt in range(1, latest + 1):
+            base = f"repos/{repo}/actions/runs/{run}/attempts/{attempt}"
+            link = f"https://github.com/{repo}/actions/runs/{run}/attempts/{attempt}"
+            if attempt == latest:
+                status, result = row["status"], row["conclusion"]
+            else:
+                try:
+                    detail = json.loads(command("gh", "api", base))
+                except (subprocess.SubprocessError, ValueError):
+                    unavailable.append(link)
+                    continue
+                if (detail.get("id"), detail.get("run_attempt"), detail.get("head_sha")) != (
+                    run, attempt, revision
+                ):
+                    unavailable.append(link)
+                    continue
+                status, result = detail.get("status"), detail.get("conclusion")
+            if status != "completed":
+                unavailable.append(link)
+                continue
+            if result == "success":
+                continue
+            if result not in FINAL_FAILURES:
+                unavailable.append(link)
+                continue
+            lanes = []
+            try:
+                job_list = json.loads(command("gh", "api", base + "/jobs?per_page=100"))
+                jobs = job_list["jobs"]
+                if job_list["total_count"] != len(jobs):
+                    unavailable.append(link)
+                for job in jobs:
+                    if (job.get("run_id") == run and job.get("run_attempt", attempt) == attempt
+                            and job.get("head_sha") == revision
+                            and job.get("status") == "completed"
+                            and job.get("conclusion") in FINAL_FAILURES - {"skipped", "neutral"}):
+                        name = job["name"].translate({10: 32, 13: 32, 96: 32}).strip()
+                        lanes.append((name, job["conclusion"]))
+            except (subprocess.SubprocessError, ValueError, KeyError):
+                unavailable.append(link)
+            failures.append((run, attempt, result, link, lanes))
+    return failures, unavailable
+
+
 def published_fixture(repo, version, revision):
     tag = json.loads(command("gh", "api", f"repos/{repo}/git/ref/tags/{version}"))
     require(tag["object"]["sha"] == revision and tag["object"]["type"] == "commit",
@@ -494,12 +549,18 @@ def record_final_qualification():
     for name, info in manifest["profiles"].items():
         lines.append(f"| `{name}` | `{info['target']}` | {info['profile']} |")
     lines.append("")
-    if rejected:
+    attempts, unavailable = tracked_attempts(repo, revision, [milestone, packaging, *rejected])
+    if attempts:
         lines.append("Earlier unsuccessful attempts of this exact source remain available:")
-        lines.extend(f"- [Run {row['id']}](https://github.com/{repo}/actions/runs/{row['id']}): {row['conclusion']}."
-                     for row in rejected)
-    else:
+        for run, attempt, outcome, link, lanes in attempts:
+            labels = ", ".join(f"`{name}` ({status})" for name, status in lanes)
+            suffix = f"; affected lanes: {labels}." if labels else "."
+            lines.append(f"- [Run {run}, attempt {attempt}]({link}): {outcome}{suffix}")
+    elif not unavailable:
         lines.append("No unsuccessful final milestone or package workflow attempts were recorded at publication.")
+    if unavailable:
+        lines.append("GitHub did not provide complete attempt or lane details for "
+                     + ", ".join(f"[one attempt]({link})" for link in sorted(set(unavailable))) + ".")
     lines.extend(["", "<!-- ravel-final-qualification:end -->", ""])
     main = json.loads(command("gh", "api", f"repos/{repo}/git/ref/heads/main"))
     require(main["object"]["sha"] == revision, "main changed after the release freeze")

@@ -179,5 +179,42 @@ class FinalQualification(unittest.TestCase):
             self.assertEqual(release.final_run_pair(REPO, REVISION), (green, packaging, [red]))
 
 
+    def test_failed_lane_from_successful_rerun_stays_in_durable_record(self):
+        main = dict(self.run_row(6, "Versioned Ravel release"), run_attempt=2)
+        prior = {"id": 6, "run_attempt": 1, "head_sha": REVISION,
+                 "status": "completed", "conclusion": "failure"}
+        jobs = {"total_count": 3, "jobs": [
+            {"name": "Windows ARM64", "run_id": 6, "head_sha": REVISION,
+             "status": "completed", "conclusion": "failure"},
+            {"name": "Expected downstream skip", "run_id": 6, "run_attempt": 1, "head_sha": REVISION,
+             "status": "completed", "conclusion": "skipped"},
+            {"name": "Unrelated revision", "run_id": 6, "run_attempt": 1, "head_sha": "c" * 64,
+             "status": "completed", "conclusion": "failure"},
+        ]}
+        with patch.object(release, "command", side_effect=[json.dumps(prior), json.dumps(jobs)]) as api:
+            attempts, unavailable = release.tracked_attempts(REPO, REVISION, [main])
+        self.assertEqual(unavailable, [])
+        self.assertEqual(attempts, [(6, 1, "failure",
+                                    f"https://github.com/{REPO}/actions/runs/6/attempts/1",
+                                    [("Windows ARM64", "failure")])])
+        self.assertEqual(api.call_count, 2)
+        self.assertTrue(all("attempts/1" in call.args[-1] for call in api.call_args_list))
+
+    def test_missing_immutable_history_is_not_reported_as_green(self):
+        main = dict(self.run_row(6, "Versioned Ravel release"), run_attempt=2)
+        wrong = {"id": 6, "run_attempt": 1, "head_sha": "c" * 64,
+                 "status": "completed", "conclusion": "failure"}
+        with patch.object(release, "command", return_value=json.dumps(wrong)) as api:
+            attempts, unavailable = release.tracked_attempts(REPO, REVISION, [main])
+        self.assertEqual(attempts, [])
+        self.assertEqual(unavailable, [f"https://github.com/{REPO}/actions/runs/6/attempts/1"])
+        api.assert_called_once()
+
+    def test_first_time_success_needs_no_attempt_api(self):
+        with patch.object(release, "command") as api:
+            self.assertEqual(release.tracked_attempts(REPO, REVISION, [self.run_row(6, "release")]), ([], []))
+        api.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()
