@@ -131,6 +131,9 @@ pub(super) enum RolloutWrite {
         /// Store each verified Blob once, separate from logical paths and modes.
         #[arg(long)]
         body_bank: bool,
+        /// Always use compatibility compact source instead of considering family framing.
+        #[arg(long)]
+        compact_source: bool,
         #[command(flatten)]
         source_admission: crate::cli_project::ReleaseSourceAdmission,
     },
@@ -524,6 +527,7 @@ fn run_write(cli: &crate::Cli, at: &Path, command: &RolloutWrite) -> io::Result<
             into,
             artifact_budget,
             body_bank,
+            compact_source,
             source_admission,
         } => {
             let receipt = project.export_static_generation_profile(
@@ -533,6 +537,7 @@ fn run_write(cli: &crate::Cli, at: &Path, command: &RolloutWrite) -> io::Result<
                 ravel::release_archive::ReleaseArchiveOptions {
                     artifact_budget: *artifact_budget,
                     body_bank: *body_bank,
+                    compact_source: *compact_source,
                     source: (*source_admission).into(),
                 },
             )?;

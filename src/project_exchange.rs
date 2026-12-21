@@ -2185,6 +2185,22 @@ pub(crate) fn restore_bound_snapshot_file(
     )
 }
 
+/// Reassemble a physically sealed family archive after the release reader
+/// has authenticated its wire bytes. The usual exact native restore still
+/// checks typed closure, Snapshot and configuration before publication.
+pub(crate) fn open_sealed_family_archive(
+    mut input: fs::File,
+    scratch: &Path,
+    admission: ProjectArchiveBudget,
+) -> io::Result<fs::File> {
+    if !family_frames::is_family(&mut input)? {
+        return Err(invalid(
+            "release declares family-framed source but its format differs",
+        ));
+    }
+    family_frames::open_native(input, scratch, admission)
+}
+
 /// Decode a sealed archive into one private destination, checking its exact
 /// identities and application-specific members before publishing it.
 pub(crate) fn restore_verified_snapshot_input(

@@ -6,7 +6,8 @@ use crate::{
     pipeline::Pipeline,
     project::{METADATA, Project},
     project_exchange::{
-        PackedArchiveRepository, ProjectArchiveBudget, restore_verified_snapshot_input,
+        PackedArchiveRepository, ProjectArchiveBudget, open_sealed_family_archive,
+        restore_verified_snapshot_input,
     },
     project_release::{Migration, ReleaseEvidence},
     project_rollout::{generation, status},
@@ -23,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::{self, Read},
+    io::{self, Read, Seek},
     path::Path,
 };
 use uuid::Uuid;
@@ -56,6 +57,8 @@ fn is_false(value: &bool) -> bool {
 pub struct ReleaseArchiveOptions {
     pub artifact_budget: Option<u64>,
     pub body_bank: bool,
+    /// Emit the older compact source representation for older archive readers.
+    pub compact_source: bool,
     pub source: ReleaseSourceBudget,
 }
 
@@ -94,6 +97,8 @@ struct Archive {
     pipeline: Pipeline,
     source_bytes: u64,
     source_digest: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    family_source: bool,
     artifacts: Vec<Artifact>,
     #[serde(skip_serializing_if = "Option::is_none")]
     logical_artifact_bytes: Option<u64>,
@@ -115,6 +120,8 @@ pub struct ReleaseArchiveReceipt {
     pub artifacts: usize,
     pub files: usize,
     pub source_bytes: u64,
+    #[serde(skip_serializing_if = "is_false")]
+    pub family_source: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub logical_artifact_bytes: Option<u64>,
     #[serde(skip_serializing_if = "is_false")]
@@ -233,6 +240,7 @@ impl Archive {
             artifacts: self.artifacts.len(),
             files: self.artifacts.iter().map(|a| a.entries.len()).sum(),
             source_bytes: self.source_bytes,
+            family_source: self.family_source,
             logical_artifact_bytes: self.logical_artifact_bytes,
             body_bank: self.body_bank,
             packed_source_repositories: Vec::new(),
@@ -294,6 +302,7 @@ impl Project {
             ReleaseArchiveOptions {
                 artifact_budget,
                 body_bank: false,
+                compact_source: false,
                 source: ReleaseSourceBudget::default(),
             },
         )
@@ -310,6 +319,7 @@ impl Project {
         let ReleaseArchiveOptions {
             artifact_budget,
             body_bank,
+            compact_source,
             source: source_budget,
         } = options;
         let metadata = self.info().root.join(METADATA);
@@ -382,6 +392,20 @@ impl Project {
                 if source.project != evidence.project || source.snapshot != evidence.snapshot {
                     return invalid("archived source differs from the recorded release");
                 }
+                let candidate = stage.join(".family-source-candidate");
+                let family_source = !compact_source
+                    && crate::project_exchange::family_frames::try_release_family(
+                        &source_path,
+                        &candidate,
+                        source_budget.project_admission(),
+                        &source,
+                    )?;
+                if family_source {
+                    // Both files are still inside the exclusively owned
+                    // release stage. No public directory or manifest exists.
+                    fs::remove_file(&source_path)?;
+                    fs::rename(&candidate, &source_path)?;
+                }
                 let cap = Dir::open_ambient_dir(stage, ambient_authority())?;
                 let (source_bytes, source_digest) =
                     hash_file(&cap, SOURCE, source_budget.wire_limit())?;
@@ -400,6 +424,7 @@ impl Project {
                     pipeline,
                     source_bytes,
                     source_digest,
+                    family_source,
                     artifacts: manifests,
                     logical_artifact_bytes,
                     body_bank,
@@ -778,7 +803,7 @@ fn restore_verified_release_source_body(
     packed_source: bool,
 ) -> io::Result<crate::project_exchange::ProjectExchangeReceipt> {
     let reference = "main".parse().map_err(io::Error::other)?;
-    let mut source = SealedReleaseSource {
+    let source = SealedReleaseSource {
         reader: source,
         remaining: manifest.source_bytes,
         expected: &manifest.source_digest,
@@ -786,8 +811,29 @@ fn restore_verified_release_source_body(
     };
     let id = receipt.snapshot.parse().map_err(io::Error::other)?;
     let config = manifest.evidence.config.parse().map_err(io::Error::other)?;
+    let mut input: Box<dyn Read + '_> = if manifest.family_source {
+        let scratch = destination
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        // Frame offsets need a seekable exact copy, not another trip to a
+        // mutable remote file. Seal the entire encoded source first.
+        let mut encoded = tempfile::tempfile_in(scratch)?;
+        let mut source = source;
+        if io::copy(&mut source, &mut encoded)? != manifest.source_bytes {
+            return invalid("family source does not have the exact sealed wire size");
+        }
+        encoded.rewind()?;
+        Box::new(open_sealed_family_archive(
+            encoded,
+            scratch,
+            source_budget.project_admission(),
+        )?)
+    } else {
+        Box::new(source)
+    };
     restore_verified_snapshot_input(
-        &mut source,
+        &mut input,
         destination,
         &reference,
         receipt.project,
@@ -859,6 +905,75 @@ impl<R: Read> Read for SealedReleaseSource<'_, R> {
 #[cfg(test)]
 mod seal_tests {
     use super::*;
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[test]
+    fn sealed_family_source_reassembles_exact_snapshot_and_rejects_codec_confusion() {
+        use crate::project_exchange::family_frames::{FamilyFrameBudget, frame_bundle};
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/portable-archive-selective/archive");
+        let wire = fs::read(fixture.join(MANIFEST)).unwrap();
+        let mut manifest: Archive = serde_json::from_slice(&wire).unwrap();
+        let receipt = manifest.receipt(&wire);
+        let scratch = tempfile::tempdir().unwrap();
+        let raw = scratch.path().join("canonical.rvp");
+        let framed = scratch.path().join("framed.rvp");
+        let mut decode = crate::bundle::compact::Input::open(
+            fs::File::open(fixture.join(SOURCE)).unwrap(),
+            crate::bundle::compact::Limits::with_wire_budget(1 << 20).unwrap(),
+        )
+        .unwrap();
+        io::copy(&mut decode, &mut fs::File::create(&raw).unwrap()).unwrap();
+        frame_bundle(&raw, &framed, FamilyFrameBudget::default()).unwrap();
+
+        manifest.family_source = true;
+        let refused = scratch.path().join("wrong-codec");
+        assert!(
+            restore_verified_release_source_body(
+                fs::File::open(fixture.join(SOURCE)).unwrap(),
+                &manifest,
+                &receipt,
+                &refused,
+                ReleaseSourceBudget::default(),
+                false,
+            )
+            .is_err()
+        );
+        assert!(!refused.exists());
+
+        let mut frame = fs::read(framed).unwrap();
+        let mut hasher = source_hasher();
+        hasher.update(&frame);
+        manifest.source_bytes = frame.len() as u64;
+        manifest.source_digest = hasher.finalize().to_hex().to_string();
+        let target = scratch.path().join("restored-family");
+        let proof = restore_verified_release_source_body(
+            frame.as_slice(),
+            &manifest,
+            &receipt,
+            &target,
+            ReleaseSourceBudget::default(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(proof.snapshot, receipt.snapshot);
+        assert_eq!(proof.repositories, 2);
+
+        frame[0] ^= 1;
+        let refused = scratch.path().join("bad-seal");
+        assert!(
+            restore_verified_release_source_body(
+                frame.as_slice(),
+                &manifest,
+                &receipt,
+                &refused,
+                ReleaseSourceBudget::default(),
+                false,
+            )
+            .is_err()
+        );
+        assert!(!refused.exists());
+    }
 
     #[test]
     fn streaming_source_seal_rejects_wrong_short_and_trailing_bytes() {

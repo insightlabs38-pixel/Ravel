@@ -2,6 +2,7 @@
 //! existing compact archives and authoritative Project refs are unchanged.
 mod automatic;
 mod catalog;
+pub(crate) use automatic::try_release_family;
 pub(super) use automatic::write_automatic;
 pub use automatic::{AutomaticProjectBackup, ProjectBackupEncoding};
 mod commands;

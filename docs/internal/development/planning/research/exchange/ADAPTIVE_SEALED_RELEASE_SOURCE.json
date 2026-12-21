@@ -1,0 +1,387 @@
+{
+  "hypothesis": "Ordinary sealed source can select family framing over real compact bytes when a material wire-size gain pays for reassembly.",
+  "admission": "At least 16 MiB native payload and 20% stored-byte reduction, enough optional scratch, an exact canonical stream comparison, unchanged verifier and per-source object/wire/decode limits.",
+  "format_prior_art": "https://github.com/facebook/zstd/blob/dev/contrib/seekable_format/zstd_seekable_compression_format.md",
+  "comparison_limits": "Observed write and restore times in the screening comparisons used shared CPU and IO. The paired representations used the same exact native works; no speed or full network bandwidth claim.",
+  "screening": [
+    {
+      "git_sources": [
+        "8e84d382c52f5c51e728d262a9cc000898a55c63a0665519c6527c57ebd43718",
+        "ffb2d2cb74a1de60819b21b939f7209aa53e91c1"
+      ],
+      "payload_shape": "retained_repetitive",
+      "retained_bytes": 75497472,
+      "retained_sha256": "e7fa29f0969f5d64da47cbf193c23c194410c78f040f86831f0753a1f2898f26",
+      "sealed_compact_release_source_bytes": 11571938,
+      "layout": {
+        "compact": false,
+        "encoded_archive_bytes": 4518725,
+        "family_framed": true,
+        "named_ref_archive": false,
+        "payload_verified": false,
+        "primary_ref": null,
+        "project": "d602b153-28c2-4acb-91b7-2f96ba689113",
+        "refs": {},
+        "repositories": 2,
+        "snapshot": "b8c060177cf449f5e3c6fab0bce67c1f904bbaae11d6e4a20ec4814efe567ac8",
+        "snapshots": 2
+      },
+      "identity": "b8c060177cf449f5e3c6fab0bce67c1f904bbaae11d6e4a20ec4814efe567ac8",
+      "exact_archive_restore_bytes_and_objects": true,
+      "original_owners_offline": true,
+      "deep_restore_both": true,
+      "conversions": [
+        {
+          "arm": "compact-first",
+          "kind": "compact",
+          "write_ns": 4450112971,
+          "bytes": 11571938
+        },
+        {
+          "arm": "compact-first",
+          "kind": "automatic",
+          "write_ns": 5206581647,
+          "bytes": 4518725
+        },
+        {
+          "arm": "automatic-first",
+          "kind": "automatic",
+          "write_ns": 6767606596,
+          "bytes": 4518725
+        },
+        {
+          "arm": "automatic-first",
+          "kind": "compact",
+          "write_ns": 4109225716,
+          "bytes": 11571938
+        }
+      ],
+      "restores": [
+        {
+          "kind": "compact",
+          "read_ns": 6444112975
+        },
+        {
+          "kind": "automatic",
+          "read_ns": 6080725909
+        }
+      ]
+    },
+    {
+      "git_sources": [
+        "8e84d382c52f5c51e728d262a9cc000898a55c63a0665519c6527c57ebd43718",
+        "ffb2d2cb74a1de60819b21b939f7209aa53e91c1"
+      ],
+      "payload_shape": "real_toolchain",
+      "retained_bytes": 72625936,
+      "retained_sha256": "f9b94f42792dffbf238f729d1641914506c4fc6b01666b5ec9ba886685deba7f",
+      "sealed_compact_release_source_bytes": 30349758,
+      "layout": {
+        "compact": false,
+        "encoded_archive_bytes": 23310998,
+        "family_framed": true,
+        "named_ref_archive": false,
+        "payload_verified": false,
+        "primary_ref": null,
+        "project": "17b50b84-0f5c-4282-b206-b3b9f827e59b",
+        "refs": {},
+        "repositories": 2,
+        "snapshot": "1fd6d7bd4376ed0c98bd503b581e6265529c889581fd77188466d789a0c97f26",
+        "snapshots": 2
+      },
+      "identity": "1fd6d7bd4376ed0c98bd503b581e6265529c889581fd77188466d789a0c97f26",
+      "exact_archive_restore_bytes_and_objects": true,
+      "original_owners_offline": true,
+      "deep_restore_both": true,
+      "conversions": [
+        {
+          "arm": "compact-first",
+          "kind": "compact",
+          "write_ns": 4611893086,
+          "bytes": 30349758
+        },
+        {
+          "arm": "compact-first",
+          "kind": "automatic",
+          "write_ns": 8736790520,
+          "bytes": 23310998
+        },
+        {
+          "arm": "automatic-first",
+          "kind": "automatic",
+          "write_ns": 9109027820,
+          "bytes": 23310998
+        },
+        {
+          "arm": "automatic-first",
+          "kind": "compact",
+          "write_ns": 5578461041,
+          "bytes": 30349758
+        }
+      ],
+      "restores": [
+        {
+          "kind": "compact",
+          "read_ns": 6068263235
+        },
+        {
+          "kind": "automatic",
+          "read_ns": 8877249822
+        }
+      ]
+    }
+  ],
+  "integrated_qualification": [
+    {
+      "git_sources": [
+        "8e84d382c52f5c51e728d262a9cc000898a55c63a0665519c6527c57ebd43718",
+        "ffb2d2cb74a1de60819b21b939f7209aa53e91c1"
+      ],
+      "release": "ee9ebc2c480c300ae3727320622eb888fdfe572eaa0ff8e361da3aaa6339155c",
+      "snapshot": "bc141ec9d4e5c4d55f054b25de3ad2d8ae3bb503a67a8dfbbf7b0f5aff13ac22",
+      "retained_blob_bytes": 75497472,
+      "retained_sha256": "e7fa29f0969f5d64da47cbf193c23c194410c78f040f86831f0753a1f2898f26",
+      "sealed_source_wire_bytes": 4512566,
+      "family_source": true,
+      "packed_rebuild_matches": true,
+      "offline_exact_restore": true,
+      "actual_s3_transfer": false,
+      "case": "repetitive",
+      "compatibility_release": {
+        "id": "6fef19aced8e260311478f2e606da504204d9d84b4c53b6fc6d606f1366a16ce",
+        "source_wire_bytes": 11590933,
+        "independent_exact_source_recovered": true,
+        "same_output_bodies": true,
+        "selected_source_paths_exact": true,
+        "automatic_selected_work": {
+          "family_frame_work": {
+            "decoded_bytes": 14317564,
+            "encoded_bytes": 896988
+          },
+          "decoded_compact_bytes": null,
+          "verified_payload_bytes": 21605,
+          "full_archive_verified": false
+        },
+        "compact_selected_work": {
+          "family_frame_work": null,
+          "decoded_compact_bytes": 369334338,
+          "verified_payload_bytes": 21605,
+          "full_archive_verified": false
+        }
+      },
+      "encoded_savings_percent": 61.068
+    },
+    {
+      "git_sources": [
+        "8e84d382c52f5c51e728d262a9cc000898a55c63a0665519c6527c57ebd43718",
+        "ffb2d2cb74a1de60819b21b939f7209aa53e91c1"
+      ],
+      "release": "81cdfda7cc1b5755a6de50c737330ba3d6f3dfd28f8a5fdb3f76610ac4d6be92",
+      "snapshot": "59defef8357f2236f9543a3751f2b075948a1e34fa3be70194a8c9367156cd4b",
+      "retained_blob_bytes": 72625936,
+      "retained_sha256": "f9b94f42792dffbf238f729d1641914506c4fc6b01666b5ec9ba886685deba7f",
+      "sealed_source_wire_bytes": 23304878,
+      "family_source": true,
+      "packed_rebuild_matches": true,
+      "offline_exact_restore": true,
+      "actual_s3_transfer": true,
+      "case": "mixed-rustfs",
+      "compatibility_release": {
+        "id": "738f111a49f4bc99f6b680a86c2a93c1463ffd7efa6eb22deecd9f3c37a8ef25",
+        "source_wire_bytes": 30315188,
+        "independent_exact_source_recovered": true,
+        "same_output_bodies": true,
+        "selected_source_paths_exact": true,
+        "automatic_selected_work": {
+          "family_frame_work": {
+            "decoded_bytes": 14317564,
+            "encoded_bytes": 896806
+          },
+          "decoded_compact_bytes": null,
+          "verified_payload_bytes": 21605,
+          "full_archive_verified": false
+        },
+        "compact_selected_work": {
+          "family_frame_work": null,
+          "decoded_compact_bytes": 363591266,
+          "verified_payload_bytes": 21605,
+          "full_archive_verified": false
+        }
+      },
+      "encoded_savings_percent": 23.125,
+      "source_only_recovery": {
+        "full_fetch_refused_missing_output": true,
+        "exact_history": true,
+        "initial": {
+          "release_source": {
+            "archive": "81cdfda7cc1b5755a6de50c737330ba3d6f3dfd28f8a5fdb3f76610ac4d6be92",
+            "artifact_bodies_verified": false,
+            "publication_eligible": false,
+            "source": {
+              "object_bytes": 182189421,
+              "objects": 10525,
+              "packed_repositories": [
+                {
+                  "minimum_repository_schema": 17,
+                  "packs": [
+                    {
+                      "bytes": 101039929,
+                      "entries": 4443,
+                      "new_pack": true,
+                      "newly_registered": 4443,
+                      "pack": "b6664bf53a4beb38f551977d756a291b5d80ec0f2a2745d42256c9f02ca55a12"
+                    }
+                  ],
+                  "repository": "2250f408-e3c9-4a1e-a8cf-dec628f8e5d9"
+                },
+                {
+                  "minimum_repository_schema": 17,
+                  "packs": [
+                    {
+                      "bytes": 1047877,
+                      "entries": 278,
+                      "new_pack": true,
+                      "newly_registered": 278,
+                      "pack": "ac9aa86907ef41bbc8c6f28c716cdd68c684a18ef2dc8e6a816b5e5ea753ff37"
+                    }
+                  ],
+                  "repository": "a63e1a80-c5ab-4765-bd06-991c6fa4c751"
+                }
+              ],
+              "project": "a555eff2-6389-43ef-a9dc-0b309790cf3a",
+              "repositories": 2,
+              "snapshot": "59defef8357f2236f9543a3751f2b075948a1e34fa3be70194a8c9367156cd4b",
+              "snapshots": 2
+            },
+            "source_wire_bytes": 23304878
+          },
+          "resume_parts": {
+            "fetched_bytes": 23304878,
+            "fetched_parts": 3,
+            "retained_bytes": 23304878,
+            "reused_bytes": 0,
+            "reused_parts": 0
+          },
+          "schema": 1
+        },
+        "retry": {
+          "release_source": {
+            "archive": "81cdfda7cc1b5755a6de50c737330ba3d6f3dfd28f8a5fdb3f76610ac4d6be92",
+            "artifact_bodies_verified": false,
+            "publication_eligible": false,
+            "source": {
+              "object_bytes": 182189421,
+              "objects": 10525,
+              "packed_repositories": [
+                {
+                  "minimum_repository_schema": 17,
+                  "packs": [
+                    {
+                      "bytes": 101039929,
+                      "entries": 4443,
+                      "new_pack": true,
+                      "newly_registered": 4443,
+                      "pack": "b6664bf53a4beb38f551977d756a291b5d80ec0f2a2745d42256c9f02ca55a12"
+                    }
+                  ],
+                  "repository": "2250f408-e3c9-4a1e-a8cf-dec628f8e5d9"
+                },
+                {
+                  "minimum_repository_schema": 17,
+                  "packs": [
+                    {
+                      "bytes": 1047877,
+                      "entries": 278,
+                      "new_pack": true,
+                      "newly_registered": 278,
+                      "pack": "ac9aa86907ef41bbc8c6f28c716cdd68c684a18ef2dc8e6a816b5e5ea753ff37"
+                    }
+                  ],
+                  "repository": "a63e1a80-c5ab-4765-bd06-991c6fa4c751"
+                }
+              ],
+              "project": "a555eff2-6389-43ef-a9dc-0b309790cf3a",
+              "repositories": 2,
+              "snapshot": "59defef8357f2236f9543a3751f2b075948a1e34fa3be70194a8c9367156cd4b",
+              "snapshots": 2
+            },
+            "source_wire_bytes": 23304878
+          },
+          "resume_parts": {
+            "fetched_bytes": 0,
+            "fetched_parts": 0,
+            "retained_bytes": 23304878,
+            "reused_bytes": 23304878,
+            "reused_parts": 3
+          },
+          "schema": 1
+        },
+        "sealed_capsule": {
+          "first": {
+            "fetched_bytes": 23304878,
+            "fetched_parts": 3,
+            "retained_bytes": 23304878,
+            "reused_bytes": 0,
+            "reused_parts": 0
+          },
+          "retry": {
+            "fetched_bytes": 0,
+            "fetched_parts": 0,
+            "retained_bytes": 23304878,
+            "reused_bytes": 23304878,
+            "reused_parts": 3
+          },
+          "exact_offline_rebuild": {
+            "expected_artifact": "e2ace080f078f13ddd979bc30be0279a78b96b9066a6fdaef6ec9e05d4a83454",
+            "matches": true,
+            "output_comparison": {
+              "differences": 0,
+              "files": [],
+              "omitted": 0
+            },
+            "rebuilt_artifact": "e2ace080f078f13ddd979bc30be0279a78b96b9066a6fdaef6ec9e05d4a83454",
+            "service": "site",
+            "task": "build"
+          }
+        }
+      }
+    },
+    {
+      "git_sources": [
+        "8e84d382c52f5c51e728d262a9cc000898a55c63a0665519c6527c57ebd43718",
+        "ffb2d2cb74a1de60819b21b939f7209aa53e91c1"
+      ],
+      "release": "ffe717ca3274be4ec3f29dc9ccd64b4803f96b7efab8322ef9bfea60ab68e9f0",
+      "snapshot": "e7bc0b81865ffc2532d469ed7cde724c324bbfdb1768fdd19102c12dc459a58f",
+      "retained_blob_bytes": 67108864,
+      "retained_sha256": "e55938d3a67cb7b0e9b0977d1bafbc3cb20d0dfcee69be444674053776c4a9bf",
+      "sealed_source_wire_bytes": 78692391,
+      "family_source": false,
+      "packed_rebuild_matches": true,
+      "offline_exact_restore": true,
+      "actual_s3_transfer": false,
+      "case": "entropy-control",
+      "compatibility_release": {
+        "id": "ffe717ca3274be4ec3f29dc9ccd64b4803f96b7efab8322ef9bfea60ab68e9f0",
+        "source_wire_bytes": 78692391,
+        "independent_exact_source_recovered": true,
+        "same_output_bodies": true,
+        "selected_source_paths_exact": true,
+        "automatic_selected_work": {
+          "family_frame_work": null,
+          "decoded_compact_bytes": 296944024,
+          "verified_payload_bytes": 21605,
+          "full_archive_verified": false
+        },
+        "compact_selected_work": {
+          "family_frame_work": null,
+          "decoded_compact_bytes": 296944024,
+          "verified_payload_bytes": 21605,
+          "full_archive_verified": false
+        }
+      },
+      "encoded_savings_percent": 0.0
+    }
+  ],
+  "reproducer": "scripts/wide-release-source-holdout.sh with RAVEL_RELEASE_EXPECT_SOURCE_FORMAT, RAVEL_COMPARE_PACKED_RELEASE_SOURCE=1 and optional RustFS source-only and capsule lanes."
+}

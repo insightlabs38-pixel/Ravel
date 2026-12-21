@@ -25,6 +25,9 @@ use std::{
 const MIN_TRIAL_NATIVE_BYTES: u64 = 16 << 20;
 const FRAME_TARGET: u64 = 4 << 20;
 const WIN_PERCENT: u128 = 90;
+// A release also promises an independent restore from its wire capsule.
+// Charge that seekable reassembly cost by demanding a larger size win.
+const RELEASE_WIN_PERCENT: u128 = 80;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -119,6 +122,7 @@ pub(in crate::project_exchange) fn write_automatic(
             incumbent,
             native_bytes,
             &exchange,
+            WIN_PERCENT,
         ) {
             Ok(Some((frame, encoded_bytes))) => {
                 drop(compact);
@@ -157,6 +161,60 @@ pub(in crate::project_exchange) fn write_automatic(
     })
 }
 
+/// A release already has its compact-compatible source in private staging.
+/// Try family framing against those actual stored bytes without changing
+/// the ordinary compact fallback or doing any extra write for small sources.
+pub(crate) fn try_release_family(
+    compact: &Path,
+    candidate: &Path,
+    admission: ProjectArchiveBudget,
+    exchange: &ProjectExchangeReceipt,
+) -> io::Result<bool> {
+    if exchange.object_bytes < MIN_TRIAL_NATIVE_BYTES {
+        return Ok(false);
+    }
+    let area = parent(candidate);
+    let input = crate::io::open_regular_nofollow(compact)?;
+    let incumbent = input.metadata()?.len();
+    let minimum_space = exchange
+        .object_bytes
+        .saturating_add(incumbent)
+        .saturating_add(32 << 20);
+    if !temporary_space(area, minimum_space) {
+        return Ok(false);
+    }
+    let attempt = || {
+        let mut raw = tempfile::tempfile_in(area)?;
+        let objects = admission.objects()?;
+        let mut decoder = bundle::compact::Input::open(input, admission.compact_limits(objects)?)?;
+        let native_bytes = io::copy(&mut decoder, &mut raw)?;
+        raw.rewind()?;
+        let framed = family_trial(
+            &mut raw,
+            area,
+            admission,
+            incumbent,
+            native_bytes,
+            exchange,
+            RELEASE_WIN_PERCENT,
+        )?;
+        Ok::<_, io::Error>(framed.map(|(file, _)| file))
+    };
+    match attempt() {
+        Ok(Some(file)) => {
+            publish(file, candidate)?;
+            Ok(true)
+        }
+        Ok(None) => Ok(false),
+        Err(error)
+            if error.kind() == io::ErrorKind::StorageFull || is_placement_exhaustion(&error) =>
+        {
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 fn family_trial(
     canonical: &mut File,
     area: &Path,
@@ -164,6 +222,7 @@ fn family_trial(
     incumbent: u64,
     native_bytes: u64,
     exchange: &ProjectExchangeReceipt,
+    win_percent: u128,
 ) -> io::Result<Option<(tempfile::NamedTempFile, u64)>> {
     let plan = Plan::read(canonical, archive, DEFAULT_PLACEMENT_WORK_BYTES)?;
     let mut frame = tempfile::NamedTempFile::new_in(area)?;
@@ -174,7 +233,7 @@ fn family_trial(
         &plan.fixed,
         FRAME_TARGET,
     )?;
-    if u128::from(receipt.stored_bytes) * 100 > u128::from(incumbent) * WIN_PERCENT {
+    if u128::from(receipt.stored_bytes) * 100 > u128::from(incumbent) * win_percent {
         return Ok(None);
     }
     let budget = FamilyFrameBudget {
