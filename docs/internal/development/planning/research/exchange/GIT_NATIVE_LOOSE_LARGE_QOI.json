@@ -1,0 +1,25 @@
+{
+  "baseline_binary_sha256": "ca0439118b9edef47f63897797b50b633c7daef3b4adbb02f2da5ed1e99058a0",
+  "baseline_default_refused": true,
+  "candidate_binary_sha256": "f2cc9948bc7b3eab060d3912679c815e899be6a9b5e4e3fb47f64199f7f56961",
+  "checked_blob_bytes": 138479344,
+  "driver": "scripts/git-native-loose-large-holdout.py",
+  "exact_git_blob": "2fe68c0324ec3910c5a3e187a2cbd97ac53a0a4d",
+  "exact_git_strict_fsck": "pass",
+  "exact_git_tip": "bfb3fe513cc6440f2d73954a83429835dc4ac139",
+  "format_reference": "https://git-scm.com/docs/gitformat-loose",
+  "loose_encoded_bytes": 57733210,
+  "measured_native_import": null,
+  "native_objects": {
+    "blobs": 279,
+    "commits": 382,
+    "tags": 0,
+    "trees": 276
+  },
+  "no_external_git_executable_on_ravel_path": true,
+  "pinned_base": "ffb2d2cb74a1de60819b21b939f7209aa53e91c1",
+  "real_source_history": "QOI",
+  "scope": "Ordinary loose source Blob, no Git subprocess for Ravel; non-loose large import remains explicitly authorized.",
+  "source_unavailable_during_native_verify_and_reverse": true,
+  "toolchain_file_sha256": "188d0a5fea089ec6f982713821ec25de50e02214f9d7285f4499988c6b1c69fb"
+}

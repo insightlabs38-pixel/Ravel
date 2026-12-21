@@ -112,7 +112,7 @@ Options:
       --reftable
           Read an approved local Git reftable with the trusted Git executable
       --large-blob-budget <LARGE_BLOB_BUDGET>
-          Stream oversized Blobs through trusted local Git, up to this total byte budget
+          Override the oversized Blob allowance and authorize local Git for packed objects
       --preserve-gitlinks
           Preserve exact submodule pins (default on Linux, macOS and Windows). Checkout still requires bindings
       --preserve-object-tags
@@ -397,7 +397,7 @@ Options:
       --ref-budget <REF_BUDGET>
           Maximum scanned ref rows (default: 10,000)
       --large-blob-budget <LARGE_BLOB_BUDGET>
-          Allow verified streaming of large ordinary Blobs up to this total
+          Override the oversized Blob allowance and authorize local Git for packed objects
   -h, --help
           Print help
 ```
@@ -454,7 +454,7 @@ Options:
       --preserve-device-names
           Export retained Windows device names into bare Git tree objects only
       --large-blob-budget <LARGE_BLOB_BUDGET>
-          Write oversized Blobs with bounded native streaming, up to this total byte budget
+          Override the 512 MiB aggregate native streaming allowance for oversized Blobs
       --ref-budget <REF_BUDGET>
           Explicit ref-row admission; the default remains 10,000
       --object-budget <OBJECT_BUDGET>

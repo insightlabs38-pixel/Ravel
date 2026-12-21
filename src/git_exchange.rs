@@ -58,6 +58,7 @@ pub use inspect::{
 };
 
 const MAX_OBJECT_BYTES: u64 = 64 << 20;
+const DEFAULT_STREAMED_GIT_BLOBS: u64 = 512 << 20;
 const MAX_OBJECTS: usize = 1_000_000;
 const MAX_REFS: usize = 10_000;
 
@@ -77,6 +78,7 @@ struct ImportLimits {
     objects: usize,
     total_bytes: Option<u64>,
     large_blob_budget: Option<u64>,
+    stream_loose_blobs: bool,
     preserve_signed: bool,
     checkout_safe_links: bool,
     preserve_gitlinks: bool,
@@ -94,6 +96,7 @@ const NORMAL_IMPORT: ImportLimits = ImportLimits {
     objects: MAX_OBJECTS,
     total_bytes: None,
     large_blob_budget: None,
+    stream_loose_blobs: false,
     preserve_signed: false,
     checkout_safe_links: false,
     preserve_gitlinks: false,
@@ -111,6 +114,7 @@ const DISPOSABLE_CHECK: ImportLimits = ImportLimits {
     objects: 65_536,
     total_bytes: Some(512 << 20),
     large_blob_budget: None,
+    stream_loose_blobs: false,
     preserve_signed: false,
     checkout_safe_links: false,
     preserve_gitlinks: false,
@@ -585,7 +589,11 @@ fn import_resolved(
                 map: HashMap::new(),
                 limits,
                 bytes: 0,
-                large_bytes_left: limits.large_blob_budget,
+                large_bytes_left: limits.large_blob_budget.or_else(|| {
+                    limits
+                        .stream_loose_blobs
+                        .then_some(DEFAULT_STREAMED_GIT_BLOBS)
+                }),
                 preserved_signed_commits: 0,
                 preserved_signed_tags: 0,
                 preserved_encoded_commits: 0,
@@ -689,6 +697,8 @@ pub struct GitCheckOptions {
     pub object_budget: Option<usize>,
     pub ref_budget: Option<usize>,
     pub large_blob_budget: Option<u64>,
+    /// Stream oversized ordinary loose Blobs without an external Git process.
+    pub stream_loose_blobs: bool,
 }
 
 /// A bound local input for a disposable round trip. Explicit donors may
@@ -753,6 +763,7 @@ pub fn check_input(
         )?,
         total_bytes: options.decoded_byte_budget.or(DISPOSABLE_CHECK.total_bytes),
         large_blob_budget: options.large_blob_budget,
+        stream_loose_blobs: options.stream_loose_blobs,
         preserve_signed: options.preserve_signed,
         preserve_gitlinks: options.preserve_gitlinks,
         preserve_object_tags: options.preserve_object_tags,
@@ -985,6 +996,7 @@ fn check_limited_via(
     let options = GitExportOptions {
         algorithm: refs.algorithm,
         packed: limits.compact_blobs,
+        stream_native_blobs: limits.stream_loose_blobs,
         preserve_device_names: limits.preserve_device_names,
         ref_budget: Some(limits.refs),
         object_budget: Some(limits.objects),
@@ -1372,31 +1384,44 @@ impl<'a> ImportReader<'a, '_> {
                 return Err(invalid("Git graph exceeds import work budget"));
             }
             let (git, header, from_donor) = Self::object_source(self, id)?;
-            if expected == GitKind::Blob && self.large_bytes_left.is_some() {
+            if expected == GitKind::Blob && header.size() > MAX_OBJECT_BYTES {
                 if header.kind() != expected {
                     return Err(invalid("Git Blob header disagrees with its tree entry"));
                 }
-                if header.size() > MAX_OBJECT_BYTES {
-                    let remaining = self
-                        .large_bytes_left
-                        .as_mut()
-                        .expect("stream opt-in checked");
-                    *remaining = remaining.checked_sub(header.size()).ok_or_else(|| {
-                        invalid("Git large-Blob import exceeds the approved byte budget")
-                    })?;
-                    self.charge_decoded_input(header.size())?;
-                    let native = large_stream::import_blob(git, self.pool, id, header.size())?;
-                    self.locally_recovered_objects += usize::from(from_donor);
-                    self.map.insert(
-                        id,
-                        Imported {
-                            id: native,
-                            kind: Kind::Blob,
-                        },
-                    );
-                    self.observe_frontier();
-                    continue;
+                let native_loose = self.limits.stream_loose_blobs
+                    && matches!(header, gix::odb::find::Header::Loose { .. });
+                if !native_loose && self.limits.large_blob_budget.is_none() {
+                    if self.limits.stream_loose_blobs {
+                        return Err(invalid(
+                            "oversized packed Git Blob needs an explicit --large-blob-budget for trusted local Git",
+                        ));
+                    }
+                    return Err(invalid(
+                        "Git object has the wrong kind or exceeds the decoded size bound",
+                    ));
                 }
+                let remaining = self.large_bytes_left.as_mut().ok_or_else(|| {
+                    invalid("Git large-Blob import has no streaming byte allowance")
+                })?;
+                *remaining = remaining.checked_sub(header.size()).ok_or_else(|| {
+                    invalid("Git large-Blob import exceeds its allowance; set --large-blob-budget explicitly")
+                })?;
+                self.charge_decoded_input(header.size())?;
+                let native = if native_loose {
+                    large_stream::import_loose_blob(git, self.pool, id, header.size())?
+                } else {
+                    large_stream::import_blob(git, self.pool, id, header.size())?
+                };
+                self.locally_recovered_objects += usize::from(from_donor);
+                self.map.insert(
+                    id,
+                    Imported {
+                        id: native,
+                        kind: Kind::Blob,
+                    },
+                );
+                self.observe_frontier();
+                continue;
             }
             let raw = read_git_object_with_header(git, id, expected, header)?;
             self.locally_recovered_objects += usize::from(from_donor && !finalizing);
@@ -2175,6 +2200,8 @@ pub struct GitExportOptions {
     pub packed: bool,
     /// Pack a large closure based on the existing verified object census.
     pub adaptive_storage: bool,
+    /// Stream oversized native Blobs under the ordinary aggregate allowance.
+    pub stream_native_blobs: bool,
     /// Matching Git object format; default remains SHA-1 for compatibility.
     pub algorithm: GitAlgorithm,
     /// Caller-approved number of native refs in the export.
@@ -2449,7 +2476,11 @@ fn export_refs_budgeted(
         git: &git,
         local: source,
         map: HashMap::new(),
-        large_bytes_left: large_blob_budget,
+        large_bytes_left: large_blob_budget.or_else(|| {
+            options
+                .stream_native_blobs
+                .then_some(DEFAULT_STREAMED_GIT_BLOBS)
+        }),
         object_budget,
         progress_observer: options.progress_observer,
     };

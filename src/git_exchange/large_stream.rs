@@ -95,6 +95,113 @@ pub(super) fn import_blob(
     })
 }
 
+/// Read an already selected ordinary loose Git Blob using the same
+/// Git-format decoder and exact ID seal, without opening a subprocess.
+pub(super) fn import_loose_blob(
+    source: &gix::Repository,
+    pool: &mut crate::pool::RecordPopulation<'_>,
+    id: GitId,
+    length: u64,
+) -> io::Result<ObjectId> {
+    use cap_fs_ext::DirExt as _;
+    use cap_std::{ambient_authority, fs::Dir};
+
+    let name = id.to_string();
+    let common = Dir::open_ambient_dir(source.common_dir(), ambient_authority())?;
+    let objects = common.open_dir_nofollow("objects")?;
+    let prefix = objects.open_dir_nofollow(&name[..2])?;
+    let file = crate::io::open_regular_at(&prefix, Path::new(&name[2..]))?;
+    // Bound actual encoded work separately from declared decoded length.
+    // Ordinary zlib overhead is far smaller than this headroom.
+    let encoded_limit = length
+        .checked_add(length / 16)
+        .and_then(|n| n.checked_add(16 << 20))
+        .ok_or_else(|| invalid("loose Git Blob length exceeds the encoded budget"))?;
+    if file.metadata()?.len() > encoded_limit {
+        return Err(invalid("loose Git Blob exceeds its encoded byte allowance"));
+    }
+    let input_budget = encoded_limit
+        .checked_add(1)
+        .ok_or_else(|| invalid("loose Git Blob encoded admission overflows"))?;
+    let mut decoder = LooseZlib {
+        input: io::BufReader::with_capacity(64 << 10, file.take(input_budget)),
+        inflater: gix::features::zlib::Decompress::new(),
+        ended: false,
+    };
+    let header = objs::encode::loose_header(GitKind::Blob, length);
+    let mut actual = vec![0; header.len()];
+    decoder.read_exact(&mut actual)?;
+    if actual.as_slice() != header.as_slice() {
+        return Err(invalid(
+            "streamed loose Git Blob header is not canonical or changed",
+        ));
+    }
+    let mut hash = gix::hash::hasher(source.object_hash());
+    hash.update(&header);
+    let mut checked = BodyReader {
+        source: &mut decoder,
+        left: length,
+        check: Some(GitSeal { hash, expected: id }),
+        ended: false,
+    };
+    let native = pool.store_imported_blob(&mut checked, length)?;
+    if !checked.ended {
+        return Err(invalid(
+            "native writer did not consume the whole verified loose Git Blob",
+        ));
+    }
+    Ok(native)
+}
+
+struct LooseZlib<R> {
+    input: R,
+    inflater: gix::features::zlib::Decompress,
+    ended: bool,
+}
+
+impl<R: io::BufRead> Read for LooseZlib<R> {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        use gix::features::zlib::{FlushDecompress, Status};
+        if output.is_empty() || self.ended {
+            return Ok(0);
+        }
+        loop {
+            let source = self.input.fill_buf()?;
+            let flush = if source.is_empty() {
+                FlushDecompress::Finish
+            } else {
+                FlushDecompress::None
+            };
+            let before_in = self.inflater.total_in();
+            let before_out = self.inflater.total_out();
+            let status = self
+                .inflater
+                .decompress(source, output, flush)
+                .map_err(git_err)?;
+            let used =
+                usize::try_from(self.inflater.total_in() - before_in).map_err(io::Error::other)?;
+            let produced = usize::try_from(self.inflater.total_out() - before_out)
+                .map_err(io::Error::other)?;
+            self.input.consume(used);
+            if status == Status::StreamEnd {
+                if !self.input.fill_buf()?.is_empty() {
+                    return Err(invalid("loose Git Blob contains trailing compressed bytes"));
+                }
+                self.ended = true;
+                return Ok(produced);
+            }
+            if produced != 0 {
+                return Ok(produced);
+            }
+            if used == 0 {
+                return Err(invalid(
+                    "loose Git Blob is truncated or cannot make decoded progress",
+                ));
+            }
+        }
+    }
+}
+
 pub(super) fn verify_blob(source: &gix::Repository, id: GitId, length: u64) -> io::Result<()> {
     let header = source.find_header(id).map_err(git_err)?;
     if header.kind() != GitKind::Blob || header.size() != length {

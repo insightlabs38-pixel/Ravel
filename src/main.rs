@@ -495,7 +495,7 @@ struct GitImportArgs {
     /// Read an approved local Git reftable with the trusted Git executable.
     #[arg(long, conflicts_with = "complete_donor")]
     reftable: bool,
-    /// Stream oversized Blobs through trusted local Git, up to this total byte budget.
+    /// Override the oversized Blob allowance and authorize local Git for packed objects.
     #[arg(long)]
     large_blob_budget: Option<u64>,
     /// Preserve exact submodule pins (default on Linux, macOS and Windows). Checkout still requires bindings.
@@ -564,7 +564,7 @@ struct GitExportArgs {
     /// Export retained Windows device names into bare Git tree objects only.
     #[arg(long)]
     preserve_device_names: bool,
-    /// Write oversized Blobs with bounded native streaming, up to this total byte budget.
+    /// Override the 512 MiB aggregate native streaming allowance for oversized Blobs.
     #[arg(long)]
     large_blob_budget: Option<u64>,
     /// Explicit ref-row admission; the default remains 10,000.
@@ -855,7 +855,7 @@ enum GitCommand {
         /// Maximum scanned ref rows (default: 10,000).
         #[arg(long, value_parser = clap::value_parser!(u32).range(1..=1_000_000))]
         ref_budget: Option<u32>,
-        /// Allow verified streaming of large ordinary Blobs up to this total.
+        /// Override the oversized Blob allowance and authorize local Git for packed objects.
         #[arg(long)]
         large_blob_budget: Option<u64>,
     },
@@ -2407,6 +2407,7 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
                     && !*compact_blobs
                     && !*group_metadata,
                 large_blob_budget: *large_blob_budget,
+                stream_loose_blobs: cfg!(any(target_os = "linux", target_os = "macos", windows)),
                 ref_budget: ref_budget.map(|n| n as usize),
                 object_budget: *object_budget,
                 progress_observer: progress.then_some(print_git_migration_progress),
@@ -2480,6 +2481,7 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
                     options,
                 )?
             } else if preserve_metadata
+                || options.stream_loose_blobs
                 || options.adaptive_storage
                 || *preserve_object_tags
                 || *checkout_safe_links
@@ -2866,6 +2868,11 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
                     object_budget: *object_budget,
                     ref_budget: ref_budget.map(|value| value as usize),
                     large_blob_budget: *large_blob_budget,
+                    stream_loose_blobs: cfg!(any(
+                        target_os = "linux",
+                        target_os = "macos",
+                        windows
+                    )),
                 },
                 input,
             )?;
@@ -2934,6 +2941,7 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
                     && !*packed
                     && !*loose,
                 algorithm: *algorithm,
+                stream_native_blobs: cfg!(any(target_os = "linux", target_os = "macos", windows)),
                 preserve_device_names: *preserve_device_names,
                 ref_budget: ref_budget.map(|n| n as usize),
                 object_budget: *object_budget,

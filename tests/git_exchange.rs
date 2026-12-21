@@ -7637,3 +7637,135 @@ fn ordinary_git_export_packs_wide_history_and_keeps_narrow_exports_loose() {
         git(&into, &["fsck", "--full", "--strict"]);
     }
 }
+
+#[test]
+fn ordinary_git_migration_streams_oversized_loose_blobs_without_an_external_executable() {
+    use std::io::{Seek as _, SeekFrom, Write as _};
+    if !external_git() {
+        eprintln!("Git unavailable: creating the oversized loose object fixture needs Git.");
+        return;
+    }
+    for algorithm in ["sha1", "sha256"] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let source = source_with_algorithm(root, "origin", algorithm);
+        git(&source, &["config", "gc.auto", "0"]);
+        let length = (65 << 20) + 173;
+        let payload = source.join("large.dat");
+        let mut file = fs::File::create(&payload).unwrap();
+        file.set_len(length).unwrap();
+        file.write_all(b"first exact bytes").unwrap();
+        file.seek(SeekFrom::Start(length - 16)).unwrap();
+        file.write_all(b"last exact bytes").unwrap();
+        drop(file);
+        git(&source, &["add", "large.dat"]);
+        git(&source, &["commit", "-m", "one streamed loose blob"]);
+        let tip = git(&source, &["rev-parse", "HEAD"]);
+        let blob = git(&source, &["rev-parse", "HEAD:large.dat"]);
+        let loose = source
+            .join(".git/objects")
+            .join(&blob[..2])
+            .join(&blob[2..]);
+        assert!(loose.is_file());
+        let invoke = |at: &std::path::Path, args: &[&str]| {
+            Command::new(env!("CARGO_BIN_EXE_ravel"))
+                .current_dir(at)
+                .env("PATH", "")
+                .arg("--json")
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        let accepted = |at: &std::path::Path, args: &[&str]| {
+            let result = invoke(at, args);
+            assert!(result.status.success(), "{result:?}");
+            serde_json::from_slice::<serde_json::Value>(&result.stdout).unwrap()
+        };
+        let at = source.to_str().unwrap();
+        let native = root.join("native");
+        let native_name = native.to_str().unwrap();
+        let inspect = accepted(root, &["git", "inspect", at]);
+        assert!(
+            inspect["inspection"]["declared_blob_bytes"]
+                .as_u64()
+                .unwrap()
+                >= length
+        );
+        assert!(
+            !inspect["inspection"]["native_import_verified"]
+                .as_bool()
+                .unwrap()
+        );
+        let checked = accepted(root, &["git", "check", at]);
+        assert_eq!(checked["check"]["exact_ref_roundtrip"], true);
+        accepted(
+            root,
+            &["git", "import", at, "--into", native_name, "--checkout"],
+        );
+        accepted(&native, &["verify", "--deep"]);
+        assert_eq!(
+            git(
+                &source,
+                &["hash-object", native.join("large.dat").to_str().unwrap()]
+            ),
+            blob
+        );
+
+        let returned = root.join("returned.git");
+        accepted(
+            &native,
+            &[
+                "git",
+                "export",
+                "--into",
+                returned.to_str().unwrap(),
+                "--algorithm",
+                algorithm,
+            ],
+        );
+        assert_eq!(git(&returned, &["rev-parse", "HEAD"]), tip);
+        assert_eq!(git(&returned, &["rev-parse", "HEAD:large.dat"]), blob);
+        git(&returned, &["fsck", "--full", "--strict"]);
+
+        let original = fs::metadata(&loose).unwrap();
+        let mut writable = original.permissions();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            writable.set_mode(writable.mode() | 0o200);
+        }
+        #[cfg(not(unix))]
+        writable.set_readonly(false);
+        fs::set_permissions(&loose, writable).unwrap();
+        let mut trailing = fs::OpenOptions::new().append(true).open(&loose).unwrap();
+        trailing.write_all(b"not part of the zlib stream").unwrap();
+        drop(trailing);
+        let refused = root.join("trailing");
+        assert!(
+            !invoke(
+                root,
+                &["git", "import", at, "--into", refused.to_str().unwrap()]
+            )
+            .status
+            .success()
+        );
+        assert!(!refused.exists());
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&loose)
+            .unwrap()
+            .set_len(original.len())
+            .unwrap();
+        fs::set_permissions(&loose, original.permissions()).unwrap();
+        git(&source, &["gc", "--prune=now"]);
+        assert!(!loose.exists());
+        let refused = root.join("packed-needs-explicit-budget");
+        let report = invoke(
+            root,
+            &["git", "import", at, "--into", refused.to_str().unwrap()],
+        );
+        assert!(!report.status.success());
+        assert!(String::from_utf8_lossy(&report.stderr).contains("--large-blob-budget"));
+        assert!(!refused.exists());
+    }
+}

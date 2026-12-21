@@ -1,7 +1,7 @@
 //! Read-only Git closure preflight, deliberately not a native round trip.
 use super::{
-    DISPOSABLE_CHECK, GitId, GitKind, MAX_OBJECT_BYTES, git_children_profile, git_err, invalid,
-    open_local, read_git_object, read_selected_source_refs,
+    DEFAULT_STREAMED_GIT_BLOBS, DISPOSABLE_CHECK, GitId, GitKind, MAX_OBJECT_BYTES,
+    git_children_profile, git_err, invalid, open_local, read_git_object, read_selected_source_refs,
 };
 use crate::refs::BranchName;
 use serde::Serialize;
@@ -165,6 +165,7 @@ fn inspect_limited(
 
     pending.reverse();
     let mut seen = HashMap::<GitId, GitKind>::new();
+    let mut streamed_bytes = 0u64;
     while let Some((id, expected)) = pending.pop() {
         if let Some(previous) = seen.get(&id) {
             if *previous != expected {
@@ -180,10 +181,29 @@ fn inspect_limited(
         }
         seen.insert(id, expected);
         let header = git.find_header(id).map_err(git_err)?;
-        if header.kind() != expected || header.size() > MAX_OBJECT_BYTES {
+        if header.kind() != expected {
             return Err(invalid(
                 "Git object has the wrong kind or exceeds the decoded size bound",
             ));
+        }
+        if header.size() > MAX_OBJECT_BYTES {
+            if preserve_metadata
+                && expected == GitKind::Blob
+                && matches!(header, gix::odb::find::Header::Loose { .. })
+            {
+                let Some(bytes) = streamed_bytes
+                    .checked_add(header.size())
+                    .filter(|&n| n <= DEFAULT_STREAMED_GIT_BLOBS)
+                else {
+                    report.result = GitInspectionResult::InspectionBudgetReached;
+                    break;
+                };
+                streamed_bytes = bytes;
+            } else {
+                return Err(invalid(
+                    "Git object has the wrong kind or exceeds the decoded size bound",
+                ));
+            }
         }
         if expected == GitKind::Blob {
             report.blob_headers += 1;
