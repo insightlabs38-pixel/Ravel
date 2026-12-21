@@ -1,0 +1,93 @@
+{
+  "deep_receiver_verified": true,
+  "exact_receipts_match": true,
+  "limits": "The paired absolute timings are specific to this filesystem and artifact. Packed checks still decode and verify both sides; this does not claim a zero-I/O push.",
+  "method": "Two interleaved exact pushes per binary in each cohort. The positive uses an actual 14.12 MB distributed Ravel build as a selected file in pinned QOI history. The control already has a different source pack but no packed occurrence of the incoming file.",
+  "miss_median_ms": {
+    "before": 140.0,
+    "candidate": 141.0
+  },
+  "native_base": "ec81f6110c7ab58dcf2623bd37309051bf164463aedbe512ab5ff72a52e9212b",
+  "native_miss_commit": "71b11bba1674ea564c1104416ffc23257e5c1eb0425dc10d2c512355a058b4ca",
+  "native_package_commit": "2147a49516dd7af1a04a3dcca17ff9921a167fbaff0d9c64623e689286756af4",
+  "package_bytes": 14122347,
+  "package_sha256": "4ce21c0aa1c61c19736056801caccaf02c47f62e57995aeba997d7f4e85538d4",
+  "paired": {
+    "miss": [
+      {
+        "added_allocated_pool_bytes": 1073152,
+        "arm": "before",
+        "decoded_package_sha256": "4ce21c0aa1c61c19736056801caccaf02c47f62e57995aeba997d7f4e85538d4",
+        "exact_objects": 3,
+        "logical_transfer_bytes": 1049314,
+        "ms": 131
+      },
+      {
+        "added_allocated_pool_bytes": 1073152,
+        "arm": "candidate",
+        "decoded_package_sha256": "4ce21c0aa1c61c19736056801caccaf02c47f62e57995aeba997d7f4e85538d4",
+        "exact_objects": 3,
+        "logical_transfer_bytes": 1049314,
+        "ms": 133
+      },
+      {
+        "added_allocated_pool_bytes": 1073152,
+        "arm": "candidate",
+        "decoded_package_sha256": "4ce21c0aa1c61c19736056801caccaf02c47f62e57995aeba997d7f4e85538d4",
+        "exact_objects": 3,
+        "logical_transfer_bytes": 1049314,
+        "ms": 149
+      },
+      {
+        "added_allocated_pool_bytes": 1073152,
+        "arm": "before",
+        "decoded_package_sha256": "4ce21c0aa1c61c19736056801caccaf02c47f62e57995aeba997d7f4e85538d4",
+        "exact_objects": 3,
+        "logical_transfer_bytes": 1049314,
+        "ms": 149
+      }
+    ],
+    "preverified": [
+      {
+        "added_allocated_pool_bytes": 14143488,
+        "arm": "before",
+        "decoded_package_sha256": "4ce21c0aa1c61c19736056801caccaf02c47f62e57995aeba997d7f4e85538d4",
+        "exact_objects": 3,
+        "logical_transfer_bytes": 14123040,
+        "ms": 230
+      },
+      {
+        "added_allocated_pool_bytes": 16384,
+        "arm": "candidate",
+        "decoded_package_sha256": "4ce21c0aa1c61c19736056801caccaf02c47f62e57995aeba997d7f4e85538d4",
+        "exact_objects": 3,
+        "logical_transfer_bytes": 14123040,
+        "ms": 157
+      },
+      {
+        "added_allocated_pool_bytes": 16384,
+        "arm": "candidate",
+        "decoded_package_sha256": "4ce21c0aa1c61c19736056801caccaf02c47f62e57995aeba997d7f4e85538d4",
+        "exact_objects": 3,
+        "logical_transfer_bytes": 14123040,
+        "ms": 129
+      },
+      {
+        "added_allocated_pool_bytes": 14143488,
+        "arm": "before",
+        "decoded_package_sha256": "4ce21c0aa1c61c19736056801caccaf02c47f62e57995aeba997d7f4e85538d4",
+        "exact_objects": 3,
+        "logical_transfer_bytes": 14123040,
+        "ms": 207
+      }
+    ]
+  },
+  "platform": "native Linux x86-64, allocated blocks read by du",
+  "preverified_median_ms": {
+    "before": 218.5,
+    "candidate": 143.0
+  },
+  "reproduce": "python3 scripts/local-receiver-pack-retention-holdout.py BEFORE CANDIDATE QOI_GIT QOI_COMMIT RAVEL_LINUX_PACKAGE",
+  "scope": "A live native filesystem receiver can retain an already verified packed record instead of writing a loose shadow. The source payload, existing receiver payload, types, refs, decoded budget and logical transfer receipts remain checked. The compatibility loose clone does not use this policy.",
+  "source_git": "ffb2d2cb74a1de60819b21b939f7209aa53e91c1"
+}

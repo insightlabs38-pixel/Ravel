@@ -1149,18 +1149,6 @@ mod transfer_interruption_tests {
         remote
             .push(&repo, &Revision::Commit(next), &main, Some(first))
             .unwrap();
-        let forget_fixture_duplicate = |id: ObjectId| {
-            let text = id.to_string();
-            fs::remove_file(
-                seeded
-                    .join("data/.ravel/pool/objects")
-                    .join(&text[..2])
-                    .join(&text[2..]),
-            )
-            .unwrap();
-            remote.store.verify(true).unwrap();
-        };
-        forget_fixture_duplicate(needed);
         assert!(!remote.store.pool().contains_loose_record(needed).unwrap());
 
         let cut_target = root.join("interrupted");
@@ -1244,7 +1232,13 @@ mod transfer_interruption_tests {
         remote
             .push(&repo, &Revision::Commit(third), &main, Some(next))
             .unwrap();
-        forget_fixture_duplicate(superseded);
+        assert!(
+            !remote
+                .store
+                .pool()
+                .contains_loose_record(superseded)
+                .unwrap()
+        );
         let fallback = root.join("cover-not-exact");
         assert!(matches!(
             remote
@@ -1282,6 +1276,89 @@ mod transfer_interruption_tests {
         };
         assert_eq!(repacked.pack.pack, replacement);
         assert!(repacked.additional_packs.is_empty());
+    }
+
+    #[test]
+    fn local_push_reuses_checked_receiver_pack_without_skipping_source_or_budget_proof() {
+        use crate::blob_pack::{BlobPack, PackEncoding};
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let source = root.join("source");
+        fs::create_dir(&source).unwrap();
+        let repo = Repository::initialize(&source).unwrap();
+        let branch: BranchName = "main".parse().unwrap();
+        let base = commit(&repo, "before.txt", b"prior immutable text");
+        let body = vec![b'R'; 8 << 20];
+        let tip = commit(&repo, "retained.bin", &body);
+        let packed = root.join("packed");
+        let plain = root.join("plain");
+        let receiver = LocalRemote::initialize(&packed).unwrap();
+        let control = LocalRemote::initialize(&plain).unwrap();
+        for remote in [&receiver, &control] {
+            remote
+                .push(&repo, &Revision::Commit(base), &branch, None)
+                .unwrap();
+        }
+        let exact = control
+            .push(&repo, &Revision::Commit(tip), &branch, Some(base))
+            .unwrap();
+        let id = crate::object::blob_id(&body);
+        let donor = root.join("donor.pack");
+        BlobPack::write_encoded(repo.pool(), vec![id], &donor, PackEncoding::Raw).unwrap();
+        let attached = receiver.store.pool().attach_blob_pack(&donor).unwrap();
+        let installed = receiver
+            .store
+            .pool()
+            .root()
+            .join("packs")
+            .join(format!("{}.pack", attached.pack));
+        assert!(!receiver.store.pool().contains_loose_record(id).unwrap());
+        let assert_unchanged = || {
+            assert_eq!(receiver.head(&branch).unwrap(), Some(base));
+            assert!(!receiver.store.pool().contains_loose_record(id).unwrap());
+        };
+        let push = |budget| {
+            receiver.push_with_budget(&repo, &Revision::Commit(tip), &branch, Some(base), budget)
+        };
+
+        assert!(push(Some(exact.payload_bytes - 1)).is_err());
+        assert_unchanged();
+        let text = id.to_string();
+        let loose = repo
+            .pool()
+            .root()
+            .join("objects")
+            .join(&text[..2])
+            .join(&text[2..]);
+        let original = fs::read(&loose).unwrap();
+        let mut damage = original.clone();
+        *damage.last_mut().unwrap() ^= 1;
+        fs::write(&loose, damage).unwrap();
+        assert!(push(None).is_err());
+        assert_unchanged();
+        fs::write(&loose, original).unwrap();
+
+        let original = fs::read(&installed).unwrap();
+        let mut damage = original.clone();
+        let offset = original
+            .windows(32)
+            .position(|bytes| bytes == [b'R'; 32])
+            .unwrap();
+        damage[offset + 4] ^= 1;
+        fs::write(&installed, damage).unwrap();
+        assert!(push(None).is_err());
+        assert_unchanged();
+        fs::write(&installed, original).unwrap();
+
+        let proof = push(Some(exact.payload_bytes)).unwrap();
+        assert_eq!(proof.payload_bytes, exact.payload_bytes);
+        assert_eq!(proof.objects, exact.objects);
+        assert_eq!(proof.commit, exact.commit);
+        assert_eq!(proof.base, exact.base);
+        assert_eq!(receiver.head(&branch).unwrap(), Some(tip));
+        assert!(!receiver.store.pool().contains_loose_record(id).unwrap());
+        repo.verify(true).unwrap();
+        receiver.store.verify(true).unwrap();
     }
 
     fn commit(repo: &Repository, file: &str, data: &[u8]) -> ObjectId {

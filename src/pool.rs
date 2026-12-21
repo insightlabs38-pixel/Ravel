@@ -131,6 +131,35 @@ impl RecordPopulation<'_> {
         Ok(())
     }
 
+    /// Live filesystem exchanges need not create a loose shadow over a
+    /// verified packed destination. Preserve the incoming source proof and
+    /// its original decoded charge even when no bytes need to be written.
+    pub(crate) fn copy_local_blob_preserving_pack(
+        &mut self,
+        source: &LoosePool,
+        expected: ObjectId,
+        budget: impl FnOnce(u64) -> io::Result<()>,
+    ) -> io::Result<()> {
+        if self.pool.contains_loose_record(expected)? {
+            return self.copy_exact_blob(source, expected, budget);
+        }
+        let Some(pack) = self.pool.catalog.lookup(self.pool.root(), expected)? else {
+            return self.copy_exact_blob(source, expected, budget);
+        };
+        let retained = pack
+            .record_length(expected)
+            .map_err(pack_catalog::authority_error)?;
+        source.copy_framed_blob(expected, &mut io::sink(), |length, _| {
+            budget(length)?;
+            if length != retained {
+                return invalid("source Blob length does not match its retained receiver pack");
+            }
+            Ok(())
+        })?;
+        pack.copy_blob(expected, &mut io::sink())
+            .map_err(pack_catalog::authority_error)
+    }
+
     /// Install an already complete record from a private, owned patch
     /// scratch pool on the destination volume. The proof is rechecked before
     /// introducing a live name. Existing immutable names are not replaced.

@@ -400,10 +400,20 @@ fn copy_local_objects_with(
         return Err(invalid("local transfer object count exceeds bounds"));
     }
     let mut total = 0;
-    copy_local_records(
+    // Probe once: the ordinary uncompressed destination has no pack
+    // catalog and should not pay a negative lookup for each incoming Blob.
+    let packed_receiver = match fs::symlink_metadata(into.pool().root().join("packs/state.sqlite"))
+    {
+        Ok(meta) if meta.is_file() => true,
+        Ok(_) => return Err(invalid("live receiver Blob catalog index is not ordinary")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error),
+    };
+    copy_local_records_with(
         source.pool(),
         &mut into.pool().record_population(),
         needed.iter(),
+        packed_receiver,
         |n| add_local_transfer_budget(&mut total, n, budget),
     )?;
     let received = if let Some(previous) = &previous {
@@ -429,11 +439,25 @@ pub(crate) fn copy_local_records<'a>(
     source: &LoosePool,
     population: &mut RecordPopulation<'_>,
     records: impl Iterator<Item = (&'a ObjectId, &'a Kind)>,
+    reserve: impl FnMut(u64) -> io::Result<()>,
+) -> io::Result<()> {
+    copy_local_records_with(source, population, records, false, reserve)
+}
+
+fn copy_local_records_with<'a>(
+    source: &LoosePool,
+    population: &mut RecordPopulation<'_>,
+    records: impl Iterator<Item = (&'a ObjectId, &'a Kind)>,
+    preserve_receiver_packs: bool,
     mut reserve: impl FnMut(u64) -> io::Result<()>,
 ) -> io::Result<()> {
     for (&id, &kind) in records {
         if kind == Kind::Blob {
-            population.copy_exact_blob(source, id, &mut reserve)?;
+            if preserve_receiver_packs {
+                population.copy_local_blob_preserving_pack(source, id, &mut reserve)?;
+            } else {
+                population.copy_exact_blob(source, id, &mut reserve)?;
+            }
         } else {
             let object = source.get_metadata(id, kind)?;
             let encoded = object.canonical().map_err(io::Error::other)?;

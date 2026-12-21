@@ -94,8 +94,9 @@ with tempfile.TemporaryDirectory(prefix="ravel-pack-forest-") as folder:
     run(candidate, owner, "pack", "extract", retained, selected, "--into", recovered)
     assert recovered.read_bytes() == payload
     duplicate = remote / "data/.ravel/pool/objects" / selected[:2] / selected[2:]
-    assert duplicate.is_file() and not duplicate.is_symlink()
-    duplicate.unlink()
+    if duplicate.exists():
+        assert duplicate.is_file() and not duplicate.is_symlink()
+        duplicate.unlink()
     run(candidate, remote / "data", "verify", "--deep")
 
     for source in (owner, other, extension):
