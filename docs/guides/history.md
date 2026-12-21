@@ -105,17 +105,20 @@ value spans and preserves comments, ordering, and formatting outside
 them when one layout is unambiguous. It does not rewrite the whole
 manifest into a canonical format.
 
-Adding, removing, or renaming keys still requires ordinary resolution
-when the committed layouts disagree. Ordinary arrays and inline tables
-are single values. For arrays of tables, Ravel can align rows when all
-three versions have the same set of distinct string `name` values.
-Membership changes and unnamed or duplicate-name rows remain opaque.
-A single unambiguous row reordering can be retained; conflicting
-reorderings or edits to the same value are not guessed. A
+Ravel can retain additions or removals from one complete, unambiguous
+layout while incorporating independent value edits from the other side.
+If a removed value was edited independently, or both sides changed
+their layouts in different ways, use ordinary resolution. Ordinary
+arrays and inline tables are single values. For arrays of tables, the
+same rule applies to rows with distinct string `name` values.
+Unnamed or duplicate-name rows remain opaque. A single unambiguous
+row ordering can be kept; competing orders are not guessed. A
 [ripgrep Cargo.toml rehearsal](../internal/development/planning/research/vcs/TOML_SPAN_MERGE_RIPGREP.json)
 recovered both values and a moved field's comment after Git's text
 merge reported a conflict. Validate the result normally: disjoint
-keys can still affect each other at build time.
+keys can still affect each other at build time. A [separate membership rehearsal](../internal/development/planning/research/vcs/TOML_MEMBERSHIP_RIPGREP.json)
+kept a new release-profile key and its comment alongside the other
+side's debug setting. Cargo accepted the exact result offline.
 
 A conflict draft can be aborted before file application begins. Once a
 checked transition starts, use the documented continuation instead of

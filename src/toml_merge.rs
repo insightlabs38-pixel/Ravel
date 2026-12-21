@@ -1,6 +1,6 @@
 //! A conservative TOML value merge using source spans, not reserialization.
-//! Only existing values are moved. Independent wire layout edits are kept
-//! from one unambiguous side, rather than discarding comments or order.
+//! One exact outer layout contributes its comments, key membership, and
+//! ordering. Only known value spans are replaced, without reserialization.
 use crate::{
     format::Mode,
     merge_state::{FileResolution, MAX_FILE_RESOLUTIONS, MAX_RESOLUTION_BYTES},
@@ -87,8 +87,8 @@ impl<'a> Layout<'a> {
         })
     }
 
-    fn values(&self, path: &KeyPath) -> &str {
-        &self.input[self.ranges[path].clone()]
+    fn value(&self, path: &KeyPath) -> Option<&str> {
+        self.ranges.get(path).map(|span| &self.input[span.clone()])
     }
 
     fn outer_chunks(&self) -> impl Iterator<Item = &str> {
@@ -235,13 +235,17 @@ fn plan_values(base: &str, ours: &str, theirs: &str) -> io::Result<Plan> {
     for (document, candidates) in documents.iter().zip(&mut names) {
         scan_arrays(document.as_table(), &mut Vec::new(), candidates)?;
     }
-    // Only align arrays whose full identity set is the same on all sides.
-    // Membership changes use the old opaque layout comparison. Order and
-    // all comments also stay subject to the outer-layout agreement.
+    // Only align named arrays when an existing side supplies the complete
+    // membership: one side retains the original identities, or both sides
+    // agree. The exact order and comments still come from the one layout
+    // accepted below; there is no general array insertion or reordering rule.
     let arrays = names[0]
         .iter()
-        .filter(|(path, keys)| {
-            names[1].get(*path) == Some(*keys) && names[2].get(*path) == Some(*keys)
+        .filter(|(path, base)| {
+            names[1]
+                .get(*path)
+                .zip(names[2].get(*path))
+                .is_some_and(|(ours, theirs)| ours == theirs || ours == *base || theirs == *base)
         })
         .map(|(path, _)| path.clone())
         .collect();
@@ -255,11 +259,6 @@ fn plan_values(base: &str, ours: &str, theirs: &str) -> io::Result<Plan> {
         conflicts: Vec::new(),
         layout_conflict: Some(why),
     };
-    if !base.ranges.keys().eq(ours.ranges.keys()) || !base.ranges.keys().eq(theirs.ranges.keys()) {
-        return Ok(unresolved(
-            "key membership changed; leave additions, deletions and renames to ordinary file resolution",
-        ));
-    }
     let template = if ours.same_layout(&theirs) || theirs.same_layout(&base) {
         &ours
     } else if ours.same_layout(&base) {
@@ -271,16 +270,26 @@ fn plan_values(base: &str, ours: &str, theirs: &str) -> io::Result<Plan> {
     };
     let mut selected = BTreeMap::new();
     let mut conflicts = Vec::new();
-    for key in base.ranges.keys() {
-        let original = base.values(key);
-        let local = ours.values(key);
-        let incoming = theirs.values(key);
-        if local == incoming || incoming == original {
-            selected.insert(key.clone(), local);
+    let all_keys: BTreeSet<_> = base
+        .ranges
+        .keys()
+        .chain(ours.ranges.keys())
+        .chain(theirs.ranges.keys())
+        .collect();
+    for key in all_keys {
+        let original = base.value(key);
+        let local = ours.value(key);
+        let incoming = theirs.value(key);
+        let merged = if local == incoming || incoming == original {
+            local
         } else if local == original {
-            selected.insert(key.clone(), incoming);
+            incoming
         } else {
             conflicts.push(display_path(key));
+            continue;
+        };
+        if let Some(value) = merged {
+            selected.insert(key, value);
         }
     }
     if !conflicts.is_empty() {
@@ -289,6 +298,11 @@ fn plan_values(base: &str, ours: &str, theirs: &str) -> io::Result<Plan> {
             conflicts,
             layout_conflict: None,
         });
+    }
+    if !selected.keys().copied().eq(template.ranges.keys()) {
+        return Ok(unresolved(
+            "resolved key membership does not fit a complete existing layout",
+        ));
     }
     let mut output = String::new();
     let mut stop = 0;
@@ -305,7 +319,7 @@ fn plan_values(base: &str, ours: &str, theirs: &str) -> io::Result<Plan> {
         || check
             .ranges
             .keys()
-            .any(|key| check.values(key) != selected[key])
+            .any(|key| check.value(key) != Some(selected[key]))
     {
         return Err(invalid(
             "patched TOML values did not reparse at the exact keys and layout",
@@ -531,6 +545,37 @@ mod tests {
     }
 
     #[test]
+    fn one_named_membership_change_reuses_the_complete_template_and_preserves_comments() {
+        let first = "# keep the build comment\n[[tasks]]\nname = 'build'\ntimeout = 10\n";
+        let dropped = "# old optional task\n[[tasks]]\nname = 'old'\ntimeout = 15\n";
+        let added = "# newly reviewed task\n[[tasks]]\nname = 'verify'\ntimeout = 20\n";
+        let base = format!("{first}{dropped}");
+        let structure = format!("{first}{added}");
+        let value = base.replace("timeout = 10", "timeout = 30");
+        let expected = structure.replace("timeout = 10", "timeout = 30");
+        for (left, right) in [(&structure, &value), (&value, &structure)] {
+            assert_eq!(
+                plan_values(&base, left, right).unwrap().merged.as_deref(),
+                Some(expected.as_str())
+            );
+        }
+        let modify_removed = base.replace("timeout = 15", "timeout = 40");
+        let conflict = plan_values(&base, &structure, &modify_removed).unwrap();
+        assert!(conflict.merged.is_none());
+        assert_eq!(
+            conflict.conflicts,
+            vec![vec!["tasks", "[name=\"old\"]", "timeout"]]
+        );
+        let different_layout = format!("{dropped}{first}");
+        assert!(
+            plan_values(&base, &structure, &different_layout)
+                .unwrap()
+                .layout_conflict
+                .is_some()
+        );
+    }
+
+    #[test]
     fn quoted_dotted_key_does_not_alias_a_key_in_a_nested_table() {
         let a = "\"a.b\" = 1\n[a]\nb = 2\n";
         let b = "\"a.b\" = 3\n[a]\nb = 2\n";
@@ -547,7 +592,11 @@ mod tests {
         let comment = plan_values("x=0\n", "# first\nx=0\n", "# second\nx=0\n").unwrap();
         assert!(comment.layout_conflict.is_some() && comment.merged.is_none());
         let membership = plan_values("x=0\n", "x=0\ny=1\n", "x=2\n").unwrap();
-        assert!(membership.layout_conflict.is_some());
+        assert_eq!(membership.merged.as_deref(), Some("x=2\ny=1\n"));
+        let both_new = plan_values("x=0\n", "x=0\ny=1\n", "x=0\nz=2\n").unwrap();
+        assert!(both_new.layout_conflict.is_some() && both_new.merged.is_none());
+        let modified_delete = plan_values("x=0\ny=1\n", "x=0\n", "x=0\ny=2\n").unwrap();
+        assert_eq!(modified_delete.conflicts, vec![vec!["y"]]);
         let inline = plan_values("x={a=1,b=2}\n", "x={a=3,b=2}\n", "x={a=1,b=4}\n").unwrap();
         assert_eq!(inline.conflicts, vec![vec!["x"]]);
         let array_layout = plan_values(
