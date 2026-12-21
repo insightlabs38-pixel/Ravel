@@ -184,6 +184,33 @@ if [[ "${RAVEL_WIDE_RELEASE_S3:-0}" == 1 ]]; then
         test "$(sha256sum "$d/source-history/old-input.bin" |cut -d' ' -f1)" = "$payload_hash"
         source_only_receipt=$(jq -cn --slurpfile first "$d/source-first.json" --slurpfile retry "$d/source-retry.json" \
             '{full_fetch_refused_missing_output:true,exact_history:true,initial:$first[0],retry:$retry[0]}')
+        if [[ "${RAVEL_S3_CHECK_RELEASE_CAPSULE:-0}" == 1 ]]; then
+            for mode in first retry; do
+                remote release-fetch-source "$archive" --capsule --packed-source \
+                    --into "$d/capsule-$mode" --source-wire-budget "$wire" --source-byte-budget "$budget" \
+                    --transfer-byte-budget "$wire" --resume-dir "$d/capsule-resume" >"$d/capsule-$mode.json"
+                for name in REPRODUCTION.json source.rvp; do
+                    cmp "$d/archive-offline/$name" "$d/capsule-$mode/$name"
+                done
+                test "$(find "$d/capsule-$mode" -mindepth 1 -maxdepth 1 -type f | wc -l)" -eq 2
+            done
+            jq -e --argjson wire "$wire" '.resume_parts | .fetched_bytes == $wire
+                and .fetched_parts > 0 and .reused_parts == 0' "$d/capsule-first.json" >/dev/null
+            jq -e --argjson wire "$wire" '.resume_parts | .reused_bytes == $wire
+                and .fetched_parts == 0 and .fetched_bytes == 0' "$d/capsule-retry.json" >/dev/null
+            [ "$wire" -le "$((8 << 20))" ] || jq -e '.resume_parts.fetched_parts >= 2' "$d/capsule-first.json" >/dev/null
+            env -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY -u AWS_SESSION_TOKEN "$bin" --json \
+                project rebuild-release-archive "$d/capsule-first" --expect "$archive" --source-only \
+                --trusted-host --packed-source --source-wire-budget "$wire" --source-byte-budget "$budget" \
+                >"$d/capsule-rebuilt.json"
+            jq -e '.archive_rebuild | .matches and .archived_outputs == "manifest_only"
+                and (.publication_eligible | not) and (.rebuilt.full_coverage | not)
+                and .services[0].expected_artifact == .services[0].rebuilt_artifact' "$d/capsule-rebuilt.json" >/dev/null
+            source_only_receipt=$(jq -c --slurpfile first "$d/capsule-first.json" \
+                --slurpfile retry "$d/capsule-retry.json" --slurpfile build "$d/capsule-rebuilt.json" \
+                '. + {sealed_capsule:{first:$first[0].resume_parts,retry:$retry[0].resume_parts,
+                  exact_offline_rebuild:$build[0].archive_rebuild.services[0]}}' <<<"$source_only_receipt")
+        fi
         signed -X PUT --data-binary @"$d/archive-offline/blobs/$body" "$output_key" >/dev/null
     fi
     deny 'wire byte budget' remote release-fetch "$archive" --into "$d/wire-remote-refused" \

@@ -17,6 +17,13 @@ use std::collections::BTreeSet;
 
 const MAX_WIRE_DESCRIPTOR: usize = 8 << 20;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReleaseSourceForm {
+    #[default]
+    NativeProject,
+    SealedCapsule,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WireRelease {
@@ -372,6 +379,27 @@ impl S3Remote {
         packed: bool,
         resume: Option<&Path>,
     ) -> io::Result<(ReleaseSourceRecovery, Option<ResumePartStats>)> {
+        self.fetch_release_source_profile(
+            id,
+            into,
+            source_budget,
+            packed,
+            resume,
+            ReleaseSourceForm::NativeProject,
+        )
+    }
+
+    /// A sealed source capsule preserves the original manifest and source bytes
+    /// for independent offline comparison. It is not a complete release archive.
+    pub fn fetch_release_source_profile(
+        &self,
+        id: ObjectId,
+        into: &Path,
+        source_budget: ReleaseSourceBudget,
+        packed: bool,
+        resume: Option<&Path>,
+        form: ReleaseSourceForm,
+    ) -> io::Result<(ReleaseSourceRecovery, Option<ResumePartStats>)> {
         if !cfg!(any(target_os = "linux", target_os = "macos", windows)) {
             return Err(invalid(
                 "release source transfer requires atomic new-directory publication",
@@ -388,9 +416,45 @@ impl S3Remote {
             .ok_or_else(|| invalid("release source is absent from its exact descriptor"))?;
         self.admit_release_transfer([spec.bytes])?;
         let cache = self.release_resume(into, id, resume)?;
-        let body = SegmentReader::new(self, parts, spec.bytes, SegmentOwner::Release)?
+        let mut body = SegmentReader::new(self, parts, spec.bytes, SegmentOwner::Release)?
             .with_resume(cache.as_ref());
-        let proof = source.install(body, into, packed)?;
+        let proof = match form {
+            ReleaseSourceForm::NativeProject => source.install(body, into, packed)?,
+            ReleaseSourceForm::SealedCapsule => crate::bundle::restore_new(
+                into,
+                |private| {
+                    // Verify the exact file that will become visible, rather
+                    // than trusting a second remote read to match the first.
+                    let path = private.join(WIRE_SOURCE);
+                    {
+                        let mut destination = fs::File::create_new(&path)?;
+                        if io::copy(&mut body, &mut destination)? != spec.bytes {
+                            return Err(invalid(
+                                "release source wire length differed from its seal",
+                            ));
+                        }
+                        destination.sync_all()?;
+                    }
+                    let check = tempfile::Builder::new()
+                        .prefix(".source-proof-")
+                        .tempdir_in(private)?;
+                    let proof = source.install(
+                        fs::File::open(&path)?,
+                        &check.path().join("project"),
+                        packed,
+                    )?;
+                    check.close()?;
+                    crate::io::publish_new(
+                        &private.join(WIRE_MANIFEST),
+                        descriptor.manifest.as_bytes(),
+                    )?;
+                    #[cfg(unix)]
+                    fs::File::open(private)?.sync_all()?;
+                    Ok(proof)
+                },
+                || {},
+            )?,
+        };
         Ok((proof, cache.as_ref().map(PartStage::stats)))
     }
 

@@ -919,9 +919,12 @@ struct S3ReleaseFetchSourceArgs {
     id: ObjectId,
     #[arg(long)]
     into: PathBuf,
-    /// Restore native source using independent packed repositories.
+    /// Verify native source using independent packed repositories.
     #[arg(long)]
     packed_source: bool,
+    /// Save the original manifest and sealed source for offline comparison instead of a Project.
+    #[arg(long)]
+    capsule: bool,
     #[arg(long)]
     resume_dir: Option<PathBuf>,
     #[arg(long, requires = "resume_dir")]
@@ -1701,21 +1704,34 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
             id,
             into,
             packed_source,
+            capsule,
             resume_dir,
             source_admission,
             ..
         }) => {
-            let (proof, stats) = remote.fetch_release_source(
+            use ravel::s3_remote::ReleaseSourceForm;
+            let form = if *capsule {
+                ReleaseSourceForm::SealedCapsule
+            } else {
+                ReleaseSourceForm::NativeProject
+            };
+            let (proof, stats) = remote.fetch_release_source_profile(
                 *id,
                 into,
                 (*source_admission).into(),
                 *packed_source,
                 resume_dir.as_deref(),
+                form,
             )?;
-            if let Some(stats) = stats {
-                json!({"schema":1,"release_source":proof,"resume_parts":stats})
+            let key = if *capsule {
+                "release_source_capsule"
             } else {
-                json!({"schema":1,"release_source":proof})
+                "release_source"
+            };
+            if let Some(stats) = stats {
+                json!({"schema":1,(key):proof,"resume_parts":stats})
+            } else {
+                json!({"schema":1,(key):proof})
             }
         }
         S3Command::ReleaseFetchOutputs(S3ReleaseFetchOutputsArgs {

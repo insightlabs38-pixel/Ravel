@@ -25,7 +25,7 @@ mod artifact;
 mod release;
 pub use crate::artifacts::ArtifactProjection;
 pub use artifact::ArtifactTransfer;
-pub use release::{ReleaseTransfer, RemoteReleaseAdmission};
+pub use release::{ReleaseSourceForm, ReleaseTransfer, RemoteReleaseAdmission};
 mod project_archive_store;
 pub use project_archive_store::{ProjectArchivePublication, ProjectArchivePushRequest};
 mod project_archive;

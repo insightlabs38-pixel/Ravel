@@ -1,0 +1,79 @@
+{
+  "provider": "RustFS 1.1.0, disposable native Linux loopback",
+  "small_exact_capsule": {
+    "archive": "6e4bda576e771ee43b000e20e34fa6d178955e2dbdfb5c4159bbf3860db5bd0f",
+    "snapshot": "4d5907ffe12bd4635589d314347fee43c4c6928962d8252e412921390966c613",
+    "downloaded_sealed_source_bytes": 1532,
+    "full_release_refused_missing_original_body": true,
+    "one_byte_short_refused": true,
+    "first": {
+      "fetched_bytes": 1532,
+      "fetched_parts": 1,
+      "retained_bytes": 1532,
+      "reused_bytes": 0,
+      "reused_parts": 0
+    },
+    "retry": {
+      "fetched_bytes": 0,
+      "fetched_parts": 0,
+      "retained_bytes": 1532,
+      "reused_bytes": 1532,
+      "reused_parts": 1
+    },
+    "rebuilt": {
+      "expected_artifact": "1ff53311d53277b22041afe8b14038cb4c0222277721b1a91113cc034e8514c8",
+      "matches": true,
+      "output_comparison": {
+        "differences": 0,
+        "files": [],
+        "omitted": 0
+      },
+      "rebuilt_artifact": "1ff53311d53277b22041afe8b14038cb4c0222277721b1a91113cc034e8514c8",
+      "service": "page",
+      "task": "page"
+    },
+    "publication_eligible": false
+  },
+  "retained_ravel_plus_qoi": {
+    "git_sources": [
+      "8e84d382c52f5c51e728d262a9cc000898a55c63a0665519c6527c57ebd43718",
+      "ffb2d2cb74a1de60819b21b939f7209aa53e91c1"
+    ],
+    "source_repositories": 2,
+    "release": "a6b439f915ce705075f9d46d43ae7bf444cb5c23bcc1a4060f98000c7ee280a5",
+    "snapshot": "feb0134691a433fa0f10d7263c84db133a45c220805128b0118c99260bc57efd",
+    "source_objects": 10525,
+    "retained_historical_blob_bytes": 75497472,
+    "retained_sha256": "e7fa29f0969f5d64da47cbf193c23c194410c78f040f86831f0753a1f2898f26",
+    "sealed_source_wire_bytes": 11590572,
+    "full_fetch_refused_missing_output": true,
+    "artifacts_not_read": true,
+    "source_originals_offline": true,
+    "first": {
+      "fetched_bytes": 11590572,
+      "fetched_parts": 2,
+      "retained_bytes": 11590572,
+      "reused_bytes": 0,
+      "reused_parts": 0
+    },
+    "retry": {
+      "fetched_bytes": 0,
+      "fetched_parts": 0,
+      "retained_bytes": 11590572,
+      "reused_bytes": 11590572,
+      "reused_parts": 2
+    },
+    "exact_offline_rebuild": {
+      "expected_artifact": "e2ace080f078f13ddd979bc30be0279a78b96b9066a6fdaef6ec9e05d4a83454",
+      "matches": true,
+      "output_comparison": {
+        "differences": 0,
+        "files": [],
+        "omitted": 0
+      },
+      "rebuilt_artifact": "e2ace080f078f13ddd979bc30be0279a78b96b9066a6fdaef6ec9e05d4a83454",
+      "service": "site",
+      "task": "build"
+    }
+  }
+}
