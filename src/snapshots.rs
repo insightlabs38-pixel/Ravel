@@ -38,6 +38,7 @@ pub struct SnapshotIntent {
     pub phase: SnapshotPhase,
     pub snapshot: Snapshot,
     pub revert_of: Option<ObjectId>,
+    pub revert_components: Vec<Uuid>,
     pub workspace_origin: Option<Uuid>,
     pub workspace_base: Option<ObjectId>,
 }
@@ -58,6 +59,7 @@ enum SnapshotOrigin<'a> {
     Revert {
         target: ObjectId,
         manifest: ObjectId,
+        components: &'a BTreeSet<Uuid>,
     },
     Tracking {
         manifest: ObjectId,
@@ -728,6 +730,34 @@ impl Project {
         expected: ObjectId,
         target: &SnapshotSelector,
     ) -> io::Result<SnapshotIntent> {
+        self.prepare_snapshot_revert_selection(reference, expected, target, None)
+    }
+
+    /// Revert exact selected pins to one published ancestor, while retaining
+    /// all other pins from the expected current Snapshot. No owner ref moves.
+    pub fn prepare_snapshot_revert_components(
+        &self,
+        reference: &BranchName,
+        expected: ObjectId,
+        target: &SnapshotSelector,
+        components: &[String],
+        include_dependencies: bool,
+    ) -> io::Result<SnapshotIntent> {
+        self.prepare_snapshot_revert_selection(
+            reference,
+            expected,
+            target,
+            Some((components, include_dependencies)),
+        )
+    }
+
+    fn prepare_snapshot_revert_selection(
+        &self,
+        reference: &BranchName,
+        expected: ObjectId,
+        target: &SnapshotSelector,
+        selection: Option<(&[String], bool)>,
+    ) -> io::Result<SnapshotIntent> {
         let mut db = self.connection()?;
         let tx = db.transaction().map_err(sql_error)?;
         if read_ref(&tx, reference)? != Some(expected) {
@@ -742,9 +772,11 @@ impl Project {
         let manifest = load_current(&tx)?;
         let parent =
             read_snapshot(&tx, expected)?.ok_or_else(|| invalid("missing current Snapshot"))?;
-        if selected.manifest != manifest.id || parent.manifest != manifest.id {
+        if parent.manifest != manifest.id
+            || (selection.is_none() && selected.manifest != manifest.id)
+        {
             return Err(stale(
-                "Snapshot revert requires the same exact Project composition",
+                "Snapshot revert requires the expected current composition; a whole revert also requires the same historical composition",
             ));
         }
         let mut ancestor = parent.parents.first().copied();
@@ -770,13 +802,36 @@ impl Project {
             }
             ancestor = earlier.parents.first().copied();
         }
-        let overrides = manifest
-            .manifest
-            .components
-            .iter()
-            .zip(&selected.pins)
-            .map(|(component, pin)| (component.name.clone(), Revision::Commit(pin.commit)))
-            .collect();
+        let selected_components = selection
+            .map(|(paths, dependencies)| {
+                crate::project_workspace::select_components(&manifest.manifest, paths, dependencies)
+            })
+            .transpose()?
+            .unwrap_or_default();
+        let historical: BTreeMap<_, _> = selected.pins.iter().map(|p| (p.component, p)).collect();
+        let current: BTreeMap<_, _> = parent.pins.iter().map(|p| (p.component, p)).collect();
+        let mut overrides = BTreeMap::new();
+        let mut changed = false;
+        for component in &manifest.manifest.components {
+            if !selected_components.is_empty() && !selected_components.contains(&component.id) {
+                continue;
+            }
+            let pin = historical
+                .get(&component.id)
+                .ok_or_else(|| invalid("Snapshot revert target is missing a selected component"))?;
+            if pin.repository != component.repository {
+                return Err(invalid(
+                    "Snapshot revert target names a different repository",
+                ));
+            }
+            changed |= current.get(&component.id) != Some(pin);
+            overrides.insert(component.name.clone(), Revision::Commit(pin.commit));
+        }
+        if !selected_components.is_empty() && !changed {
+            return Err(invalid(
+                "selected components already have the ancestor's exact pins",
+            ));
+        }
         tx.commit().map_err(sql_error)?;
         self.prepare_snapshot_inner(
             reference,
@@ -785,6 +840,7 @@ impl Project {
             SnapshotOrigin::Revert {
                 target: selected.id,
                 manifest: manifest.id,
+                components: &selected_components,
             },
         )
     }
@@ -877,17 +933,18 @@ impl Project {
             }
             _ => None,
         };
-        let revert_of = match origin {
+        let (revert_of, revert_components) = match origin {
             SnapshotOrigin::Revert {
                 target,
                 manifest: captured,
+                components,
             } => {
                 if manifest.id != captured {
                     return Err(stale("Project composition changed during Snapshot revert"));
                 }
-                Some(target)
+                (Some(target), components.iter().copied().collect::<Vec<_>>())
             }
-            _ => None,
+            _ => (None, Vec::new()),
         };
         tx.commit().map_err(sql_error)?;
         let prior: BTreeMap<_, _> = parent
@@ -1060,6 +1117,23 @@ impl Project {
             )
             .map_err(sql_error)?;
         }
+        if !revert_components.is_empty() {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS snapshot_revert_scopes(
+                    operation TEXT PRIMARY KEY REFERENCES snapshot_reverts(operation),
+                    components TEXT NOT NULL CHECK(length(components) BETWEEN 3 AND 40960)
+                ) WITHOUT ROWID, STRICT;",
+            )
+            .map_err(sql_error)?;
+            tx.execute(
+                "INSERT INTO snapshot_revert_scopes VALUES(?1,?2)",
+                params![
+                    op.to_string(),
+                    serde_json::to_string(&revert_components).map_err(io::Error::other)?
+                ],
+            )
+            .map_err(sql_error)?;
+        }
         // A crash or uncertain commit may already have made the intent visible.
         // Keep all roots in that case; abort or publication releases them.
         roots.keep = true;
@@ -1071,6 +1145,7 @@ impl Project {
             phase: SnapshotPhase::Prepared,
             snapshot,
             revert_of,
+            revert_components,
             workspace_origin: workspace_source.map(|(workspace, _)| workspace),
             workspace_base: workspace_source
                 .and_then(|(_, base)| (Some(base) != expected).then_some(base)),
@@ -1206,6 +1281,7 @@ impl Project {
             || durable.reference != intent.reference
             || durable.expected != intent.expected
             || durable.revert_of != intent.revert_of
+            || durable.revert_components != intent.revert_components
             || durable.workspace_origin != intent.workspace_origin
             || durable.workspace_base != intent.workspace_base
             || load_current(&tx)?.id != intent.snapshot.manifest
@@ -1572,13 +1648,31 @@ pub(crate) fn read_intent(c: &Connection, operation: Uuid) -> io::Result<Option<
     } else {
         None
     };
+    let revert_components = if revert_of.is_some() {
+        read_revert_scope(c, operation)?
+    } else {
+        Vec::new()
+    };
     if let Some(target) = revert_of {
         let earlier =
             read_snapshot(c, target)?.ok_or_else(|| invalid("missing Snapshot revert target"))?;
-        if earlier.manifest != snapshot.manifest || earlier.pins != snapshot.pins {
-            return Err(invalid(
-                "Snapshot revert target does not match the prepared pins",
-            ));
+        if revert_components.is_empty() {
+            if earlier.manifest != snapshot.manifest {
+                return Err(invalid(
+                    "Snapshot revert target has a different composition",
+                ));
+            }
+            if earlier.pins != snapshot.pins {
+                return Err(invalid(
+                    "Snapshot revert target does not match the prepared pins",
+                ));
+            }
+        } else {
+            let expected =
+                expected.ok_or_else(|| invalid("scoped revert is missing its parent"))?;
+            let parent = read_snapshot(c, expected)?
+                .ok_or_else(|| invalid("missing Snapshot scoped revert parent"))?;
+            verify_scoped_revert_pins(&snapshot, &parent, &earlier, &revert_components)?;
         }
     }
     let has_workspace: bool = c.query_row(
@@ -1635,9 +1729,85 @@ pub(crate) fn read_intent(c: &Connection, operation: Uuid) -> io::Result<Option<
         phase,
         snapshot,
         revert_of,
+        revert_components,
         workspace_origin,
         workspace_base,
     }))
+}
+
+fn read_revert_scope(c: &Connection, operation: Uuid) -> io::Result<Vec<Uuid>> {
+    let exists: bool = c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='snapshot_revert_scopes')",
+        [],
+        |row| row.get(0),
+    ).map_err(sql_error)?;
+    if !exists {
+        return Ok(Vec::new());
+    }
+    let Some(encoded): Option<String> = c
+        .query_row(
+            "SELECT components FROM snapshot_revert_scopes WHERE operation=?1",
+            [operation.to_string()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql_error)?
+    else {
+        return Ok(Vec::new());
+    };
+    if encoded.len() > 40960 {
+        return Err(invalid("invalid Snapshot scoped revert receipt"));
+    }
+    let ids: Vec<Uuid> = serde_json::from_str(&encoded).map_err(io::Error::other)?;
+    if ids.is_empty() || ids.len() > 1024 || ids.windows(2).any(|p| p[0] >= p[1]) {
+        return Err(invalid("invalid Snapshot scoped revert component sequence"));
+    }
+    Ok(ids)
+}
+
+fn verify_scoped_revert_pins(
+    prepared: &Snapshot,
+    parent: &Snapshot,
+    earlier: &Snapshot,
+    selected: &[Uuid],
+) -> io::Result<()> {
+    if prepared.manifest != parent.manifest || prepared.pins.len() != parent.pins.len() {
+        return Err(invalid(
+            "Snapshot scoped revert does not retain the current composition",
+        ));
+    }
+    let historical: BTreeMap<_, _> = earlier.pins.iter().map(|p| (p.component, p)).collect();
+    let mut seen = 0usize;
+    let mut changed = false;
+    for (pin, current) in prepared.pins.iter().zip(&parent.pins) {
+        let included = selected.binary_search(&pin.component).is_ok();
+        let expected = if included {
+            seen += 1;
+            let old = *historical.get(&pin.component).ok_or_else(|| {
+                invalid("Snapshot scoped revert is missing a historical component")
+            })?;
+            if old.repository != current.repository || old.component != current.component {
+                return Err(invalid(
+                    "Snapshot scoped revert changes the selected repository identity",
+                ));
+            }
+            changed |= current != old;
+            old
+        } else {
+            current
+        };
+        if pin != expected {
+            return Err(invalid(
+                "Snapshot scoped revert differs from its exact selected pins",
+            ));
+        }
+    }
+    if seen != selected.len() || !changed {
+        return Err(invalid(
+            "Snapshot scoped revert has no exact changed selection",
+        ));
+    }
+    Ok(())
 }
 
 fn read_pins(

@@ -1,0 +1,24 @@
+{
+  "base": "13444d216759891aab0baebb31a4ba4d252404b9501c879468441ae4407b8ac5",
+  "scenario": "Protected Project rollback app-only from a historical manifest without newer codec or support changes being undone. A fresh manifest-bound Run checks the exact selected and omitted inputs together.",
+  "reproduce": "python3 scripts/protected-scoped-revert-ravel-qoi.py RAVEL RAVEL_GIT 4f3229a684bb37d8e3199dda6edb552123de33da720477d13dad545b56852e1c QOI_GIT ffb2d2cb74a1de60819b21b939f7209aa53e91c1",
+  "controls": "Unqualified resume, prior Run, duplicate and unknown selectors, corrupt receipt, and mismatched historical pins must refuse. No owner ref, index or unrelated dirty file moves.",
+  "qualification": "Native Linux exact holdout and 24 focused integration tests, both strict lint profiles, 1 MiB stack. Windows considered separately.",
+  "receipt": {
+    "ancestor_snapshot": "b61ca11b1c3528f5832109866715e9b29dd9f07f916d0c6553f47adfb1bc307a",
+    "expected_snapshot": "55c103df1813af5e68649fb72212be574988499843afa91acbd91d0da2018d40",
+    "historical_manifest": "aec6918e469265856e380764878e1090aaa4f4ffaa51ab5034ccb3102a6d1540",
+    "native_refs_and_dirty_worktree_unchanged": true,
+    "output_artifact": "3efe5a26654f28c3a17f000f686b015fe57249accd254f0ef51508eb6fa4d607",
+    "output_sha256": "c48584919c31629581578f8c9fd476e14527b8d5b0592e4f87d712710e307df8",
+    "preserved_codec_commit": "1dc9f2ce3781baa2ccc25b38c40454b0072c18393f10c92b3137287e76367daa",
+    "preserved_current_policy_manifest": "c30ca768a1367088bd1c97ef030dca879e54631083d4e1bbcca4aeffab61994b",
+    "preserved_new_component_commit": "3e1768231288a3a432c6e2ba88b258fcc9b5deb5feac04d85bdddc15d90e13ef",
+    "published_scoped_revert": "0703db3303037a2b811643c8d97a08d3f0a637075866a8ea7daa3204ad5285e7",
+    "qoi_git": "ffb2d2cb74a1de60819b21b939f7209aa53e91c1",
+    "ravel_git": "4f3229a684bb37d8e3199dda6edb552123de33da720477d13dad545b56852e1c",
+    "restored_app_commit": "ebbe8d98f18bd226c1330df9d158d8d0551d85943d2ce860245ad54077edfbee",
+    "tested_run": "6452b764-912d-4faf-a8fd-cabf858a4886",
+    "unchecked_and_wrong_run_refused": true
+  }
+}

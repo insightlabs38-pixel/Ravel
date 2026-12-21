@@ -96,14 +96,21 @@ pub(crate) fn select_components(
         .collect();
     let mut selected = BTreeSet::new();
     for pick in picks {
-        let component = by_name
-            .get(pick.as_str())
-            .copied()
-            .or_else(|| {
-                pick.parse::<Uuid>()
-                    .ok()
-                    .and_then(|id| by_id.get(&id).copied())
-            })
+        let named = by_name.get(pick.as_str()).copied();
+        let identified = pick
+            .parse::<Uuid>()
+            .ok()
+            .and_then(|id| by_id.get(&id).copied());
+        if named
+            .zip(identified)
+            .is_some_and(|(name, id)| name.id != id.id)
+        {
+            return Err(invalid(
+                "component selector ambiguously matches a name and an ID",
+            ));
+        }
+        let component = named
+            .or(identified)
             .ok_or_else(|| missing("selected component is not in the pinned manifest"))?;
         if !selected.insert(component.id) {
             return Err(invalid("selection repeats the same component"));

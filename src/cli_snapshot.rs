@@ -46,13 +46,19 @@ pub(super) enum SnapshotCommand {
         #[arg(long)]
         expect_incoming: ObjectId,
     },
-    /// Prepare a new descendant that restores one exact ancestor's component pins.
+    /// Restore an ancestor's exact selected pins without rewinding Project history.
     PrepareRevert {
         target: SnapshotSelector,
         #[arg(long = "ref", default_value = "main")]
         reference: BranchName,
         #[arg(long)]
         expect: ObjectId,
+        /// Revert only these components (name or UUID); keep other current pins.
+        #[arg(long = "component")]
+        components: Vec<String>,
+        /// Include dependencies of the selected components in the revert.
+        #[arg(long, requires = "components")]
+        include_dependencies: bool,
     },
     /// Inspect one or all pending proposals.
     Pending { operation: Option<Uuid> },
@@ -368,8 +374,20 @@ pub(super) fn run(
             target,
             reference,
             expect,
+            components,
+            include_dependencies,
         } => {
-            let intent = project.prepare_snapshot_revert(reference, *expect, target)?;
+            let intent = if components.is_empty() {
+                project.prepare_snapshot_revert(reference, *expect, target)?
+            } else {
+                project.prepare_snapshot_revert_components(
+                    reference,
+                    *expect,
+                    target,
+                    components,
+                    *include_dependencies,
+                )?
+            };
             output_intent(cli, out, &intent)
         }
         SnapshotCommand::Resume {
@@ -693,7 +711,15 @@ pub(super) fn output_intent(
             intent.snapshot.id
         )?;
         if let Some(earlier) = intent.revert_of {
-            writeln!(out, "Restores exact component pins from {earlier}")?;
+            if intent.revert_components.is_empty() {
+                writeln!(out, "Restores exact component pins from {earlier}")?;
+            } else {
+                writeln!(
+                    out,
+                    "Restores {} selected exact component pins from {earlier}; other pins remain unchanged",
+                    intent.revert_components.len()
+                )?;
+            }
         }
         if let Some(workspace) = intent.workspace_origin {
             writeln!(out, "Captured from independent workspace {workspace}")?;
@@ -712,6 +738,9 @@ fn intent_json(intent: &SnapshotIntent) -> Value {
        "phase":match intent.phase {SnapshotPhase::Prepared=>"prepared",SnapshotPhase::Published=>"published",SnapshotPhase::Aborted=>"aborted"},
        "expected":intent.expected.map(|id|id.to_string()),"revert_of":intent.revert_of.map(|id|id.to_string()),
        "snapshot":snapshot_json(&intent.snapshot)});
+    if !intent.revert_components.is_empty() {
+        result["revert_components"] = json!(intent.revert_components);
+    }
     if let Some(workspace) = intent.workspace_origin {
         result["workspace_origin"] = json!(workspace);
     }

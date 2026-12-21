@@ -179,6 +179,185 @@ fn project_revert_prepares_exact_ancestor_pins_without_moving_component_branches
 }
 
 #[test]
+fn scoped_snapshot_revert_retains_newer_omitted_pins_with_exact_provenance() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    let app = Repository::initialize(&directory(root, "app")).unwrap();
+    let lib = Repository::initialize(&directory(root, "lib")).unwrap();
+    let docs = Repository::initialize(&directory(root, "docs")).unwrap();
+    let app_old = native(&app, b"old app");
+    let lib_old = native(&lib, b"old lib");
+    native(&docs, b"old docs");
+    let project_path = directory(root, "project");
+    let project = Project::initialize(&project_path, "scoped-revert").unwrap();
+    add(&project, &lib, "lib");
+    add(&project, &docs, "docs");
+    let lib_id = project
+        .manifest()
+        .unwrap()
+        .manifest
+        .components
+        .iter()
+        .find(|c| c.name == "lib")
+        .unwrap()
+        .id;
+    project
+        .add_component(
+            &app,
+            ComponentSpec {
+                name: "app".into(),
+                mount: "app".into(),
+                role: "source".into(),
+                requires: vec!["lib".into()],
+            },
+        )
+        .unwrap();
+    let manifest = project.manifest().unwrap();
+    let app_id = manifest
+        .manifest
+        .components
+        .iter()
+        .find(|c| c.name == "app")
+        .unwrap()
+        .id;
+    let docs_id = manifest
+        .manifest
+        .components
+        .iter()
+        .find(|c| c.name == "docs")
+        .unwrap()
+        .id;
+    let main = "main".parse().unwrap();
+    let first = project
+        .prepare_snapshot(&main, None, &BTreeMap::new())
+        .unwrap();
+    let old = project.resume_snapshot(first.operation).unwrap();
+    let app_new = native(&app, b"new app");
+    let lib_new = native(&lib, b"new lib");
+    let docs_new = native(&docs, b"new docs");
+    let stage = project
+        .prepare_snapshot(
+            &main,
+            Some(old.id),
+            &BTreeMap::from([
+                ("app".into(), Revision::Commit(app_new)),
+                ("lib".into(), Revision::Commit(lib_new)),
+                ("docs".into(), Revision::Commit(docs_new)),
+            ]),
+        )
+        .unwrap();
+    let current = project.resume_snapshot(stage.operation).unwrap();
+    fs::write(app.info().root.join("f"), b"dirty outside published pins").unwrap();
+    let invoking = |picks: &[String], dependencies| {
+        project.prepare_snapshot_revert_components(
+            &main,
+            current.id,
+            &ravel::snapshots::SnapshotSelector::Id(old.id),
+            picks,
+            dependencies,
+        )
+    };
+    assert!(invoking(&["app".into(), app_id.to_string()], false).is_err());
+    assert!(invoking(&["not-a-component".into()], false).is_err());
+    assert!(invoking(&[], false).is_err());
+
+    let old_text = old.id.to_string();
+    let current_text = current.id.to_string();
+    let single = cli(
+        &project_path,
+        &[
+            "project",
+            "snapshot",
+            "prepare-revert",
+            &old_text,
+            "--expect",
+            &current_text,
+            "--component",
+            "app",
+        ],
+    )["intent"]
+        .clone();
+    assert_eq!(single["revert_of"], old_text);
+    assert_eq!(single["revert_components"], serde_json::json!([app_id]));
+    for row in single["snapshot"]["pins"].as_array().unwrap() {
+        let component = row["component"].as_str().unwrap();
+        let expected = if component == app_id.to_string() {
+            app_old
+        } else if component == lib_id.to_string() {
+            lib_new
+        } else {
+            docs_new
+        };
+        assert_eq!(row["commit"], expected.to_string());
+    }
+    let single_op = single["operation"].as_str().unwrap();
+    cli(&project_path, &["project", "snapshot", "abort", single_op]);
+    let scope = invoking(&[app_id.to_string()], true).unwrap();
+    assert_eq!(scope.revert_of, Some(old.id));
+    assert_eq!(
+        scope
+            .revert_components
+            .iter()
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>(),
+        [app_id, lib_id].into_iter().collect()
+    );
+
+    let db = rusqlite::Connection::open(project_path.join(".ravel-project/state.sqlite")).unwrap();
+    let correct = serde_json::to_string(&scope.revert_components).unwrap();
+    db.execute(
+        "UPDATE snapshot_revert_scopes SET components=?1 WHERE operation=?2",
+        [
+            serde_json::to_string(&[docs_id]).unwrap(),
+            scope.operation.to_string(),
+        ],
+    )
+    .unwrap();
+    assert!(project.snapshot_intent(scope.operation).is_err());
+    assert!(project.resume_snapshot(scope.operation).is_err());
+    assert_eq!(project.snapshot_ref(&main).unwrap(), Some(current.id));
+    db.execute(
+        "UPDATE snapshot_revert_scopes SET components=?1 WHERE operation=?2",
+        [correct, scope.operation.to_string()],
+    )
+    .unwrap();
+    drop(db);
+
+    let published = Project::open(&project_path)
+        .unwrap()
+        .resume_snapshot(scope.operation)
+        .unwrap();
+    assert_eq!(published.parents, [current.id]);
+    for pin in &published.pins {
+        let expected = if pin.component == app_id {
+            app_old
+        } else if pin.component == lib_id {
+            lib_old
+        } else {
+            docs_new
+        };
+        assert_eq!(pin.commit, expected);
+    }
+    let cloned = root.join("project-output");
+    project
+        .materialize_snapshot(
+            &ravel::snapshots::SnapshotSelector::Id(published.id),
+            &cloned,
+        )
+        .unwrap();
+    assert_eq!(fs::read(cloned.join("app/f")).unwrap(), b"old app");
+    assert_eq!(fs::read(cloned.join("lib/f")).unwrap(), b"old lib");
+    assert_eq!(fs::read(cloned.join("docs/f")).unwrap(), b"new docs");
+    assert_eq!(app.read_branch(&main).unwrap(), Some(app_new));
+    assert_eq!(lib.read_branch(&main).unwrap(), Some(lib_new));
+    assert_eq!(docs.read_branch(&main).unwrap(), Some(docs_new));
+    assert_eq!(
+        fs::read(app.info().root.join("f")).unwrap(),
+        b"dirty outside published pins"
+    );
+}
+
+#[test]
 fn project_snapshot_refs_fork_exact_history_and_diverge_without_overwriting() {
     use std::{collections::BTreeMap, sync::Barrier};
     let t = tempfile::tempdir().unwrap();
