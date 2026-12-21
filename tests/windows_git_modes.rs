@@ -362,4 +362,72 @@ fn windows_reads_and_records_checked_worktree_links_without_following_them() {
         "assets"
     );
     git(&bare, &["fsck", "--full", "--strict"]);
+
+    // Lower the exact bare history into a fresh native worktree only
+    // with the checked-link policy. Failure never publishes a partial repo.
+    let denied = home.join("default-import-refused");
+    let normal = Command::new(env!("CARGO_BIN_EXE_ravel"))
+        .arg("--at")
+        .arg(home)
+        .args([
+            "git",
+            "import",
+            bare.to_str().unwrap(),
+            "--checkout",
+            "--into",
+            denied.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!normal.status.success() && !denied.exists(), "{normal:?}");
+    let rebound = home.join("fresh-checked-checkout");
+    ravel(
+        home,
+        &[
+            "git",
+            "import",
+            bare.to_str().unwrap(),
+            "--checkout",
+            "--checkout-safe-links",
+            "--into",
+            rebound.to_str().unwrap(),
+        ],
+    );
+    let receiver = Repository::open(&rebound).unwrap();
+    let current = ravel::selector::Revision::Current;
+    assert_eq!(
+        receiver.inspect_revision(&current).unwrap().commit.root,
+        repo.inspect_revision(&current).unwrap().commit.root,
+    );
+    assert!(receiver.verify(true).is_ok());
+    assert_eq!(
+        fs::read(rebound.join("alias")).unwrap(),
+        b"directory content"
+    );
+    assert_eq!(
+        fs::read(rebound.join("folder-alias/item.txt")).unwrap(),
+        b"directory content"
+    );
+    assert!(
+        ravel(&rebound, &["status", "--tracked-only"])["paths"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let exported_again = home.join("checked-roundtrip.git");
+    ravel(
+        &rebound,
+        &[
+            "git",
+            "export",
+            "--into",
+            exported_again.to_str().unwrap(),
+            "--packed",
+        ],
+    );
+    assert_eq!(
+        git(&exported_again, &["rev-parse", "HEAD"]),
+        git(&bare, &["rev-parse", "HEAD"])
+    );
+    git(&exported_again, &["fsck", "--full", "--strict"]);
 }

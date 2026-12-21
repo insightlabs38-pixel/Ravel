@@ -30,10 +30,11 @@ impl GitImportOptions {
                 "safe symbolic links require a fresh import checkout",
             ));
         }
-        if self.checkout_safe_links && !cfg!(any(target_os = "linux", target_os = "macos")) {
+        if self.checkout_safe_links && !cfg!(any(target_os = "linux", target_os = "macos", windows))
+        {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "safe native link checkout requires Linux or macOS; use a literal detached export on Windows",
+                "safe native link checkout requires Linux, macOS, or Windows",
             ));
         }
         if self.compact_blobs || self.group_metadata || self.adaptive_storage {

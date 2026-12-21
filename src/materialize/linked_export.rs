@@ -140,7 +140,7 @@ fn create_windows_link(directory: &Dir, name: &str, target: &str, mode: Mode) ->
         return Err(if error.raw_os_error() == Some(1314) {
             io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "Windows denied symbolic link creation; use --literal-links without this privilege",
+                "Windows denied symbolic link creation; use a detached materialize --literal-links export without this privilege",
             )
         } else {
             error

@@ -512,7 +512,7 @@ impl Repository {
         if !checked_links {
             return self.materialize_unpublished_worktree(commit);
         }
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         {
             let root = &self.info().root;
             let tree = crate::history::load_commit(self, commit)?.root;
@@ -537,7 +537,7 @@ impl Repository {
             linked_export::publish_links(root, &verified)?;
             Ok(receipt)
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "safe native link checkout is unavailable",
