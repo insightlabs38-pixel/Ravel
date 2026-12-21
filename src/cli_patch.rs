@@ -125,6 +125,9 @@ pub(super) enum PatchCommand {
         /// Total decoded replacement bytes across all component patches; defaults to 2 GiB.
         #[arg(long)]
         payload_byte_budget: Option<u64>,
+        /// Carry checked edits to a proven descendant with matching exact preimages.
+        #[arg(long)]
+        retarget: bool,
     },
     /// Verify and stage a patch against the exact active tip; leave files untouched.
     Stage {
@@ -353,6 +356,7 @@ pub(super) fn run(cli: &crate::Cli, command: &PatchCommand) -> io::Result<()> {
             author_name,
             author_email,
             payload_byte_budget,
+            retarget,
         } => {
             let at = cli.at.clone().map_or_else(std::env::current_dir, Ok)?;
             let project = crate::cli_project::project_at(&at)?;
@@ -365,6 +369,7 @@ pub(super) fn run(cli: &crate::Cli, command: &PatchCommand) -> io::Result<()> {
                     author: crate::identity(author_name.as_deref(), author_email.as_deref())?,
                     message: message.as_bytes().to_vec(),
                     payload_byte_budget: *payload_byte_budget,
+                    retarget: *retarget,
                 })?;
             crate::cli_snapshot::output_intent(cli, &mut out, &intent)
         }

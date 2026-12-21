@@ -10,6 +10,7 @@ use crate::{
     repository::sql_error,
     snapshots::{
         SnapshotIntent, SnapshotQueryReader, SnapshotSelector, bound_repository, read_ref,
+        verify_snapshot_ancestry,
     },
 };
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
@@ -103,6 +104,7 @@ pub struct ProjectPatchPreparation<'a> {
     pub author: Identity,
     pub message: Vec<u8>,
     pub payload_byte_budget: Option<u64>,
+    pub retarget: bool,
 }
 
 enum ProjectSliceScopes<'a> {
@@ -450,24 +452,40 @@ impl Project {
             author,
             message,
             payload_byte_budget,
+            retarget,
         } = request;
         if author.name.is_empty() || author.email.is_empty() || message.is_empty() {
             return invalid("author name, author email, and commit message are required");
         }
         let (input, set) = self.open_checked_patch_set(directory, expected_set)?;
-        if set.snapshot != expected_snapshot.to_string() {
-            return invalid("Project patch set must start at the exact expected Snapshot");
+        let source_id = set.snapshot.parse::<ObjectId>().map_err(io::Error::other)?;
+        if source_id.to_string() != set.snapshot {
+            return invalid("Project patch set source Snapshot ID is not canonical");
+        }
+        if source_id != expected_snapshot && !retarget {
+            return invalid(
+                "Project patch set starts at a different Snapshot; explicit retargeting is required",
+            );
         }
         let mut db = self.connection()?;
         let read = db.transaction().map_err(sql_error)?;
         if read_ref(&read, reference)? != Some(expected_snapshot) {
             return invalid("Project ref changed before patch preparation");
         }
-        let target = SnapshotQueryReader::new(&read).row(expected_snapshot, 1024)?;
+        let mut query = SnapshotQueryReader::new(&read);
+        let target = query.row(expected_snapshot, 1024)?;
         let manifest = load_current(&read)?;
         if target.manifest != manifest.id {
             return invalid("Project patch publication requires the exact current composition");
         }
+        let source = if source_id == target.id {
+            target.clone()
+        } else {
+            let source = query.row(source_id, 1024)?;
+            verify_snapshot_ancestry(&read, &target, source.id, &manifest, 65_536)?;
+            source
+        };
+        let source_manifest = query.manifest(source.manifest)?.manifest.clone();
         let bindings = crate::project::bindings(&read)?;
         read.commit().map_err(sql_error)?;
         let mut previous = None;
@@ -481,20 +499,34 @@ impl Project {
                 return invalid("Project patch set contains inconsistent component paths");
             }
             previous = Some(component.component);
+            let source_pin = source_manifest
+                .components
+                .iter()
+                .zip(&source.pins)
+                .find(|(entry, pin)| {
+                    entry.id == component.component
+                        && entry.name == component.name
+                        && pin.repository == component.repository
+                })
+                .map(|(_, pin)| pin)
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "Project patch component does not match its original exact composition",
+                    )
+                })?;
             let (binding, pin) = manifest
                 .manifest
                 .components
                 .iter()
                 .zip(&target.pins)
                 .find(|(binding, pin)| {
-                    binding.id == component.component
-                        && binding.name == component.name
-                        && pin.repository == component.repository
+                    binding.id == component.component && pin.repository == source_pin.repository
                 })
                 .ok_or_else(|| {
                     io::Error::new(
                         io::ErrorKind::InvalidInput,
-                        "Project patch component does not match its current composition",
+                        "Project patch component no longer binds its original repository",
                     )
                 })?;
             let repo = bound_repository(&bindings, pin.component, pin.repository)?;
@@ -507,8 +539,13 @@ impl Project {
                 .parse::<ObjectId>()
                 .map_err(io::Error::other)?;
             let file = open_regular(&input, &required_file)?;
-            let stage =
-                repo.prepare_project_patch(file.into_std(), pin.commit, expected, remaining)?;
+            let stage = repo.prepare_project_patch(
+                file.into_std(),
+                source_pin.commit,
+                pin.commit,
+                expected,
+                remaining,
+            )?;
             if stage.receipt != component.patch {
                 return invalid("verified component patch differs from the checked set receipt");
             }
@@ -538,6 +575,7 @@ impl Project {
             expected_snapshot,
             manifest.id,
             expected_set,
+            source_id,
             &overrides,
         )
     }

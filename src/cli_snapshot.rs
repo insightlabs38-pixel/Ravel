@@ -764,6 +764,12 @@ pub(super) fn output_intent(
         if let Some(set) = intent.patch_set {
             writeln!(out, "Prepared from exact portable patch set {set}")?;
         }
+        if let Some(source) = intent.patch_source_snapshot {
+            writeln!(
+                out,
+                "Retargeted exact patch preimages from Snapshot {source}"
+            )?;
+        }
         if let Some(workspace) = intent.workspace_origin {
             writeln!(out, "Captured from independent workspace {workspace}")?;
         }
@@ -786,6 +792,9 @@ fn intent_json(intent: &SnapshotIntent) -> Value {
     }
     if let Some(set) = intent.patch_set {
         result["patch_set"] = json!(set.to_string());
+    }
+    if let Some(source) = intent.patch_source_snapshot {
+        result["patch_source_snapshot"] = json!(source.to_string());
     }
     if let Some(workspace) = intent.workspace_origin {
         result["workspace_origin"] = json!(workspace);

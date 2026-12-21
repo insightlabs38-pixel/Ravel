@@ -13,6 +13,7 @@ p.add_argument("engine_git", type=Path)
 p.add_argument("engine_commit")
 p.add_argument("codec_git", type=Path)
 p.add_argument("codec_commit")
+p.add_argument("--retarget", action="store_true")
 a = p.parse_args()
 binpath, engine, qoi = (x.resolve(strict=True) for x in (a.ravel, a.engine_git, a.codec_git))
 
@@ -103,6 +104,23 @@ outputs=['assembly.txt']
     assert len(patches["patches"]) == 2
     for offline, owner in away.items():
         offline.rename(owner)
+    adoption_base = protected_tip
+    prior_authority = old_run
+    if a.retarget:
+        support = root / "support"
+        support.mkdir()
+        run(support, "init")
+        (support / "support.txt").write_text("preserve this new component\n", encoding="utf-8")
+        run(support, "add", "support.txt")
+        run(support, "commit", "-m", "Retain new support component", *author)
+        run(project, "project", "component", "add", "support", "--repo", support, "--mount", "support")
+        (app / "upstream.txt").write_text("keep this unrelated upstream change\n", encoding="utf-8")
+        run(app, "add", "upstream.txt")
+        base_pins["app"] = run(app, "commit", "-m", "Separate upstream application change", *author)["commit"]
+        proposal = run(project, "project", "snapshot", "prepare", "--expect", protected_tip["id"],
+                       "--pin", "app=@")["intent"]
+        prior_authority = qualify(proposal)
+        adoption_base = publish(proposal, prior_authority)
     for owner in (app, codec):
         (owner / "unpublished.txt").write_text("staged independent edit\n", encoding="utf-8")
         run(owner, "add", "unpublished.txt")
@@ -111,19 +129,25 @@ outputs=['assembly.txt']
     statuses[0] = run(app, "status", "--tracked-only")
     budget = sum(row["patch"]["payload_bytes"] for row in patches["patches"])
     opts = ("patch", "prepare-project-set", patch_dir, "--expect-set", patches["id"],
-            "--expect", protected_tip["id"], "--message", "Adopt two independently received files",
-            *author, "--payload-byte-budget")
+            "--expect", adoption_base["id"], "--message", "Adopt two independently received files",
+            *author)
+    if a.retarget:
+        run(project, *opts, denied=True)
+        opts += ("--retarget",)
+    opts += ("--payload-byte-budget",)
     run(project, *opts, str(budget - 1), denied=True)
-    assert run(project, "project", "snapshot", "show")["snapshot"]["id"] == protected_tip["id"]
+    assert run(project, "project", "snapshot", "show")["snapshot"]["id"] == adoption_base["id"]
     expected = run(project, *opts, str(budget))["intent"]
     assert expected["patch_set"] == patches["id"]
-    assert expected["snapshot"]["manifest"] == protected_tip["manifest"]
-    assert expected["snapshot"]["parents"] == [protected_tip["id"]]
+    assert expected["snapshot"]["manifest"] == adoption_base["manifest"]
+    assert expected["snapshot"]["parents"] == [adoption_base["id"]]
+    if a.retarget:
+        assert expected["patch_source_snapshot"] == protected_tip["id"]
     reopened = run(project, "project", "snapshot", "pending", expected["operation"])["intent"]
     assert reopened["patch_set"] == patches["id"]
     run(project, "project", "snapshot", "resume", expected["operation"], denied=True)
     run(project, "project", "snapshot", "attest", expected["operation"], "--run",
-        old_run["id"], denied=True)
+        prior_authority["id"], denied=True)
     tested = qualify(expected)
     final = publish(expected, tested)
     assert final["id"] == expected["snapshot"]["id"]
@@ -134,18 +158,25 @@ outputs=['assembly.txt']
     run(project, "pipeline", "export-artifact", artifact, "--project", "--into", deployed_input)
     bytes_ = (deployed_input / "assembly.txt").read_bytes()
     assert bytes_ == b"app edited offline\ncodec edited offline\n"
-    old_pins = {r["component"]: r["commit"] for r in protected_tip["pins"]}
+    old_pins = {r["component"]: r["commit"] for r in adoption_base["pins"]}
     new_pins = {r["component"]: r["commit"] for r in final["pins"]}
     owners = {row["component"]: app if row["name"] == "app" else codec for row in selection["components"]}
-    for cmp, child in new_pins.items():
-        assert run(owners[cmp], "show", child)["parents"] == [old_pins[cmp]]
+    for cmp, owner in owners.items():
+        assert run(owner, "show", new_pins[cmp])["parents"] == [old_pins[cmp]]
+    for cmp in new_pins.keys() - owners.keys():
+        assert new_pins[cmp] == old_pins[cmp]
+    if a.retarget:
+        touched = run(project, "project", "snapshot", "diff", adoption_base["id"], final["id"],
+                      "--name-only")["diff"]["paths"]
+        assert touched == ["app/handoff.txt", "codec/handoff.txt"]
     for (name, owner), status in zip((("app", app), ("codec", codec)), statuses):
         assert run(owner, "show", "@")["id"] == base_pins[name]
         assert run(owner, "status", "--tracked-only") == status
     run(project, "project", "doctor", final["id"], "--deep")
     print(json.dumps({
         "native_ravel_input": a.engine_commit, "native_qoi_input": a.codec_commit,
-        "old_project_snapshot": protected_tip["id"], "patched_snapshot": final["id"],
+        "old_project_snapshot": protected_tip["id"], "adoption_base_snapshot": adoption_base["id"],
+        "retargeted_verified_descendant": a.retarget, "patched_snapshot": final["id"],
         "exact_offline_patch_set": patches["id"], "retained_new_children": new_pins,
         "relay_payload_bytes": budget, "qualified_run": tested["id"], "artifact": artifact,
         "artifact_sha256": sha256(bytes_).hexdigest(),

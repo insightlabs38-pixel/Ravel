@@ -470,14 +470,15 @@ impl Repository {
     fn prepare_project_patch(
         &self,
         input: std::fs::File,
+        source: ObjectId,
         parent: ObjectId,
         expected: ObjectId,
         budget: u64,
     ) -> io::Result<ReadyPatch> {
         let mut reader = native_input(input, Some(budget))?;
         let header = read_header(&mut reader)?;
-        if header.from.parse::<ObjectId>().map_err(io::Error::other)? != parent {
-            return invalid("Project patch does not start at the exact pinned parent");
+        if header.from.parse::<ObjectId>().map_err(io::Error::other)? != source {
+            return invalid("Project patch does not start at its exact source pin");
         }
         let changes = header.changes()?;
         self.check_patch_preimages(parent, &changes, true, header.topology)?;

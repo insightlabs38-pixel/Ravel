@@ -101,7 +101,14 @@ fn pinned_project_edit_slice_captures_atomically_without_any_component_owners() 
         .2
         .commit_staged(&main, identity.clone(), b"separate newer change".to_vec())
         .unwrap();
-    let newer = publish();
+    let newer_plan = project
+        .prepare_snapshot(
+            &main,
+            Some(base.id),
+            &BTreeMap::from([("app".to_owned(), Revision::Commit(advanced))]),
+        )
+        .unwrap();
+    let newer = project.resume_snapshot(newer_plan.operation).unwrap();
     assert_ne!(newer.id, base.id);
 
     let slice = root.join("slice");
@@ -405,6 +412,96 @@ fn pinned_project_edit_slice_captures_atomically_without_any_component_owners() 
     );
     assert_eq!(project.snapshot_ref(&main).unwrap(), Some(newer.id));
 
+    let recipient = "retarget".parse().unwrap();
+    project
+        .fork_snapshot(
+            &recipient,
+            &ravel::snapshots::SnapshotSelector::Id(newer.id),
+        )
+        .unwrap();
+    let newer_id = newer.id.to_string();
+    let mut retarget = vec![
+        "patch",
+        "prepare-project-set",
+        output.to_str().unwrap(),
+        "--expect-set",
+        set,
+        "--ref",
+        "retarget",
+        "--expect",
+        &newer_id,
+        "--message",
+        "Carry the exact edits without reverting unrelated history",
+        "--author-name",
+        "Fixture",
+        "--author-email",
+        "fixture@example.test",
+    ];
+    assert!(!cli(&project_dir, &retarget).status.success());
+    retarget.push("--retarget");
+    let merged = json(cli(&project_dir, &retarget))["intent"].clone();
+    assert_eq!(merged["patch_source_snapshot"], base_id);
+    assert_eq!(merged["expected"], newer_id);
+    assert_eq!(merged["snapshot"]["parents"], serde_json::json!([newer_id]));
+    let operation = merged["operation"].as_str().unwrap();
+    let stored_base: Vec<u8> = db
+        .query_row(
+            "SELECT source FROM snapshot_patch_bases WHERE operation=?1",
+            [operation],
+            |row| row.get(0),
+        )
+        .unwrap();
+    db.execute(
+        "DELETE FROM snapshot_patch_bases WHERE operation=?1",
+        [operation],
+    )
+    .unwrap();
+    assert!(
+        !cli(&project_dir, &["project", "snapshot", "resume", operation])
+            .status
+            .success()
+    );
+    assert_eq!(project.snapshot_ref(&recipient).unwrap(), Some(newer.id));
+    db.execute(
+        "INSERT INTO snapshot_patch_bases VALUES(?1,?2)",
+        rusqlite::params![operation, stored_base],
+    )
+    .unwrap();
+    let merged = project.resume_snapshot(operation.parse().unwrap()).unwrap();
+    let combined = root.join("rebased-edit-set");
+    project
+        .materialize_snapshot(
+            &ravel::snapshots::SnapshotSelector::Id(merged.id),
+            &combined,
+        )
+        .unwrap();
+    assert_eq!(
+        fs::read(combined.join("work/app/untouched")).unwrap(),
+        b"independent newer commit"
+    );
+    assert_eq!(
+        fs::read(combined.join("work/app/src/selected")).unwrap(),
+        b"app edited away from the project"
+    );
+    assert_eq!(
+        fs::read(combined.join("work/lib/src/obsolete/replacement")).unwrap(),
+        b"expanded formerly ordinary path"
+    );
+
+    let unrelated = "unrelated".parse().unwrap();
+    let unrelated_draft = project
+        .prepare_snapshot(&unrelated, None, &BTreeMap::new())
+        .unwrap();
+    let unrelated_tip = project.resume_snapshot(unrelated_draft.operation).unwrap();
+    assert!(unrelated_tip.parents.is_empty());
+    let unrelated_id = unrelated_tip.id.to_string();
+    let mut no_ancestry = retarget.clone();
+    no_ancestry[6] = "unrelated";
+    no_ancestry[8] = &unrelated_id;
+    let absence = cli(&project_dir, &no_ancestry);
+    assert!(!absence.status.success());
+    assert!(String::from_utf8_lossy(&absence.stderr).contains("not an ancestor"));
+    assert_eq!(project.snapshot_ref(&main).unwrap(), Some(newer.id));
     for (ordinal, (name, location, owner, old, _)) in owners.iter().enumerate() {
         let head = if ordinal == 0 { advanced } else { *old };
         assert_eq!(owner.read_branch(&main).unwrap(), Some(head));
@@ -456,6 +553,28 @@ fn pinned_project_edit_slice_captures_atomically_without_any_component_owners() 
             b"independent dirty recipient bytes"
         );
     }
+    let conflict = "conflict".parse().unwrap();
+    project
+        .fork_snapshot(&conflict, &ravel::snapshots::SnapshotSelector::Id(newer.id))
+        .unwrap();
+    let competing = project
+        .prepare_snapshot(
+            &conflict,
+            Some(newer.id),
+            &BTreeMap::from([("app".to_owned(), Revision::Current)]),
+        )
+        .unwrap();
+    let competing = project.resume_snapshot(competing.operation).unwrap();
+    let competing_id = competing.id.to_string();
+    let mut chosen = retarget;
+    chosen[6] = "conflict";
+    chosen[8] = &competing_id;
+    let refused = cli(&project_dir, &chosen);
+    assert!(
+        !refused.status.success(),
+        "a changed selected preimage was unexpectedly reapplied"
+    );
+    assert_eq!(project.snapshot_ref(&conflict).unwrap(), Some(competing.id));
     assert_eq!(project.snapshot_ref(&main).unwrap(), Some(newer.id));
 }
 

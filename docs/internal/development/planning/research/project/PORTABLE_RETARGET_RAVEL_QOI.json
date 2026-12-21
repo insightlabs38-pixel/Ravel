@@ -1,0 +1,21 @@
+{
+    "adoption_base_snapshot": "ce45a8d65a15b13cc1b0759d38ece4a7de308e2352a4795e27137aaa07b52368",
+    "artifact": "550f45f3f83a465079015b2891480dc0da191ef3dbf52031f205a589d8229e5b",
+    "artifact_sha256": "2d75bc1b199362916ccdb5fa9c4825f1c581570de5048694effb5b02ddcae191",
+    "dirty_owner_worktree_and_staged_index_unchanged": true,
+    "exact_offline_patch_set": "3493535d137c24e7133f4b3de006f64bc9206a79d7c4cd7063f5561434b99150",
+    "native_qoi_input": "ffb2d2cb74a1de60819b21b939f7209aa53e91c1",
+    "native_ravel_input": "4f3229a684bb37d8e3199dda6edb552123de33da720477d13dad545b56852e1c",
+    "offline_capture": true,
+    "old_project_snapshot": "28455759b628f6514a7a5e4282d9574fe8c85bd74aea9b9699353423bbc115a2",
+    "patched_snapshot": "af65f4355c68f644a3a6af5575b68b96ac684247a4ec80d7f66f7d30bda61dc2",
+    "qualified_run": "1a6418f1-8e3f-4fa1-a631-40fe4704e7cb",
+    "relay_payload_bytes": 40,
+    "retained_new_children": {
+        "c06fa275-c4e4-4cc2-9ca9-6b815d563ecd": "a5672bfc50c6ebac272bcbcdf46df13302178550d0d993f8bd43e6fade544e12",
+        "cb5d27fb-6909-47ff-b72c-f80c918e525f": "7b563804a22263e52b0c71e0223bcd7036cd4eb76ac6f0f84388470a0e9e39be",
+        "cc334034-841a-479d-b288-37f47ace44c8": "c90768e923a3c8612aa051ffd377b5cd4f28beafe15ab5859f2e2118dea232ee"
+    },
+    "retargeted_verified_descendant": true,
+    "wrong_run_and_unqualified_refused": true
+}

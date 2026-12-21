@@ -42,6 +42,7 @@ pub struct SnapshotIntent {
     pub workspace_origin: Option<Uuid>,
     pub workspace_base: Option<ObjectId>,
     pub patch_set: Option<ObjectId>,
+    pub patch_source_snapshot: Option<ObjectId>,
 }
 
 #[derive(Clone, Copy)]
@@ -51,6 +52,7 @@ enum SnapshotOrigin<'a> {
     PatchSet {
         manifest: ObjectId,
         set: ObjectId,
+        source: ObjectId,
     },
     ChangeSet(Uuid, ObjectId),
     Restack(&'a crate::change_sets::restack::RestackReceipt),
@@ -784,7 +786,7 @@ impl Project {
                 "Snapshot revert requires the expected current composition; a whole revert also requires the same historical composition",
             ));
         }
-        verify_revert_ancestry(&tx, &parent, selected.id, &manifest, 65_536)?;
+        verify_snapshot_ancestry(&tx, &parent, selected.id, &manifest, 65_536)?;
         let selected_components = selection
             .map(|(paths, dependencies)| {
                 crate::project_workspace::select_components(&manifest.manifest, paths, dependencies)
@@ -834,13 +836,18 @@ impl Project {
         expected: ObjectId,
         manifest: ObjectId,
         set: ObjectId,
+        source: ObjectId,
         overrides: &BTreeMap<String, Revision>,
     ) -> io::Result<SnapshotIntent> {
         self.prepare_snapshot_inner(
             reference,
             Some(expected),
             overrides,
-            SnapshotOrigin::PatchSet { manifest, set },
+            SnapshotOrigin::PatchSet {
+                manifest,
+                set,
+                source,
+            },
         )
     }
 
@@ -883,9 +890,10 @@ impl Project {
                 ));
             }
         }
-        let patch_set = if let SnapshotOrigin::PatchSet {
+        let (patch_set, patch_source_snapshot) = if let SnapshotOrigin::PatchSet {
             manifest: captured,
             set,
+            source,
         } = origin
         {
             if captured != manifest.id || expected.is_none() || overrides.is_empty() {
@@ -893,9 +901,9 @@ impl Project {
                     "Project layout or patch base changed before preparation",
                 ));
             }
-            Some(set)
+            (Some(set), (Some(source) != expected).then_some(source))
         } else {
-            None
+            (None, None)
         };
         let local = bindings(&tx)?;
         let parent = expected
@@ -1156,15 +1164,29 @@ impl Project {
                 ) WITHOUT ROWID, STRICT;",
             )
             .map_err(sql_error)?;
+            let binding = patch_source_snapshot.map_or_else(
+                || patch_source_binding(op, snapshot.id, set),
+                |source| patch_base_binding(op, snapshot.id, set, source),
+            );
             tx.execute(
                 "INSERT INTO snapshot_patch_sources VALUES(?1,?2,?3)",
-                params![
-                    op.to_string(),
-                    &set.0[..],
-                    &patch_source_binding(op, snapshot.id, set).0[..]
-                ],
+                params![op.to_string(), &set.0[..], &binding.0[..]],
             )
             .map_err(sql_error)?;
+            if let Some(source) = patch_source_snapshot {
+                tx.execute_batch(
+                    "CREATE TABLE IF NOT EXISTS snapshot_patch_bases(
+                        operation TEXT PRIMARY KEY REFERENCES snapshot_patch_sources(operation),
+                        source BLOB NOT NULL REFERENCES snapshots(id) CHECK(length(source)=32)
+                    ) WITHOUT ROWID, STRICT;",
+                )
+                .map_err(sql_error)?;
+                tx.execute(
+                    "INSERT INTO snapshot_patch_bases VALUES(?1,?2)",
+                    params![op.to_string(), &source.0[..]],
+                )
+                .map_err(sql_error)?;
+            }
         }
         // A crash or uncertain commit may already have made the intent visible.
         // Keep all roots in that case; abort or publication releases them.
@@ -1179,6 +1201,7 @@ impl Project {
             revert_of,
             revert_components,
             patch_set,
+            patch_source_snapshot,
             workspace_origin: workspace_source.map(|(workspace, _)| workspace),
             workspace_base: workspace_source
                 .and_then(|(_, base)| (Some(base) != expected).then_some(base)),
@@ -1316,6 +1339,7 @@ impl Project {
             || durable.revert_of != intent.revert_of
             || durable.revert_components != intent.revert_components
             || durable.patch_set != intent.patch_set
+            || durable.patch_source_snapshot != intent.patch_source_snapshot
             || durable.workspace_origin != intent.workspace_origin
             || durable.workspace_base != intent.workspace_base
             || load_current(&tx)?.id != intent.snapshot.manifest
@@ -1577,7 +1601,7 @@ struct StoredSnapshot {
 // Each intermediate Snapshot gets one unit even when it declares no
 // pins. Charge additional pin work before assembling the row, and reuse
 // only a previously verified manifest in this consistent read transaction.
-fn verify_revert_ancestry(
+pub(crate) fn verify_snapshot_ancestry(
     c: &Connection,
     parent: &Snapshot,
     target: ObjectId,
@@ -1587,13 +1611,12 @@ fn verify_revert_ancestry(
     let mut ancestor = parent.parents.first().copied();
     let mut previous_manifest: Option<ManifestVersion> = None;
     while ancestor != Some(target) {
-        let id = ancestor.ok_or_else(|| {
-            invalid("Snapshot revert target is not an ancestor of the expected ref")
-        })?;
+        let id = ancestor
+            .ok_or_else(|| invalid("Snapshot source is not an ancestor of the expected ref"))?;
         let row = read_snapshot_row(c, id)?.ok_or_else(|| invalid("missing Snapshot ancestor"))?;
         remaining = remaining
             .checked_sub(row.count.max(1))
-            .ok_or_else(|| invalid("Snapshot revert ancestor scan exceeds its pin budget"))?;
+            .ok_or_else(|| invalid("Snapshot ancestry scan exceeds its pin budget"))?;
         let manifest = if row.manifest == current_manifest.id {
             current_manifest
         } else {
@@ -1795,11 +1818,17 @@ pub(crate) fn read_intent(c: &Connection, operation: Uuid) -> io::Result<Option<
             return Err(invalid("invalid reconciled workspace base provenance"));
         }
     }
-    let patch_set = read_patch_source(c, operation, snapshot.id)?;
+    let (patch_set, patch_source_snapshot) = read_patch_source(c, operation, snapshot.id)?
+        .map_or((None, None), |(set, source)| (Some(set), source));
     if patch_set.is_some()
         && (expected.is_none() || revert_of.is_some() || workspace_origin.is_some())
     {
         return Err(invalid("invalid portable patch set Snapshot provenance"));
+    }
+    if patch_source_snapshot.is_some_and(|source| Some(source) == expected) {
+        return Err(invalid(
+            "retargeted Project patch has a redundant recorded source",
+        ));
     }
     Ok(Some(SnapshotIntent {
         operation,
@@ -1812,6 +1841,7 @@ pub(crate) fn read_intent(c: &Connection, operation: Uuid) -> io::Result<Option<
         workspace_origin,
         workspace_base,
         patch_set,
+        patch_source_snapshot,
     }))
 }
 
@@ -1828,7 +1858,7 @@ fn read_patch_source(
     c: &Connection,
     operation: Uuid,
     snapshot: ObjectId,
-) -> io::Result<Option<ObjectId>> {
+) -> io::Result<Option<(ObjectId, Option<ObjectId>)>> {
     let exists: bool = c.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='snapshot_patch_sources')",
         [],
@@ -1849,12 +1879,50 @@ fn read_patch_source(
         return Ok(None);
     };
     let set = oid(set)?;
-    if patch_source_binding(operation, snapshot, set) != oid(binding)? {
+    let source = read_patch_base(c, operation)?;
+    let expected = source.map_or_else(
+        || patch_source_binding(operation, snapshot, set),
+        |id| patch_base_binding(operation, snapshot, set, id),
+    );
+    if expected != oid(binding)? {
         return Err(invalid(
             "stored Project patch provenance does not match its exact proposal",
         ));
     }
-    Ok(Some(set))
+    Ok(Some((set, source)))
+}
+
+fn patch_base_binding(
+    operation: Uuid,
+    snapshot: ObjectId,
+    set: ObjectId,
+    source: ObjectId,
+) -> ObjectId {
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"ravel:snapshot-retargeted-patch:v1\0");
+    hash.update(&patch_source_binding(operation, snapshot, set).0);
+    hash.update(&source.0);
+    ObjectId(*hash.finalize().as_bytes())
+}
+
+fn read_patch_base(c: &Connection, operation: Uuid) -> io::Result<Option<ObjectId>> {
+    let exists: bool = c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='snapshot_patch_bases')",
+        [],
+        |row| row.get(0),
+    ).map_err(sql_error)?;
+    if !exists {
+        return Ok(None);
+    }
+    c.query_row(
+        "SELECT source FROM snapshot_patch_bases WHERE operation=?1",
+        [operation.to_string()],
+        |row| row.get::<_, Vec<u8>>(0),
+    )
+    .optional()
+    .map_err(sql_error)?
+    .map(oid)
+    .transpose()
 }
 
 fn read_revert_scope(c: &Connection, operation: Uuid) -> io::Result<Vec<Uuid>> {
@@ -2559,9 +2627,9 @@ mod tests {
         let manifest = load_manifest(&c, third.manifest).unwrap();
         let cost = second.pins.len();
         assert!(cost >= 1);
-        assert!(verify_revert_ancestry(&c, &third, first.id, &manifest, cost).is_ok());
+        assert!(verify_snapshot_ancestry(&c, &third, first.id, &manifest, cost).is_ok());
         assert!(
-            verify_revert_ancestry(&c, &third, first.id, &manifest, cost - 1)
+            verify_snapshot_ancestry(&c, &third, first.id, &manifest, cost - 1)
                 .unwrap_err()
                 .to_string()
                 .contains("pin budget")
@@ -2572,7 +2640,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            verify_revert_ancestry(&c, &third, first.id, &manifest, cost)
+            verify_snapshot_ancestry(&c, &third, first.id, &manifest, cost)
                 .unwrap_err()
                 .to_string()
                 .contains("identity does not match")
