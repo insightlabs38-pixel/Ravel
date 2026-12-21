@@ -26,6 +26,8 @@ S3_SEED = (
      "s3_remote::resume::portable_seed_tests::"),
 )
 PIPELINE = (
+    (*CARGO, "test", "--locked", "--features", "windows-host", "--lib",
+     "windows_pipeline::process_directory_tests::"),
     (*CARGO, "test", "--locked", "--features", "windows-host", "--test",
      "windows_pipeline", "--test", "project_proposal_preview", "--test", "build_info",
      "--test", "weighted_dag", "--test", "gitlink_run", "--test", "cross_host_rebuild"),

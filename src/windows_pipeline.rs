@@ -12,8 +12,8 @@ use std::{
     ffi::{OsStr, OsString},
     fs::{self, File},
     io::{self, Read, Write},
-    os::windows::io::AsRawHandle,
-    path::{Path, PathBuf},
+    os::windows::{ffi::OsStrExt, io::AsRawHandle},
+    path::{Component, Path, PathBuf, Prefix},
     process::{Command, ExitStatus, Stdio},
     thread,
     time::{Duration, Instant},
@@ -484,6 +484,14 @@ struct Work<'a> {
     index: usize,
 }
 
+fn join_workspace_path(root: &Path, relative: &str) -> PathBuf {
+    let mut native = root.to_path_buf();
+    // RepoPath is slash-separated even on Windows, unlike the components
+    // accepted by a verbatim Win32 path. Append typed segments separately.
+    native.extend(relative.split('/'));
+    native
+}
+
 fn task_path(
     task: &Task,
     source: &Dir,
@@ -493,7 +501,7 @@ fn task_path(
     let captured = fs::canonicalize(captured)?;
     let (directory, cap) = if let Some(directory) = &task.directory {
         let cap = crate::restore::open_parent(source.try_clone()?, directory)?;
-        (captured.join(directory), cap)
+        (join_workspace_path(&captured, directory), cap)
     } else {
         (captured.clone(), source.try_clone()?)
     };
@@ -532,7 +540,7 @@ fn task_path(
         if !dir.symlink_metadata(leaf)?.is_file() {
             return Err(bad("Windows task command is not an ordinary executable"));
         }
-        directory.join(relative.as_str())
+        join_workspace_path(&directory, relative.as_str())
     } else {
         let exe = if arg.extension().is_none() {
             format!("{typed}.exe")
@@ -559,6 +567,39 @@ fn task_path(
         directory,
         env::join_paths(&safe_path).map_err(io::Error::other)?,
     ))
+}
+
+// Keep canonical handles and exact spelling for all Ravel filesystem
+// work. A short DOS-drive path is more interoperable as the *child's*
+// current directory: Win32 verbatim paths have different slash and
+// normalization rules. Use the ordinary form only if it resolves back to
+// the very same canonical directory, never for UNC, volume or device paths.
+fn process_directory(canonical: PathBuf) -> PathBuf {
+    const MAX_PATH_WITH_NUL: usize = 260;
+    let mut components = canonical.components();
+    let Some(Component::Prefix(prefix)) = components.next() else {
+        return canonical;
+    };
+    let Prefix::VerbatimDisk(drive) = prefix.kind() else {
+        return canonical;
+    };
+    if components.next() != Some(Component::RootDir) {
+        return canonical;
+    }
+    let mut ordinary = PathBuf::from(format!("{}:\\", char::from(drive)));
+    for part in components {
+        let Component::Normal(name) = part else {
+            return canonical;
+        };
+        ordinary.push(name);
+    }
+    if ordinary.as_os_str().encode_wide().count() < MAX_PATH_WITH_NUL
+        && fs::canonicalize(&ordinary).is_ok_and(|resolved| resolved == canonical)
+    {
+        ordinary
+    } else {
+        canonical
+    }
 }
 
 fn run_task(
@@ -598,7 +639,7 @@ fn run_task(
         .arg(WORKER)
         .arg(program)
         .args(&task.native_argv("windows")[1..])
-        .current_dir(directory)
+        .current_dir(process_directory(directory))
         .env_clear()
         .env("SystemRoot", system_root)
         .env("WINDIR", system_root)
@@ -696,4 +737,36 @@ fn bounded_log(mut stream: impl Read, mut log: File) -> io::Result<()> {
         written += keep;
     }
     log.sync_all()
+}
+
+#[cfg(test)]
+mod process_directory_tests {
+    use super::*;
+
+    #[test]
+    fn native_child_uses_an_ordinary_spelling_only_for_the_same_local_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("child working directory");
+        fs::create_dir(&folder).unwrap();
+        let canonical = fs::canonicalize(folder).unwrap();
+        let ordinary = process_directory(canonical.clone());
+        assert_eq!(fs::canonicalize(&ordinary).unwrap(), canonical);
+        if matches!(canonical.components().next(), Some(Component::Prefix(prefix))
+            if matches!(prefix.kind(), Prefix::VerbatimDisk(_)))
+            && canonical.as_os_str().encode_wide().count() < 260
+        {
+            assert!(
+                matches!(ordinary.components().next(), Some(Component::Prefix(prefix))
+                if matches!(prefix.kind(), Prefix::Disk(_)))
+            );
+        }
+        for unchanged in [
+            PathBuf::from(r"\\?\UNC\outside.invalid\external\workspace"),
+            PathBuf::from(r"\\.\DeviceNotAWorkingDirectory"),
+            canonical.join("not an existing directory"),
+            canonical.join("a".repeat(260)),
+        ] {
+            assert_eq!(process_directory(unchanged.clone()), unchanged);
+        }
+    }
 }

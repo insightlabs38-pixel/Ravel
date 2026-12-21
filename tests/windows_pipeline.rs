@@ -106,6 +106,41 @@ fn run_with_budget(root: &Path, success: bool, budget: Option<u64>) -> Value {
 }
 
 #[test]
+fn windows_native_nested_task_directory_and_relative_executable_use_the_same_checkout() {
+    let root = tempfile::tempdir().unwrap();
+    let repo = Repository::initialize(root.path()).unwrap();
+    fixture(root.path());
+    let nested = root.path().join("work/tree/tools/bin");
+    fs::create_dir_all(&nested).unwrap();
+    fs::rename(
+        root.path().join("pinned native task.exe"),
+        nested.join("tool.exe"),
+    )
+    .unwrap();
+    repo.stage_files(vec!["work/tree/tools/bin/tool.exe".parse().unwrap()])
+        .unwrap();
+    write_plan(
+        &repo,
+        root.path(),
+        "schema=1\nname='nested'\n[[tasks]]\nname='write'\ndirectory='work/tree'\nargv=['./tools/bin/tool.exe','write']\noutputs=['work/tree/result.txt']\n",
+    );
+    let receipt = run(root.path(), true);
+    let id = receipt["id"].as_str().unwrap().parse().unwrap();
+    let receiver = root.path().join("received");
+    let store = ravel::run_store::RunStore::open_read_only(&root.path().join(".ravel")).unwrap();
+    let artifacts = store.run_artifacts(id).unwrap();
+    assert_eq!(artifacts.len(), 1);
+    store
+        .materialize_artifact(artifacts[0].1.id.parse().unwrap(), &receiver)
+        .unwrap();
+    assert_eq!(
+        fs::read(receiver.join("work/tree/result.txt")).unwrap(),
+        b"candidate\r\n"
+    );
+    assert!(!root.path().join("work/tree/result.txt").exists());
+}
+
+#[test]
 fn windows_serial_pipeline_captures_verified_outputs_and_leaves_source_untouched() {
     let root = tempfile::tempdir().unwrap();
     let repo = Repository::initialize(root.path()).unwrap();
