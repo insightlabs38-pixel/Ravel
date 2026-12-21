@@ -417,9 +417,19 @@ impl Repository {
         scratch: &tempfile::TempDir,
     ) -> io::Result<PathBuf> {
         let found = self.inspect_revision(&Revision::Commit(commit))?;
-        let manifest = Manifest::collect(self, found.commit.root, None)?;
+        let mut manifest = Manifest::collect_with_links(
+            found.commit.root,
+            None,
+            |id| self.pool().get_metadata(id, Kind::Tree),
+            true,
+        )?;
+        let links =
+            linked_export::prepare_links(&mut manifest, None, &BTreeSet::new(), |_| self.pool())?;
         let prepared = scratch.path().join("verified-checkout");
         self.write_materialized(found.id, manifest, &prepared, true)?;
+        if !links.is_empty() {
+            linked_export::publish_links(&prepared, &links)?;
+        }
         Ok(prepared)
     }
 

@@ -47,6 +47,15 @@ requests exact pack reuse when possible instead of re-encoding it.
 All modes verify the receiving repository before it becomes visible.
 They retain the same revision and do not change the source storage.
 
+On hosts that can create native links, a fresh filesystem or S3 working
+clone can preserve checked relative file and directory links. Their
+targets must be ordinary entries within the exact pinned tree.
+A missing target or a host refusal leaves no visible checkout.
+Use a supported history-only restore when working files are not needed.
+This does not expand the in-place pull policy. The [ripgrep and RustFS evidence](../internal/development/planning/research/exchange/NATIVE_REMOTE_CHECKED_LINKS_RIPGREP.json)
+checks real filesystem and S3 working clones, including a resumed
+64 MiB-plus payload with no repeated part downloads.
+
 In a [matched Ravel history test](../internal/development/planning/research/exchange/ADAPTIVE_LOCAL_CLONE_EXACT_PACK.json),
 the automatic receiver used 57.4 MB of allocated pool storage instead
 of 206.9 MB, with identical working files. Small QOI and seeded

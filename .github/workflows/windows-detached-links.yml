@@ -17,6 +17,7 @@ on:
       - 'src/restore/checked_link.rs'
       - 'tests/checked_link_restore.rs'
       - 'tests/project_scoped_links.rs'
+      - 'tests/remote_checked_links.rs'
       - 'src/project_workspace.rs'
       - 'src/project_writable_workspace.rs'
       - 'src/local_remote.rs'
@@ -45,3 +46,4 @@ jobs:
       - run: cargo +1.85.1 test --locked --test checked_link_restore --test project_scoped_links
       - run: cargo +1.85.1 test --locked --lib project_writable_workspace::tests::interrupted_linked_workspace_preserves_exact_typed_member_offline
       - run: cargo +1.85.1 test --locked --test git_offline_checked_checkout
+      - run: cargo +1.85.1 test --locked --test remote_checked_links

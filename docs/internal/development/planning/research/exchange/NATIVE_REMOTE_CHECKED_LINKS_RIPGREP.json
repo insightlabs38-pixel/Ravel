@@ -1,0 +1,18 @@
+{
+  "direct_and_resumed_s3_clone": true,
+  "exact_commit": "22e5c2c3dd205c22e9864e0b831193c3b687ffb75ead55239cacc4a21887834d",
+  "git_pin": "3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f",
+  "loose_and_packed_filesystem_clone": true,
+  "matched_independent_git_bytes": true,
+  "physical_directory_link": true,
+  "separate_segmented_rustfs_fixture": {
+    "both_exact_native_link_kinds": true,
+    "exact_ordinary_payload_verified": true,
+    "original_owner_offline": true,
+    "parts_fetched_on_second_checkout": 0,
+    "payload_bytes": 67108901,
+    "tested_provider": "RustFS 1.1.0",
+    "verified_parts_reused": true
+  },
+  "source_owner_offline": true
+}

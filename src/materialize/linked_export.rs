@@ -113,6 +113,9 @@ pub(super) fn prepare_links<'pool>(
         .filter(|(_, (mode, _))| *mode == Mode::Symlink)
         .map(|(path, _)| path.as_str())
         .collect();
+    if links.is_empty() {
+        return Ok(Vec::new());
+    }
     let mut retained = 0usize;
     let mut verified = Vec::<CheckedLink>::with_capacity(links.len().min(1_024));
     for &path in &links {
