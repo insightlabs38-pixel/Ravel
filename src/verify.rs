@@ -656,12 +656,16 @@ pub(crate) fn walk_project_pins(
     repo: &Repository,
     pins: &BTreeMap<ObjectId, ObjectId>,
     deep: bool,
-    budget: usize,
+    remaining: usize,
+    frontier: usize,
 ) -> io::Result<VerifiedObjects> {
-    walk_in_pool_checked(
+    walk_in_pool_at_limits(
         repo.pool(),
         pins.keys().map(|&id| (Kind::Commit, id)).collect(),
-        budget,
+        WalkLimits {
+            work: remaining,
+            frontier,
+        },
         |_, _| Ok(()),
         |id| repo.check_verified_blob(deep, id),
         |id, tree| {
@@ -684,10 +688,28 @@ fn walk_in_pool_checked(
     check_blob: impl FnMut(ObjectId) -> io::Result<()>,
     check_commit_tree: impl FnMut(ObjectId, ObjectId) -> io::Result<()>,
 ) -> io::Result<VerifiedObjects> {
+    walk_in_pool_at_limits(
+        pool,
+        roots,
+        budget.into(),
+        visit,
+        check_blob,
+        check_commit_tree,
+    )
+}
+
+fn walk_in_pool_at_limits(
+    pool: &crate::pool::LoosePool,
+    roots: Vec<(Kind, ObjectId)>,
+    limits: WalkLimits,
+    visit: impl FnMut(Kind, ObjectId) -> io::Result<()>,
+    check_blob: impl FnMut(ObjectId) -> io::Result<()>,
+    check_commit_tree: impl FnMut(ObjectId, ObjectId) -> io::Result<()>,
+) -> io::Result<VerifiedObjects> {
     let mut decoder = crate::pool::MetadataWalkDecoder::default();
     walk_from_metadata_typed(
         roots,
-        budget,
+        limits,
         visit,
         check_blob,
         |id, kind| pool.get_walk_metadata(id, kind, &mut decoder),
@@ -711,7 +733,7 @@ pub(crate) fn walk_in_pool_measured(
     let mut decoder = crate::pool::MetadataWalkDecoder::default();
     walk_from_metadata_typed(
         roots,
-        OBJECT_BUDGET,
+        OBJECT_BUDGET.into(),
         visit,
         |id| {
             if deep {
@@ -747,7 +769,7 @@ pub(crate) fn walk_from_metadata(
 ) -> io::Result<VerifiedObjects> {
     walk_from_metadata_typed(
         roots,
-        OBJECT_BUDGET,
+        OBJECT_BUDGET.into(),
         visit,
         check_blob,
         metadata,
@@ -771,7 +793,7 @@ pub(crate) fn walk_streamed_archive(
 ) -> io::Result<VerifiedObjects> {
     walk_from_metadata_typed(
         roots,
-        budget,
+        budget.into(),
         visit,
         |_| Ok(()),
         metadata,
@@ -854,7 +876,7 @@ pub(crate) fn capture_local_transfer_base(
     let mut decoder = crate::pool::MetadataWalkDecoder::default();
     walk_from_metadata_typed(
         vec![(Kind::Commit, base)],
-        OBJECT_BUDGET,
+        OBJECT_BUDGET.into(),
         |kind, id| remember_type(&mut objects, kind, id),
         |id| pool.verify_blob(id),
         |id, kind| pool.get_walk_metadata(id, kind, &mut decoder),
@@ -886,7 +908,7 @@ pub(crate) fn local_transfer_extension(
     let mut decoder = crate::pool::MetadataWalkDecoder::default();
     walk_from_metadata_typed(
         vec![(Kind::Commit, root)],
-        OBJECT_BUDGET,
+        OBJECT_BUDGET.into(),
         |kind, id| remember_type(&mut extension, kind, id),
         |id| pool.blob_envelope(id),
         |id, kind| pool.get_walk_metadata(id, kind, &mut decoder),
@@ -920,9 +942,25 @@ fn remember_type(
     Ok(())
 }
 
+/// Whole-operation work can be shared across independent repository
+/// walks without changing the existing per-walk frontier allowance.
+#[derive(Clone, Copy)]
+struct WalkLimits {
+    work: usize,
+    frontier: usize,
+}
+impl From<usize> for WalkLimits {
+    fn from(limit: usize) -> Self {
+        Self {
+            work: limit,
+            frontier: limit,
+        }
+    }
+}
+
 fn walk_from_metadata_typed(
     roots: Vec<(Kind, ObjectId)>,
-    budget: usize,
+    limits: WalkLimits,
     mut visit: impl FnMut(Kind, ObjectId) -> io::Result<()>,
     mut check_blob: impl FnMut(ObjectId) -> io::Result<()>,
     mut metadata: impl FnMut(ObjectId, Kind) -> io::Result<MetadataObject>,
@@ -942,7 +980,7 @@ fn walk_from_metadata_typed(
             parent.height = parent.height.max(height + 1);
         }
     }
-    if roots.len() > budget {
+    if roots.len() > limits.frontier {
         return Err(walk_budget("verification roots exceed the object budget"));
     }
     let mut pending: Vec<_> = roots.into_iter().map(|(kind, id)| (kind, id, 0)).collect();
@@ -999,7 +1037,7 @@ fn walk_from_metadata_typed(
             continue;
         }
         work += 1;
-        if work > budget || pending.len() > budget {
+        if work > limits.work || pending.len() > limits.frontier {
             return Err(walk_budget("object verification exceeds work budget"));
         }
         visit(kind, id)?;
@@ -1012,7 +1050,7 @@ fn walk_from_metadata_typed(
             MetadataObject::Commit(commit) => {
                 (checks.commit_tree)(id, commit.root)?;
                 count.commits += 1;
-                if pending.len() + commit.parents.len() + 1 > budget {
+                if pending.len() + commit.parents.len() + 1 > limits.frontier {
                     return Err(walk_budget("verification queue exceeds budget"));
                 }
                 for parent in commit.parents {
@@ -1021,14 +1059,14 @@ fn walk_from_metadata_typed(
                 pending.push((Kind::Tree, commit.root, 1));
             }
             MetadataObject::Tree(tree) => {
-                if pending.len() + tree.len() > budget {
+                if pending.len() + tree.len() > limits.frontier {
                     return Err(walk_budget("verification queue exceeds budget"));
                 }
                 let after = pending.len();
                 let mut has_directories = false;
                 for entry in tree {
                     if entry.mode == Mode::Gitlink && checked_gitlinks.insert(entry.child) {
-                        if checked_gitlinks.len() > budget {
+                        if checked_gitlinks.len() > limits.frontier {
                             return Err(walk_budget(
                                 "Git submodule pins exceed verification budget",
                             ));
@@ -1074,6 +1112,12 @@ impl std::fmt::Display for WalkBudget {
 }
 impl std::error::Error for WalkBudget {}
 
+pub(crate) fn is_walk_budget(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|source| source.is::<WalkBudget>())
+}
+
 fn walk_budget(reason: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, WalkBudget(reason))
 }
@@ -1088,11 +1132,7 @@ pub(crate) fn pair_with_fallback<T>(
 ) -> io::Result<()> {
     match verify(vec![(Kind::Commit, right), (Kind::Commit, left)]) {
         Ok(_) => Ok(()),
-        Err(error)
-            if error
-                .get_ref()
-                .is_some_and(|source| source.is::<WalkBudget>()) =>
-        {
+        Err(error) if is_walk_budget(&error) => {
             verify(vec![(Kind::Commit, left)])?;
             verify(vec![(Kind::Commit, right)])?;
             Ok(())
@@ -1241,10 +1281,12 @@ mod frontier_tests {
             .unwrap();
         for deep in [false, true] {
             let pins = BTreeMap::from([(ancestor, tree), (child, empty)]);
-            let counts = walk_project_pins(&repo, &pins, deep, OBJECT_BUDGET).unwrap();
+            let counts =
+                walk_project_pins(&repo, &pins, deep, OBJECT_BUDGET, OBJECT_BUDGET).unwrap();
             assert_eq!((counts.commits, counts.trees, counts.blobs), (2, 2, 1));
             let wrong = BTreeMap::from([(ancestor, empty), (child, empty)]);
-            let error = walk_project_pins(&repo, &wrong, deep, OBJECT_BUDGET).unwrap_err();
+            let error =
+                walk_project_pins(&repo, &wrong, deep, OBJECT_BUDGET, OBJECT_BUDGET).unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::InvalidData);
             assert!(error.to_string().contains(&ancestor.to_string()));
         }

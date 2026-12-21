@@ -301,7 +301,23 @@ impl Project {
                 return invalid("Project verification exceeds its combined object budget");
             }
             native.repo.verify_project_pin_rows(project, &native.pins)?;
-            let checked = walk_project_pins(&native.repo, &native.roots, deep, object_budget)?;
+            let checked = walk_project_pins(
+                &native.repo,
+                &native.roots,
+                deep,
+                remaining,
+                object_budget,
+            )
+            .map_err(|error| {
+                if crate::verify::is_walk_budget(&error) {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("Project verification exceeds its combined object budget: {error}"),
+                    )
+                } else {
+                    error
+                }
+            })?;
             remaining = remaining
                 .checked_sub(checked.commits + checked.trees + checked.blobs)
                 .ok_or_else(|| {

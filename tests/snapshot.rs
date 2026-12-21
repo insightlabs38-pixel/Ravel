@@ -2953,3 +2953,77 @@ fn exact_history_pages_walk_beyond_4096_without_revisiting_a_moving_ref() {
     assert_eq!(contains, expected);
     assert_eq!(project.snapshot_ref(&branch).unwrap(), Some(initial.id));
 }
+
+#[test]
+fn project_combined_object_budget_refuses_before_the_omitted_blob_is_opened() {
+    use ravel::snapshots::SnapshotSelector;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let a = Repository::initialize(&directory(root, "a")).unwrap();
+    let b = Repository::initialize(&directory(root, "b")).unwrap();
+    let a_bytes = b"independent object A";
+    let b_bytes = b"independent object B";
+    native(&a, a_bytes);
+    native(&b, b_bytes);
+    let project = Project::initialize(&directory(root, "project"), "combined-budget").unwrap();
+    add(&project, &a, "a");
+    add(&project, &b, "b");
+    let main = "main".parse().unwrap();
+    let pending = project
+        .prepare_snapshot(&main, None, &BTreeMap::new())
+        .unwrap();
+    let verified = project.resume_snapshot(pending.operation).unwrap();
+    let selector = SnapshotSelector::Id(verified.id);
+    assert_eq!(
+        project
+            .verify_snapshot_with_object_budget(&selector, true, Some(6))
+            .unwrap()
+            .objects
+            .blobs,
+        2
+    );
+
+    // Repository IDs determine traversal order. Remove the last Blob
+    // from only the later owner's disposable storage after publication.
+    let (last, bytes): (&Repository, &[u8]) = if a.info().id < b.info().id {
+        (&b, b_bytes)
+    } else {
+        (&a, a_bytes)
+    };
+    let hash = ravel::object::blob_id(bytes).to_string();
+    let physical = last
+        .info()
+        .root
+        .join(".ravel/pool/objects")
+        .join(&hash[..2])
+        .join(&hash[2..]);
+    let withheld = root.join("withheld-last-body");
+    fs::rename(&physical, &withheld).unwrap();
+    for error in [
+        project
+            .verify_snapshot_with_object_budget(&selector, true, Some(5))
+            .unwrap_err(),
+        project
+            .verify_published_refs_with_object_budget(true, Some(5))
+            .unwrap_err(),
+    ] {
+        assert!(
+            error.to_string().contains("combined object budget"),
+            "{error}"
+        );
+        assert!(!error.to_string().contains(&hash));
+    }
+    let admitted = project
+        .verify_snapshot_with_object_budget(&selector, true, Some(6))
+        .unwrap_err();
+    assert!(admitted.to_string().contains(&hash), "{admitted}");
+    fs::rename(withheld, physical).unwrap();
+    assert_eq!(
+        project
+            .verify_published_refs_with_object_budget(true, Some(6))
+            .unwrap()
+            .objects
+            .blobs,
+        2
+    );
+}
