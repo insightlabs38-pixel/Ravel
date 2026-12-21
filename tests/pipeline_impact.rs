@@ -912,3 +912,135 @@ needs=['prepare']
     assert_eq!(unavailable["impact"]["full"], true);
     assert_eq!(unavailable["executed"], false);
 }
+
+#[cfg(unix)]
+#[test]
+fn focused_project_run_can_omit_an_offline_unaffected_owner() {
+    use ravel::{
+        format::Identity,
+        project::{ComponentSpec, Project},
+        repository::Repository,
+        run_store::RunStore,
+        selector::Revision,
+    };
+    use std::{collections::BTreeMap, fs, process::Command};
+
+    let temp = tempfile::tempdir().unwrap();
+    let project_root = temp.path().join("project");
+    fs::create_dir(&project_root).unwrap();
+    let project = Project::initialize(&project_root, "focused").unwrap();
+    let branch = "main".parse().unwrap();
+    let id = Identity {
+        name: b"Example".to_vec(),
+        email: b"e@example.test".to_vec(),
+        seconds: 1,
+        offset_minutes: 0,
+    };
+    let definition = r#"schema=1
+name="focused"
+isolated_jobs=2
+[[tasks]]
+name="site"
+argv=["/bin/sh","-ec","test ! -e deps/offline; cp apps/site/input.txt out"]
+inputs=["apps/site/input.txt"]
+outputs=["out"]
+deterministic_host_cache=true
+[[tasks]]
+name="docs"
+argv=["/bin/sh","-ec","cp deps/offline/input.txt manual"]
+inputs=["deps/offline/input.txt"]
+outputs=["manual"]
+deterministic_host_cache=true
+"#;
+    let mut keep = None;
+    for (name, mount) in [("site", "apps/site"), ("docs", "deps/offline")] {
+        let path = temp.path().join(name);
+        fs::create_dir(&path).unwrap();
+        let repo = Repository::initialize(&path).unwrap();
+        fs::write(path.join("input.txt"), b"baseline").unwrap();
+        let mut stage = vec!["input.txt".parse().unwrap()];
+        if name == "site" {
+            fs::write(path.join("pipeline.toml"), definition).unwrap();
+            stage.push("pipeline.toml".parse().unwrap());
+        }
+        repo.stage_files(stage).unwrap();
+        repo.commit_staged(&branch, id.clone(), b"start".to_vec())
+            .unwrap();
+        project
+            .add_component(
+                &repo,
+                ComponentSpec {
+                    name: name.into(),
+                    mount: mount.into(),
+                    role: "source".into(),
+                    requires: vec![],
+                },
+            )
+            .unwrap();
+        if name == "site" {
+            keep = Some((path, repo));
+        }
+    }
+    let snapshot = |old, overrides: &BTreeMap<String, Revision>| {
+        let proposal = project.prepare_snapshot(&branch, old, overrides).unwrap();
+        project.resume_snapshot(proposal.operation).unwrap().id
+    };
+    let initial = snapshot(None, &BTreeMap::new());
+    let (site, repo) = keep.unwrap();
+    fs::write(site.join("input.txt"), b"new bytes").unwrap();
+    repo.stage_files(vec!["input.txt".parse().unwrap()])
+        .unwrap();
+    let commit = repo
+        .commit_staged(&branch, id, b"site only".to_vec())
+        .unwrap();
+    let target = snapshot(
+        Some(initial),
+        &BTreeMap::from([("site".into(), Revision::Commit(commit))]),
+    );
+    fs::rename(temp.path().join("docs"), temp.path().join("docs-offline")).unwrap();
+    let run = |focused| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ravel"));
+        command.arg("--at").arg(&project_root).args([
+            "--json",
+            "pipeline",
+            "run",
+            "pipeline.toml",
+            "--snapshot",
+            &target.to_string(),
+            "--component",
+            "site",
+            "--trusted-host",
+        ]);
+        if focused {
+            command.args(["--focus-from", &initial.to_string()]);
+        }
+        command.output().unwrap()
+    };
+    let focused = run(true);
+    assert!(focused.status.success(), "{focused:?}");
+    let receipt: serde_json::Value = serde_json::from_slice(&focused.stdout).unwrap();
+    let receipt = &receipt["run"];
+    assert_eq!(receipt["history"], target.to_string());
+    assert_eq!(receipt["full_coverage"], false);
+    let proof = &receipt["impact"]["source_projection"];
+    assert_eq!(
+        proof["declared_paths"],
+        serde_json::json!(["apps/site/input.txt"])
+    );
+    assert_eq!(proof["source_bytes"], 9);
+    assert_eq!(proof["input_view"].as_str().unwrap().len(), 64);
+    assert_eq!(receipt["impact"]["full"], false);
+    let store = RunStore::open_read_only(&project_root.join(".ravel-project")).unwrap();
+    let id = receipt["id"].as_str().unwrap().parse().unwrap();
+    let artifacts = store.run_artifacts(id).unwrap();
+    assert_eq!(artifacts.len(), 1);
+    assert_eq!(artifacts[0].0, "site");
+    let output = temp.path().join("checked-output");
+    store
+        .materialize_artifact(artifacts[0].1.id.parse().unwrap(), &output)
+        .unwrap();
+    assert_eq!(fs::read(output.join("out")).unwrap(), b"new bytes");
+    let unavailable = run(false);
+    assert!(!unavailable.status.success());
+    assert_eq!(project.snapshot_ref(&branch).unwrap(), Some(target));
+}

@@ -778,6 +778,10 @@ impl Source {
                 },
                 ReuseRequest::None => {
                     if let Some((impact, observed)) = impact {
+                        if let Self::Project(project) = self {
+                            return store
+                                .run_project_focused(project, plan, impact, observed, docker);
+                        }
                         store.run_focused_with_observations(
                             plan,
                             impact,

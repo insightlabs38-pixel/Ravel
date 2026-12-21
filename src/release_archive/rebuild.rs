@@ -130,12 +130,7 @@ pub struct ArchiveTaskPrerequisite {
     pub directory: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
-pub struct ArchiveSourceProjection {
-    pub input_view: String,
-    pub declared_paths: Vec<String>,
-    pub source_bytes: u64,
-}
+pub type ArchiveSourceProjection = crate::pipeline::SourceProjection;
 
 #[derive(Debug, Serialize)]
 pub struct ArchiveRebuildReceipt {
@@ -191,11 +186,11 @@ pub fn rebuild_static_generation_archive(
     fs::create_dir(&ledger)?;
     let store = RunStore::open(&ledger, true)?.with_artifact_byte_budget(spec.output_budget);
     #[cfg(unix)]
-    let (projection, source_projection) =
-        capture_declared_source(&project, &plan, selection.as_ref())
-            .map_or((None, None), |(capture, receipt)| {
-                (Some(capture), Some(receipt))
-            });
+    let (projection, source_projection) = project
+        .capture_declared_source(&plan, selection.as_ref())
+        .map_or((None, None), |(capture, receipt)| {
+            (Some(capture), Some(receipt))
+        });
     #[cfg(not(unix))]
     let source_projection = None;
     let rebuilt = store.run_archive_rebuild(&plan, expected, selection.as_ref(), |into| {
@@ -287,66 +282,6 @@ pub fn rebuild_static_generation_archive(
         matches,
         publication_eligible: false,
     })
-}
-
-/// Isolated deterministic host tasks already receive only their declared
-/// files/directories before dependency overlays. A common capture can be the
-/// union of those inputs without widening or narrowing any admitted task.
-#[cfg(unix)]
-fn capture_declared_source(
-    project: &Project,
-    plan: &crate::pipeline::PipelinePlan,
-    selection: Option<&crate::impact::Impact>,
-) -> Option<(
-    crate::project_projection::ProjectInputs,
-    ArchiveSourceProjection,
-)> {
-    if plan.definition.isolated_jobs.is_none() || plan.definition.uses_oci() {
-        return None;
-    }
-    let selected: Option<BTreeSet<&str>> = selection.map(|impact| {
-        impact
-            .tasks
-            .iter()
-            .filter(|task| task.selected)
-            .map(|task| task.name.as_str())
-            .collect()
-    });
-    let mut paths = BTreeSet::new();
-    for task in &plan.definition.tasks {
-        if selected
-            .as_ref()
-            .is_some_and(|names| !names.contains(task.name.as_str()))
-        {
-            continue;
-        }
-        if !task.deterministic_host_cache || task.inputs.is_empty() {
-            return None;
-        }
-        for input in &task.inputs {
-            let path = task
-                .directory
-                .as_ref()
-                .map_or_else(|| input.clone(), |dir| format!("{dir}/{input}"));
-            paths.insert(path.parse::<RepoPath>().ok()?);
-        }
-    }
-    if !(1..=128).contains(&paths.len()) {
-        return None;
-    }
-    let paths: Vec<_> = paths.into_iter().collect();
-    // Missing or unsupported selections retain ordinary capture and its
-    // existing independent-task diagnostics. Archive verification already
-    // completed before this optimization; no partial proof grants authority.
-    let capture = project.scoped_project_inputs(plan.history, &paths).ok()?;
-    let mut remaining = u64::MAX;
-    capture.admit_source_bytes(&mut remaining).ok()?;
-    let receipt = ArchiveSourceProjection {
-        input_view: capture.identity.to_string(),
-        declared_paths: paths.iter().map(|path| path.as_str().to_owned()).collect(),
-        source_bytes: u64::MAX - remaining,
-    };
-    Some((capture, receipt))
 }
 
 /// Verify archived inputs and report prerequisites without starting a Run,

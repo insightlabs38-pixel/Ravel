@@ -204,6 +204,50 @@ impl RunStore {
         local_docker: bool,
         materialize: impl FnOnce(&Path) -> io::Result<()>,
     ) -> io::Result<RunReceipt> {
+        self.run_focused_capture(plan, impact, observed, local_docker, None, materialize)
+    }
+
+    /// Use the exact declared inputs when every selected task already uses
+    /// a projected host checkout. This remains a non-authoritative focused
+    /// Run, even when all selected work finishes successfully.
+    pub fn run_project_focused(
+        &self,
+        project: &crate::project::Project,
+        plan: &PipelinePlan,
+        impact: &Impact,
+        observed: &[CompilerObservation],
+        local_docker: bool,
+    ) -> io::Result<RunReceipt> {
+        let source = project.capture_declared_source(plan, Some(impact));
+        match source {
+            Some((capture, proof)) => self.run_focused_capture(
+                plan,
+                impact,
+                observed,
+                local_docker,
+                Some(&proof),
+                |into| project.materialize_scoped_project_inputs(capture, into),
+            ),
+            None => self.run_focused_capture(plan, impact, observed, local_docker, None, |into| {
+                project
+                    .materialize_snapshot(
+                        &crate::snapshots::SnapshotSelector::Id(plan.history),
+                        into,
+                    )
+                    .map(|_| ())
+            }),
+        }
+    }
+
+    fn run_focused_capture(
+        &self,
+        plan: &PipelinePlan,
+        impact: &Impact,
+        observed: &[CompilerObservation],
+        local_docker: bool,
+        projection: Option<&crate::pipeline::SourceProjection>,
+        materialize: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> io::Result<RunReceipt> {
         if local_docker != plan.definition.uses_oci()
             || impact.target != plan.history.to_string()
             || impact.pipeline != plan.pipeline.to_string()
@@ -240,7 +284,7 @@ impl RunStore {
         }
         self.run_tasks(
             plan,
-            RunScope::Focused(impact, observed),
+            RunScope::Focused(impact, observed, projection),
             None,
             None,
             None,

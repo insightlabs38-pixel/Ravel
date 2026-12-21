@@ -1,0 +1,20 @@
+{
+    "capture": {
+        "declared_paths": [
+            "app/probe.c",
+            "deps/codec/qoi.h"
+        ],
+        "input_view": "4f76c7668287606a0a25919107c03c3ffb645608c01cfb118b6bd95bf42ced56",
+        "source_bytes": 19011
+    },
+    "exact_snapshot": "7400ac7d7b747683ac17b235dd19ab0def44d715d41ae2652f5d6b8879192eed",
+    "focused_run": "3bd0f1f8-960c-406d-b2d6-2a5e476fcae7",
+    "full_coverage": false,
+    "full_run_refused_with_owner_offline": true,
+    "identical_codec_artifact": "97eecc2af65ae0d7857a1569fada31ec68e90ff40f86419b46c5cb47c6988532",
+    "prior_full_run": "3bb82eb1-da59-4bdd-9fcb-35e6d3e3e105",
+    "qoi_git": "ffb2d2cb74a1de60819b21b939f7209aa53e91c1",
+    "ravel_git": "96ab01e84f5853279be4dcb440ed13b3bd583238e4450a825c5cc2c01adc76b1",
+    "reference_owner_offline": true,
+    "zlib_ng_git": "7e623fbf6d6f837afd247b7f2836d95edcacabd8"
+}

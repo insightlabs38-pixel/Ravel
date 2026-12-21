@@ -28,6 +28,14 @@ pub struct Pipeline {
     pub resource_capacity: Option<u16>,
     pub tasks: Vec<Task>,
 }
+/// The exact source subset made available during a declared-input capture.
+#[derive(Debug, Serialize)]
+pub struct SourceProjection {
+    pub input_view: String,
+    pub declared_paths: Vec<String>,
+    pub source_bytes: u64,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CheckoutBudget {

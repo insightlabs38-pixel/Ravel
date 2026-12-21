@@ -39,6 +39,62 @@ struct MountSelection {
 }
 
 impl Project {
+    /// Isolated deterministic host tasks already receive only their declared
+    /// files/directories before dependency overlays. A common capture can be the
+    /// union of those inputs without widening or narrowing any admitted task.
+    pub(crate) fn capture_declared_source(
+        &self,
+        plan: &crate::pipeline::PipelinePlan,
+        selection: Option<&crate::impact::Impact>,
+    ) -> Option<(ProjectInputs, crate::pipeline::SourceProjection)> {
+        if plan.definition.isolated_jobs.is_none() || plan.definition.uses_oci() {
+            return None;
+        }
+        let selected: Option<BTreeSet<&str>> = selection.map(|impact| {
+            impact
+                .tasks
+                .iter()
+                .filter(|task| task.selected)
+                .map(|task| task.name.as_str())
+                .collect()
+        });
+        let mut paths = BTreeSet::new();
+        for task in &plan.definition.tasks {
+            if selected
+                .as_ref()
+                .is_some_and(|names| !names.contains(task.name.as_str()))
+            {
+                continue;
+            }
+            if !task.deterministic_host_cache || task.inputs.is_empty() {
+                return None;
+            }
+            for input in &task.inputs {
+                let path = task
+                    .directory
+                    .as_ref()
+                    .map_or_else(|| input.clone(), |dir| format!("{dir}/{input}"));
+                paths.insert(path.parse::<RepoPath>().ok()?);
+            }
+        }
+        if !(1..=128).contains(&paths.len()) {
+            return None;
+        }
+        let paths: Vec<_> = paths.into_iter().collect();
+        // Missing or unsupported selections retain ordinary capture and its
+        // existing independent-task diagnostics. The caller records the scope;
+        // this helper never authorizes absent or unchecked ordinary inputs.
+        let capture = self.scoped_project_inputs(plan.history, &paths).ok()?;
+        let mut remaining = u64::MAX;
+        capture.admit_source_bytes(&mut remaining).ok()?;
+        let receipt = crate::pipeline::SourceProjection {
+            input_view: capture.identity.to_string(),
+            declared_paths: paths.iter().map(|path| path.as_str().to_owned()).collect(),
+            source_bytes: u64::MAX - remaining,
+        };
+        Some((capture, receipt))
+    }
+
     pub(crate) fn scoped_project_inputs(
         &self,
         snapshot: ObjectId,

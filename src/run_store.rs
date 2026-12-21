@@ -38,7 +38,11 @@ pub(crate) enum RunScope<'a> {
     ))]
     RestrictedStatic(Option<ObjectId>),
     Full,
-    Focused(&'a Impact, &'a [CompilerObservation]),
+    Focused(
+        &'a Impact,
+        &'a [CompilerObservation],
+        Option<&'a crate::pipeline::SourceProjection>,
+    ),
     Projected(ObjectId),
     #[cfg(any(
         target_os = "linux",
@@ -64,7 +68,7 @@ pub(crate) enum RunScope<'a> {
 impl<'a> RunScope<'a> {
     pub(crate) fn task_selection(self) -> Option<&'a Impact> {
         match self {
-            Self::Focused(impact, _) => Some(impact),
+            Self::Focused(impact, _, _) => Some(impact),
             Self::ArchiveRebuild(_, selected) | Self::ProposalPreview(_, selected) => selected,
             _ => None,
         }
@@ -445,20 +449,27 @@ impl RunStore {
                 }
                 Some(scope.to_string())
             }
-            RunScope::Focused(impact, []) => {
+            RunScope::Focused(impact, [], None) => {
                 Some(serde_json::to_string(impact).map_err(io::Error::other)?)
             }
-            RunScope::Focused(impact, observed) => {
+            RunScope::Focused(impact, observed, projection) => {
+                fn no_observations(items: &[CompilerObservation]) -> bool {
+                    items.is_empty()
+                }
                 #[derive(Serialize)]
                 struct ObservedImpact<'a> {
                     #[serde(flatten)]
                     decision: &'a Impact,
+                    #[serde(skip_serializing_if = "no_observations")]
                     observed: &'a [CompilerObservation],
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    source_projection: Option<&'a crate::pipeline::SourceProjection>,
                 }
                 Some(
                     serde_json::to_string(&ObservedImpact {
                         decision: impact,
                         observed,
+                        source_projection: projection,
                     })
                     .map_err(io::Error::other)?,
                 )
