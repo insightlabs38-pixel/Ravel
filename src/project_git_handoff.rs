@@ -41,6 +41,10 @@ pub struct GitHandoffComponent {
     pub component: Uuid,
     pub native_repository: Uuid,
     pub mount: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requires: Vec<Uuid>,
     pub native_commit: String,
     pub native_tree: String,
     pub git_path: String,
@@ -192,6 +196,8 @@ impl Project {
                         component: component.id,
                         native_repository: pin.repository,
                         mount: component.mount.clone(),
+                        role: Some(component.role.clone()),
+                        requires: component.requires.clone(),
                         native_commit,
                         native_tree: pin.tree.to_string(),
                         git_path: format!("components/{name}"),
@@ -201,7 +207,7 @@ impl Project {
                     });
                 }
                 let receipt = ProjectGitHandoff {
-                    schema: 1,
+                    schema: 2,
                     project: snapshot.project,
                     snapshot: snapshot.id.to_string(),
                     complete_component_set: all,
@@ -318,15 +324,19 @@ mod tests {
         let project_root = root.join("project");
         fs::create_dir(&project_root).unwrap();
         let project = Project::initialize(&project_root, "handoff").unwrap();
-        for (repo, name) in [(&app, "app"), (&lib, "lib")] {
+        for (repo, name) in [(&lib, "lib"), (&app, "app")] {
             project
                 .add_component(
                     repo,
                     ComponentSpec {
                         name: name.into(),
                         mount: format!("mount/{name}"),
-                        role: "source".into(),
-                        requires: Vec::new(),
+                        role: if name == "app" { "service" } else { "library" }.into(),
+                        requires: if name == "app" {
+                            vec!["lib".into()]
+                        } else {
+                            vec![]
+                        },
                     },
                 )
                 .unwrap();
@@ -377,6 +387,12 @@ mod tests {
         assert!(receipt.complete_component_set);
         assert_eq!(receipt.components.len(), 2);
         assert_eq!(receipt.components[0].name, "app");
+        assert_eq!(receipt.schema, 2);
+        assert_eq!(
+            receipt.components[0].requires,
+            [receipt.components[1].component]
+        );
+        assert_eq!(receipt.components[0].role.as_deref(), Some("service"));
         assert_ne!(receipt.components[0].native_commit, latest.to_string());
         assert!(
             project
@@ -395,6 +411,36 @@ mod tests {
             .unwrap();
         assert!(!one.complete_component_set);
         assert_eq!(one.components[0].name, "lib");
+        let subset_source = root.join("app-only-handoff");
+        let app_only = project
+            .export_git_handoff(
+                &source,
+                &subset_source,
+                &GitHandoffOptions {
+                    components: vec!["app".into()],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(!app_only.complete_component_set);
+        assert_eq!(
+            app_only.components[0].requires,
+            [receipt.components[1].component]
+        );
+        let small = adopt_git_handoff(
+            &subset_source,
+            app_only.receipt_id().unwrap(),
+            &root.join("app-only-adopted"),
+            "app-only",
+            &GitAdoptOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(small.dependency_edges, 0);
+        assert_eq!(small.omitted_dependency_edges, 1);
+        assert_eq!(
+            small.components[0].omitted_source_dependencies,
+            [receipt.components[1].component]
+        );
         let manifest: serde_json::Value =
             serde_json::from_slice(&fs::read(into.join("handoff.json")).unwrap()).unwrap();
         assert_eq!(manifest, serde_json::to_value(&receipt).unwrap());
@@ -437,9 +483,48 @@ mod tests {
         assert_ne!(admitted.new_snapshot, receipt.snapshot);
         assert_eq!(admitted.source_snapshot, receipt.snapshot);
         assert_eq!(admitted.components.len(), 2);
+        assert_eq!(admitted.dependency_edges, 1);
+        assert_eq!(admitted.omitted_dependency_edges, 0);
+        // Old schema-1 receipts contained only owner/path/Commit pins and
+        // continue to import with no implied dependency or original role.
+        let mut legacy = serde_json::to_value(&receipt).unwrap();
+        legacy["schema"] = serde_json::Value::from(1);
+        for row in legacy["components"].as_array_mut().unwrap() {
+            row.as_object_mut().unwrap().remove("role");
+            row.as_object_mut().unwrap().remove("requires");
+        }
+        let legacy = serde_json::to_vec_pretty(&legacy).unwrap();
+        fs::write(into.join("handoff.json"), &legacy).unwrap();
+        let legacy_adoption = adopt_git_handoff(
+            &into,
+            crate::object::blob_id(&legacy),
+            &root.join("legacy-adopted"),
+            "legacy",
+            &GitAdoptOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(legacy_adoption.dependency_edges, 0);
+        assert_eq!(legacy_adoption.omitted_dependency_edges, 0);
+        fs::write(into.join("handoff.json"), receipt.encoded().unwrap()).unwrap();
         let renamed = root.join("handoff-offline");
         fs::rename(&into, &renamed).unwrap();
         let reloaded = Project::open(&adopted).unwrap();
+        let adoption_layout = reloaded.manifest().unwrap().manifest;
+        let app = adoption_layout
+            .components
+            .iter()
+            .find(|c| c.name == "app")
+            .unwrap();
+        let lib = adoption_layout
+            .components
+            .iter()
+            .find(|c| c.name == "lib")
+            .unwrap();
+        assert_ne!(app.id, receipt.components[0].component);
+        assert_eq!(app.requires, [lib.id]);
+        assert_eq!(app.role, "service");
+        assert!(app.pipeline.is_none() && app.deployment.is_none());
+        assert!(adoption_layout.required_pipeline.is_none());
         reloaded
             .verify_snapshot(&"main".parse().unwrap(), true)
             .unwrap();

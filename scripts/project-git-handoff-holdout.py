@@ -55,8 +55,10 @@ with tempfile.TemporaryDirectory(prefix="ravel-handoff-mixed-real-") as tmp:
         into = root / name
         cli(root, "git", "import", repo, "--from-commit", expected[name]["git_head"],
             "--into", into, "--preserve-signed", "--compact-blobs", "--group-metadata")
+        role = "library" if name == "codec" else "service"
+        edges = () if name == "codec" else ("--requires", "codec")
         cli(project, "project", "component", "add", name, "--repo", into,
-            "--mount", f"source/{name}")
+            "--mount", f"source/{name}", "--role", role, *edges)
     snapshot = cli(project, "project", "snapshot", "create")["snapshot"]["id"]
     late = root / "engine"
     (late / "later.txt").write_text("This is not in the handoff.\n")
@@ -76,6 +78,16 @@ with tempfile.TemporaryDirectory(prefix="ravel-handoff-mixed-real-") as tmp:
     assert handoff["complete_component_set"] and handoff["snapshot"] == snapshot
     assert json.loads((into / "handoff.json").read_text()) == handoff
     assert native(project, *args, "--into", into).returncode
+    by_name = {row["name"]: row for row in handoff["components"]}
+    assert handoff["schema"] == 2
+    assert by_name["engine"]["role"] == "service"
+    assert by_name["codec"]["role"] == "library"
+    assert by_name["engine"]["requires"] == [by_name["codec"]["component"]]
+    subset = root / "engine-only"
+    subset_result = cli(project, *args[:-2], "--component", "engine",
+                        "--expect", snapshot, "--into", subset)
+    assert not subset_result["git_handoff"]["complete_component_set"]
+    assert subset_result["git_handoff"]["components"][0]["requires"] == [by_name["codec"]["component"]]
     for name in ["project", "engine", "codec"]:
         (root / name).rename(root / f"{name}-offline")
     validated = []
@@ -131,10 +143,21 @@ with tempfile.TemporaryDirectory(prefix="ravel-handoff-mixed-real-") as tmp:
             repo = again / row["git_path"]
             assert capture(repo, "HEAD", row["git_algorithm"]) == expected[row["name"]]
             git(repo, "fsck", "--full", "--strict")
+        adopted_by_name = {row["name"]: row for row in reexport["components"]}
+        assert adopted_by_name["engine"]["role"] == "service"
+        assert adopted_by_name["engine"]["requires"] == [adopted_by_name["codec"]["component"]]
+        assert adopted_by_name["codec"]["component"] != by_name["codec"]["component"]
+        assert result["dependency_edges"] == 1 and result["omitted_dependency_edges"] == 0
+        partial = cli(root, "project", "git-adopt", subset, "--name", "engine-only",
+                      "--expect-receipt", subset_result["receipt_id"],
+                      "--into", root / "partial-receiver")["git_adoption"]
+        assert partial["dependency_edges"] == 0 and partial["omitted_dependency_edges"] == 1
+        assert partial["components"][0]["omitted_source_dependencies"] == [by_name["codec"]["component"]]
         output["adoption"] = {
             "exact_reexport_with_initial_handoff_offline": True,
             "moved_bare_refs_ignored_and_left_unchanged": True,
             "fresh_native_project_and_snapshot": True, "native_deep_verification": True,
+            "roles_and_dependency_edge_round_trip": True, "partial_omitted_dependency_reported": True,
             "wall_seconds_single_run": round(adopt_elapsed, 3),
             "exact_native_commit_ids": sum(row["exact_native_commit"] for row in result["components"]),
         }

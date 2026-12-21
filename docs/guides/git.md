@@ -184,3 +184,13 @@ fresh native Snapshot. It does not confer the source Project's
 authorization, Run history, or rollout state. For native recovery
 of published refs and their exact ancestry, choose the
 [backup and exchange formats](../reference/storage.md) instead.
+
+The current handoff receipt also records declared component roles and
+dependency edges. During adoption, edges among included components are
+rebound to their fresh IDs. A selected handoff explicitly reports any
+edge omitted by that selection, rather than implying the omitted
+repository became available. The current reader also accepts older
+schema-1 handoffs, which contain no original role or dependency
+evidence. Use a reader that supports schema 2 for new handoffs.
+Neither format imports deployment settings, pipeline approval, or
+original Project ownership.

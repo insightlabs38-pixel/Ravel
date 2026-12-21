@@ -3,7 +3,7 @@ use super::{GitHandoffComponent, ProjectGitHandoff, checked_target, invalid};
 use crate::{
     git_exchange::{self, GitAlgorithm, GitImportOptions},
     object::{ObjectId, blob_id},
-    project::{ComponentSpec, METADATA, Project, write_exchange_binding},
+    project::{METADATA, Project, write_binding, write_exchange_binding},
     project_manifest::{Component, Manifest},
     repository::{Repository, sql_error},
     snapshots::SnapshotSelector,
@@ -35,6 +35,8 @@ pub struct GitAdoption {
     pub complete_source_components: bool,
     pub new_project: Uuid,
     pub new_snapshot: String,
+    pub dependency_edges: usize,
+    pub omitted_dependency_edges: usize,
     pub components: Vec<AdoptedGitComponent>,
 }
 
@@ -46,6 +48,7 @@ pub struct AdoptedGitComponent {
     pub native_commit: String,
     pub native_tree: String,
     pub exact_native_commit: bool,
+    pub omitted_source_dependencies: Vec<Uuid>,
 }
 
 pub fn adopt_git_handoff(
@@ -75,7 +78,7 @@ pub fn adopt_git_handoff(
         ));
     }
     let receipt: ProjectGitHandoff = serde_json::from_slice(&raw).map_err(io::Error::other)?;
-    validate_layout(name, &receipt)?;
+    let source_layout = validate_layout(name, &receipt)?;
     let components = source.join("components");
     ordinary_dir(&components)?;
     for component in &receipt.components {
@@ -88,20 +91,24 @@ pub fn adopt_git_handoff(
             let project = Project::initialize(stage, name)?;
             let area = stage.join(METADATA).join("repositories");
             fs::create_dir(&area)?;
-            let mut bound = Vec::with_capacity(receipt.components.len());
+            let mut repositories = BTreeMap::new();
             let mut adopted = Vec::with_capacity(receipt.components.len());
             let reference = "main".parse().map_err(io::Error::other)?;
+            let new_ids: BTreeMap<_, _> = receipt
+                .components
+                .iter()
+                .map(|row| (row.component, Uuid::new_v4()))
+                .collect();
+            let mut omitted_dependency_edges = 0;
             for row in &receipt.components {
                 let (repo, commit) = import_component(&source, &area, row, &reference, options)?;
-                let component = project.add_component(
-                    &repo,
-                    ComponentSpec {
-                        name: row.name.clone(),
-                        mount: row.mount.clone(),
-                        role: "source".into(),
-                        requires: vec![],
-                    },
-                )?;
+                let omitted_source_dependencies: Vec<_> = row
+                    .requires
+                    .iter()
+                    .copied()
+                    .filter(|old| !new_ids.contains_key(old))
+                    .collect();
+                omitted_dependency_edges += omitted_source_dependencies.len();
                 adopted.push(AdoptedGitComponent {
                     name: row.name.clone(),
                     repository: repo.info().id,
@@ -109,8 +116,30 @@ pub fn adopt_git_handoff(
                     native_commit: commit.to_string(),
                     native_tree: row.native_tree.clone(),
                     exact_native_commit: commit.to_string() == row.native_commit,
+                    omitted_source_dependencies,
                 });
-                bound.push((component, repo));
+                repositories.insert(new_ids[&row.component], repo);
+            }
+            let mut layout = source_layout;
+            layout.id = project.info().id;
+            let mut dependency_edges = 0;
+            for component in &mut layout.components {
+                component.id = new_ids[&component.id];
+                component.repository = repositories[&component.id].info().id;
+                for edge in &mut component.requires {
+                    *edge = new_ids[edge];
+                }
+                dependency_edges += component.requires.len();
+            }
+            let live = project.manifest()?;
+            let final_layout = project.apply_manifest(live.id, layout)?.manifest;
+            {
+                let mut db = project.connection()?;
+                let tx = db.transaction().map_err(sql_error)?;
+                for component in &final_layout.components {
+                    write_binding(&tx, component, &repositories[&component.id])?;
+                }
+                tx.commit().map_err(sql_error)?;
             }
             let intent =
                 project.prepare_unprotected_snapshot(&reference, None, &BTreeMap::new())?;
@@ -128,6 +157,8 @@ pub fn adopt_git_handoff(
                 complete_source_components: receipt.complete_component_set,
                 new_project: project.info().id,
                 new_snapshot: snapshot.id.to_string(),
+                dependency_edges,
+                omitted_dependency_edges,
                 components: adopted,
             };
             crate::io::publish_new(
@@ -136,8 +167,14 @@ pub fn adopt_git_handoff(
             )?;
             let mut db = project.connection()?;
             let tx = db.transaction().map_err(sql_error)?;
-            for (component, repo) in &bound {
-                write_exchange_binding(&tx, component, repo, project.info().root.as_path(), &into)?;
+            for component in &final_layout.components {
+                write_exchange_binding(
+                    &tx,
+                    component,
+                    &repositories[&component.id],
+                    project.info().root.as_path(),
+                    &into,
+                )?;
             }
             tx.commit().map_err(sql_error)?;
             #[cfg(unix)]
@@ -151,12 +188,16 @@ pub fn adopt_git_handoff(
     )
 }
 
-fn validate_layout(name: &str, receipt: &ProjectGitHandoff) -> io::Result<()> {
-    if receipt.schema != 1 || receipt.components.is_empty() || receipt.project.is_nil() {
+fn validate_layout(name: &str, receipt: &ProjectGitHandoff) -> io::Result<Manifest> {
+    if !matches!(receipt.schema, 1 | 2) || receipt.components.is_empty() || receipt.project.is_nil()
+    {
         return Err(invalid("unsupported or empty Git handoff receipt"));
     }
     let _: ObjectId = receipt.snapshot.parse().map_err(io::Error::other)?;
-    let mut ids = BTreeSet::new();
+    let ids: BTreeSet<_> = receipt.components.iter().map(|row| row.component).collect();
+    if ids.len() != receipt.components.len() {
+        return Err(invalid("Git handoff has duplicate component identities"));
+    }
     let mut layout = Manifest {
         schema: 1,
         name: name.to_owned(),
@@ -165,8 +206,7 @@ fn validate_layout(name: &str, receipt: &ProjectGitHandoff) -> io::Result<()> {
         components: Vec::with_capacity(receipt.components.len()),
     };
     for row in &receipt.components {
-        if !ids.insert(row.component)
-            || row.component.is_nil()
+        if row.component.is_nil()
             || row.native_repository.is_nil()
             || row.git_path != format!("components/{}.git", row.component)
         {
@@ -190,18 +230,29 @@ fn validate_layout(name: &str, receipt: &ProjectGitHandoff) -> io::Result<()> {
         }
         let _: ObjectId = row.native_commit.parse().map_err(io::Error::other)?;
         let _: ObjectId = row.native_tree.parse().map_err(io::Error::other)?;
+        let unique: BTreeSet<_> = row.requires.iter().copied().collect();
+        if (receipt.schema == 1 && (row.role.is_some() || !unique.is_empty()))
+            || (receipt.schema == 2 && row.role.is_none())
+            || unique.len() != row.requires.len()
+            || unique.contains(&row.component)
+            || unique.contains(&Uuid::nil())
+            || (receipt.complete_component_set && !unique.is_subset(&ids))
+        {
+            return Err(invalid("Git handoff has inconsistent dependency topology"));
+        }
         layout.components.push(Component {
             id: row.component,
             repository: row.native_repository,
             name: row.name.clone(),
             mount: row.mount.clone(),
-            role: "source".into(),
-            requires: vec![],
+            role: row.role.clone().unwrap_or_else(|| "source".into()),
+            requires: unique.intersection(&ids).copied().collect(),
             pipeline: None,
             deployment: None,
         });
     }
-    layout.normalize()
+    layout.normalize()?;
+    Ok(layout)
 }
 
 fn import_component(
@@ -273,4 +324,50 @@ fn linked(attrs: &fs::Metadata) -> bool {
     }
     #[cfg(not(windows))]
     attrs.file_type().is_symlink()
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    fn fields(id: Uuid, other: Uuid, name: &str) -> GitHandoffComponent {
+        GitHandoffComponent {
+            name: name.into(),
+            component: id,
+            native_repository: Uuid::new_v4(),
+            mount: name.into(),
+            role: Some("source".into()),
+            requires: vec![other],
+            native_commit: "f".repeat(64),
+            native_tree: "f".repeat(64),
+            git_path: format!("components/{id}.git"),
+            git_head: "f".repeat(40),
+            git_algorithm: "sha1".into(),
+            git_objects: 1,
+        }
+    }
+
+    #[test]
+    fn complete_topology_rejects_missing_edges_cycles_and_duplicate_edges() {
+        let a = Uuid::new_v4();
+        let b = Uuid::new_v4();
+        let mut receipt = ProjectGitHandoff {
+            schema: 2,
+            project: Uuid::new_v4(),
+            snapshot: "f".repeat(64),
+            complete_component_set: true,
+            components: vec![fields(a, b, "app"), fields(b, a, "lib")],
+        };
+        assert!(validate_layout("demo", &receipt).is_err());
+        receipt.components[1].requires.clear();
+        assert!(validate_layout("demo", &receipt).is_ok());
+        receipt.components[0].requires.push(b);
+        assert!(validate_layout("demo", &receipt).is_err());
+        receipt.components[0].requires.pop();
+        receipt.components.pop();
+        assert!(validate_layout("demo", &receipt).is_err());
+        receipt.complete_component_set = false;
+        let partial = validate_layout("demo", &receipt).unwrap();
+        assert!(partial.components[0].requires.is_empty());
+    }
 }
