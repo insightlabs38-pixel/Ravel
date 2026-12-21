@@ -9,6 +9,9 @@ import re
 import subprocess
 import sys
 import tarfile
+import tempfile
+import time
+import tomllib
 from urllib.parse import urlencode
 import zipfile
 
@@ -21,6 +24,9 @@ PROFILES = {
     "macos-intel-core": ("x86_64-apple-darwin", "core", ".zip"),
 }
 REQUIRED = "linux-x86_64-static-full"
+ORIGINAL_APACHE_LICENSE = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+DISTRIBUTION_FILES = {"LICENSE", "THIRD_PARTY_NOTICES.txt", "portable_demo.py", "QUICKSTART.md", "build-info.json"}
+
 
 
 def require(value, reason):
@@ -39,21 +45,48 @@ def checked_identity(version, revision):
     return version, revision
 
 
+def check_source_version(version, revision):
+    package = tomllib.loads(command("git", "show", f"{revision}:Cargo.toml"))["package"]
+    lock = tomllib.loads(command("git", "show", f"{revision}:Cargo.lock"))
+    require(package["name"] == "ravel" and "v" + package["version"] == version,
+            "release version disagrees with the exact Cargo package")
+    selected = [p["version"] for p in lock["package"]
+                if p["name"] == "ravel" and "source" not in p]
+    require(selected == [package["version"]], "release version disagrees with the exact Cargo.lock")
+    if version != "v0.1.0":
+        require(package.get("license") == "Apache-2.0", "release source lacks the required license declaration")
+
+
 def before_cutoff():
     bound = datetime.datetime(2026, 12, 21, 18, tzinfo=datetime.timezone.utc)
     require(datetime.datetime.now(datetime.timezone.utc) < bound,
             "release publication is outside the authorized competition window")
 
 
+def honor_final_freeze(not_before, version):
+    if not_before is None:
+        return
+    require(version == "v0.2.0" and not_before == "2026-12-21T17:30:00Z",
+            "only the pinned competition release can wait for its final freeze")
+    start = datetime.datetime.fromisoformat(not_before)
+    remaining = (start - datetime.datetime.now(datetime.timezone.utc)).total_seconds()
+    if remaining > 0:
+        require(remaining <= 20 * 60, "stage the final release request closer to the freeze")
+        time.sleep(remaining)
+    before_cutoff()
+
+
 def select():
     before_cutoff()
     require(os.environ["GITHUB_REF"] == "refs/heads/main", "request must run from public main")
     package_run = ""
+    not_before = None
     if os.environ["GITHUB_EVENT_NAME"] == "push":
         req = json.loads(Path(".github/ravel-release-request.json").read_text())
-        require({"version", "revision"} <= set(req) <= {"version", "revision", "package_run"},
+        require({"version", "revision"} <= set(req) <= {"version", "revision", "package_run", "not_before"},
                 "release request fields do not match schema")
         package_run = req.get("package_run", "")
+        not_before = req.get("not_before")
         selected = os.environ["GITHUB_SHA"] if req["revision"] == "event" else req["revision"]
         version, revision = checked_identity(req["version"], selected)
     else:
@@ -61,6 +94,7 @@ def select():
         package_run = os.environ.get("REQUEST_PACKAGE_RUN", "")
     command("git", "merge-base", "--is-ancestor", revision, os.environ["GITHUB_SHA"])
     require(command("git", "rev-parse", f"{revision}^{{commit}}") == revision, "selected source is not the exact Commit")
+    check_source_version(version, revision)
     if package_run:
         require(isinstance(package_run, str) and re.fullmatch(r"[1-9][0-9]{0,19}", package_run),
                 "artifact donor run ID must be a literal decimal ID")
@@ -72,6 +106,7 @@ def select():
                 run["event"] in ("push", "workflow_dispatch") and
                 run["head_repository"]["full_name"].casefold() == repo.casefold(),
                 "artifact donor is not the exact completed trusted release workflow")
+    honor_final_freeze(not_before, version)
     with Path(os.environ["GITHUB_OUTPUT"]).open("a") as outputs:
         outputs.write(f"version={version}\nrevision={revision}\npackage_run={package_run}\n")
 
@@ -86,17 +121,33 @@ def evidence(directory, version, revision, name):
     archive = directory / (f"ravel-{version}-{name}" + suffix)
     require(archive.is_file() and not archive.is_symlink() and archive.stat().st_size,
             f"missing archive for {name}")
+    def read_manifest(open_member):
+        with open_member("ravel/manifest.json") as stream:
+            raw = stream.read(65537)
+        require(len(raw) <= 65536, "package manifest exceeds limit")
+        return json.loads(raw)
+
+    current_package = version != "v0.1.0"
     if suffix == ".zip":
         with zipfile.ZipFile(archive) as opened:
-            meta_member = opened.getinfo("ravel/manifest.json")
-            require(meta_member.file_size <= 65536, "package manifest exceeds limit")
-            meta = json.loads(opened.read(meta_member))
+            meta = read_manifest(opened.open)
+            if current_package:
+                files = [member.filename for member in opened.infolist() if not member.is_dir()]
+                check_package_inventory(meta, files, opened.open, version, revision, target, profile)
     else:
         with tarfile.open(archive, "r:gz") as opened:
-            meta_member = opened.getmember("ravel/manifest.json")
-            require(meta_member.isfile() and meta_member.size <= 65536, "package manifest exceeds limit")
-            with opened.extractfile(meta_member) as wire:
-                meta = json.load(wire)
+            def open_member(path):
+                member = opened.getmember(path)
+                require(member.isfile(), f"release package entry is not an ordinary file: {path}")
+                stream = opened.extractfile(member)
+                require(stream is not None, f"package file is unreadable: {path}")
+                return stream
+            meta = read_manifest(open_member)
+            if current_package:
+                files = [member.name for member in opened.getmembers() if not member.isdir()]
+                check_package_inventory(meta, files, open_member, version, revision, target, profile)
+    if meta.get("version") is not None:
+        require("v" + meta["version"] == version, f"package version disagrees with release tag for {name}")
     require(meta["revision"] == revision and meta["target"] == target and meta["profile"] == "release-" + profile,
             f"package identity disagrees with the pinned request for {name}")
     expected = set() if profile == "core" else {"backend", "s3", "signing"}
@@ -110,6 +161,40 @@ def evidence(directory, version, revision, name):
     return {"archive": archive.name, "bytes": archive.stat().st_size, "sha256": sha256(archive),
             "profile": profile, "target": target, "features": sorted(observed),
             "linkage": meta.get("linkage"), "package_manifest": meta}
+
+
+def check_package_inventory(meta, actual_paths, open_member, version, revision, target, profile):
+    bare = version[1:]
+    executable = "ravel.exe" if "-windows-" in target else "ravel"
+    expected = DISTRIBUTION_FILES | {executable}
+    require(meta.get("schema") == 2 and meta.get("version") == bare and
+            meta.get("cli_version") == "ravel " + bare,
+            "package manifest and executable version evidence disagree with the tag")
+    require(set(meta["files"]) == expected and
+            sorted(actual_paths) == sorted("ravel/" + name for name in expected | {"manifest.json"}),
+            "package inventory does not match the versioned distribution")
+    for name, recorded in meta["files"].items():
+        with open_member("ravel/" + name) as stream:
+            checksum = hashlib.sha256()
+            count = 0
+            for body in iter(lambda: stream.read(1 << 20), b""):
+                count += len(body)
+                require(count <= recorded["bytes"], f"package entry exceeds recorded size: {name}")
+                checksum.update(body)
+        require(count == recorded["bytes"] and count > 0 and checksum.hexdigest() == recorded["sha256"],
+                f"package entry size or digest disagrees for {name}")
+    require(meta["files"]["LICENSE"]["sha256"] == ORIGINAL_APACHE_LICENSE,
+            "package does not preserve the unmodified Apache-2.0 license")
+    with open_member("ravel/build-info.json") as stream:
+        payload = stream.read(8193)
+    require(len(payload) <= 8192, "build-info evidence exceeds limit")
+    build = json.loads(payload)
+    arch, _, operating_system, *_ = target.split("-")
+    if operating_system == "darwin":
+        operating_system = "macos"
+    require((build["schema"], build["version"], build["revision"], build["arch"], build["os"], build["features"])
+            == (1, bare, revision, arch, operating_system, meta["features"]),
+            f"recorded executable build-info disagrees with the release for {target}/{profile}")
 
 
 def inspect(directory):
@@ -239,6 +324,7 @@ def publish(directory):
     repo = os.environ["GITHUB_REPOSITORY"]
     require(repo == "insightlabs38-pixel/Ravel", "publication targets the wrong repository")
     command("git", "merge-base", "--is-ancestor", revision, os.environ["GITHUB_SHA"])
+    check_source_version(version, revision)
     assets = {}
     proof = {}
     for name in PROFILES:
@@ -250,6 +336,8 @@ def publish(directory):
         proof[name] = release
         assets[release["archive"]] = release
     require(REQUIRED in proof, "the qualified fallback package is missing")
+    if version == "v0.2.0":
+        require(set(proof) == set(PROFILES), "v0.2.0 requires all six qualified package profiles")
     manifest = directory / "release-manifest.json"
     manifest.write_text(json.dumps({"schema": 1, "revision": revision, "version": version,
                                      "github_actions_run": os.environ.get("PACKAGE_RUN") or os.environ["GITHUB_RUN_ID"],
@@ -276,18 +364,156 @@ def publish(directory):
     require(tag["object"]["type"] == "commit" and tag["object"]["sha"] == revision,
             "existing release tag resolves to a different revision")
     notes = directory / "release-notes.md"
-    profiles = "".join(f"- `{name}`: `{data['archive']}`\n" for name, data in proof.items())
+    downloads = f"https://github.com/{repo}/releases/download/{version}"
+    profiles = "".join(
+        f"- [{name}]({downloads}/{data['archive']}): `{data['target']}`, {data['profile']} profile.\n"
+        for name, data in proof.items()
+    )
+    if version == "v0.2.0":
+        narrative = command("git", "show", f"{revision}:packaging/release-notes/v0.2.0.md")
+        require("Ravel v0.2.0" in narrative and len(narrative) >= 800,
+                "the final version needs its prepared release notes at the exact revision")
+    else:
+        narrative = ("Ravel combines an independent native VCS, exact multi-repository Snapshots, "
+                     "local validation and coherent deployment, and verified offline exchange.")
     notes.write_text(
         f"## Code Olympics Winter 2026 · Endurance\n\nExact source: `{revision}`.\n\n"
-        "Ravel combines an independent native VCS, exact multi-repository Snapshots, "
-        "local validation and coherent deployment, and verified offline exchange.\n\n"
-        "### Built and checked profiles\n" + profiles +
-        "\nCheck downloads with `SHA256SUMS`. The manifest records the compiled features and exact Git source. "
-        "Docker, S3 credentials and host permissions are separate requirements. "
-        "See the project README for the runnable examples and supported scope.\n", encoding="utf-8")
+        + narrative + "\n\n### Built and checked profiles\n" + profiles
+        + f"\n[SHA256SUMS]({downloads}/SHA256SUMS) · "
+          f"[Release manifest]({downloads}/release-manifest.json). "
+          "The manifest binds each checked archive to its platform, exact version, compiled features, and source.\n",
+        encoding="utf-8",
+    )
     before_cutoff()
     print(reconcile_release(repo, version, revision, notes, directory, assets))
 
+
+
+def exact_final_runs(repo, workflow, revision):
+    query = urlencode({"branch": "main", "head_sha": revision, "per_page": "50"})
+    raw = json.loads(command("gh", "api", f"repos/{repo}/actions/workflows/{workflow}/runs?{query}"))
+    return [
+        row for row in raw["workflow_runs"]
+        if row["head_sha"] == revision and row["head_branch"] == "main"
+        and row["head_repository"]["full_name"].casefold() == repo.casefold()
+        and row["path"].split("@", 1)[0] == f".github/workflows/{workflow}"
+        and row["event"] in ("push", "workflow_dispatch")
+    ]
+
+
+def final_run_pair(repo, revision):
+    milestone_all = exact_final_runs(repo, "milestone.yml", revision)
+    milestone_all = [x for x in milestone_all
+                     if x["event"] == "workflow_dispatch"
+                     and x["display_title"] == f"Milestone final-v020 · {revision}"]
+    release_all = exact_final_runs(repo, "release.yml", revision)
+    completed = lambda rows: [x for x in rows if x["status"] == "completed"]
+    first = lambda rows: next((x for x in completed(rows) if x["conclusion"] == "success"), None)
+    milestone, release = first(milestone_all), first(release_all)
+    if milestone is None or release is None:
+        return None
+    unsuccessful = [row for row in completed(milestone_all + release_all)
+                    if row["conclusion"] != "success"]
+    return milestone, release, unsuccessful
+
+
+def published_fixture(repo, version, revision):
+    tag = json.loads(command("gh", "api", f"repos/{repo}/git/ref/tags/{version}"))
+    require(tag["object"]["sha"] == revision and tag["object"]["type"] == "commit",
+            "published tag does not bind the frozen source")
+    release = json.loads(command("gh", "api", f"repos/{repo}/releases/tags/{version}"))
+    require(not release["draft"] and release["tag_name"] == version
+            and f"Exact source: `{revision}`." in release["body"],
+            "public release does not identify the frozen source")
+    with tempfile.TemporaryDirectory() as scratch:
+        target = Path(scratch)
+        command("gh", "release", "download", version, "--repo", repo, "--dir", scratch,
+                "--pattern", "release-manifest.json", "--pattern", "SHA256SUMS")
+        manifest_path = target / "release-manifest.json"
+        checksum_path = target / "SHA256SUMS"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        require(manifest["revision"] == revision and manifest["version"] == version
+                and set(manifest["profiles"]) == set(PROFILES),
+                "public package manifest does not identify all six frozen profiles")
+        expected = {}
+        for profile, value in manifest["profiles"].items():
+            rust_target, build_profile, suffix = PROFILES[profile]
+            name = f"ravel-{version}-{profile}{suffix}"
+            require(value["archive"] == name and value["target"] == rust_target
+                    and value["profile"] == build_profile
+                    and value["package_manifest"]["version"] == version[1:],
+                    "public manifest contains a mismatched package identity")
+            expected[name] = {"sha256": value["sha256"], "bytes": value["bytes"]}
+        expected[manifest_path.name] = {
+            "sha256": sha256(manifest_path), "bytes": manifest_path.stat().st_size}
+        actual = checksum_path.read_text(encoding="ascii").splitlines()
+        require(actual == [f"{value['sha256']}  {name}" for name, value in sorted(expected.items())],
+                "public checksum file disagrees with the complete manifest")
+        expected[checksum_path.name] = {
+            "sha256": sha256(checksum_path), "bytes": checksum_path.stat().st_size}
+        validate_assets(repo, release, expected)
+    return release, manifest
+
+
+def record_final_qualification():
+    before_cutoff()
+    repo = os.environ["GITHUB_REPOSITORY"]
+    require(repo == "insightlabs38-pixel/Ravel", "qualification record targets the wrong repository")
+    event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))["workflow_run"]
+    revision = command("git", "rev-parse", "HEAD")
+    if (event["head_sha"] != revision or event["head_branch"] != "main"
+            or event["head_repository"]["full_name"].casefold() != repo.casefold()):
+        return
+    request = json.loads(Path(".github/ravel-release-request.json").read_text(encoding="utf-8"))
+    version = request["version"]
+    if version != "v0.2.0" or request["revision"] not in ("event", revision):
+        return
+    checked_identity(version, revision)
+    check_source_version(version, revision)
+    pair = final_run_pair(repo, revision)
+    if pair is None:
+        # The other authorized workflow's completion will produce its own
+        # event. Do not wait on, restart, or repeatedly query a running job.
+        return
+    milestone, packaging, rejected = pair
+    record, manifest = published_fixture(repo, version, revision)
+    begin = "<!-- ravel-final-qualification:start -->"
+    if begin in record["body"]:
+        return
+    archive_run = manifest["github_actions_run"]
+    require(re.fullmatch(r"[1-9][0-9]{0,19}", str(archive_run)), "invalid recorded package run ID")
+    lines = [
+        begin, "### Final qualification record", "",
+        f"- Exact frozen source: `{revision}`.",
+        f"- [Integrated Linux milestone](https://github.com/{repo}/actions/runs/{milestone['id']}): passed.",
+        f"- [Release publication](https://github.com/{repo}/actions/runs/{packaging['id']}): passed.",
+        f"- [Qualified package outputs](https://github.com/{repo}/actions/runs/{archive_run}): all six downloadable profiles matched their manifest and checksums.",
+        "",
+        "| Qualified profile | Native target | Build |", "| --- | --- | --- |",
+    ]
+    for name, info in manifest["profiles"].items():
+        lines.append(f"| `{name}` | `{info['target']}` | {info['profile']} |")
+    lines.append("")
+    if rejected:
+        lines.append("Earlier unsuccessful attempts of this exact source remain available:")
+        lines.extend(f"- [Run {row['id']}](https://github.com/{repo}/actions/runs/{row['id']}): {row['conclusion']}."
+                     for row in rejected)
+    else:
+        lines.append("No unsuccessful final milestone or package workflow attempts were recorded at publication.")
+    lines.extend(["", "<!-- ravel-final-qualification:end -->", ""])
+    main = json.loads(command("gh", "api", f"repos/{repo}/git/ref/heads/main"))
+    require(main["object"]["sha"] == revision, "main changed after the release freeze")
+    current = release_by_id(repo, release_id(record))
+    require(current["tag_name"] == version and not current["draft"] and current["body"] == record["body"],
+            "release notes changed before qualification reconciliation")
+    before_cutoff()
+    # Update only the already-authorized release's public evidence, never
+    # the asset bytes, tag, source commit, or another record.
+    updated = json.loads(command(
+        "gh", "api", "--method", "PATCH", f"repos/{repo}/releases/{release_id(record)}",
+        "-f", "body=" + record["body"].rstrip() + "\n\n" + "\n".join(lines)))
+    require(release_id(updated) == release_id(record) and begin in updated["body"],
+            "GitHub did not confirm the durable qualification note")
 
 
 if __name__ == "__main__":
@@ -298,5 +524,7 @@ if __name__ == "__main__":
         inspect(Path(sys.argv[2]))
     elif operation == "publish":
         publish(Path(sys.argv[2]))
+    elif operation == "final-receipt":
+        record_final_qualification()
     else:
         raise SystemExit("unknown release evidence operation")

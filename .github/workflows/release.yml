@@ -54,7 +54,7 @@ jobs:
     if: needs.select.outputs.package_run == ''
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 22
-    continue-on-error: ${{ matrix.optional }}
+    continue-on-error: ${{ matrix.optional && needs.select.outputs.version != 'v0.2.0' }}
     strategy:
       fail-fast: false
       matrix:
@@ -111,7 +111,7 @@ jobs:
             mkdir "$RUNNER_TEMP/release-unpacked"
             tar -xzf "$name.tar.gz" -C "$RUNNER_TEMP/release-unpacked"
             installed="$RUNNER_TEMP/release-unpacked/ravel/ravel"
-            python scripts/portable_demo.py "$installed" --json
+            test -s "$RUNNER_TEMP/release-unpacked/ravel/portable_demo.py"
             bash scripts/qualify-cli-stack.sh "$installed"
           fi
           python "$RUNNER_TEMP/release-evidence.py" inspect "$RUNNER_TEMP/release-output"

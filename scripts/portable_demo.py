@@ -13,13 +13,15 @@ def run(*args, cwd=None, env=None):
                           check=True, text=True, encoding="utf-8").stdout
 
 
-def require_build_identity(binary, revision, features, scratch, target):
+def require_build_identity(binary, revision, features, scratch, target, version=None):
     def cli(*args):
         return run(str(binary), *args, cwd=scratch)
 
     info = json.loads(cli("--json", "build-info"))
     if (info.get("schema"), info.get("revision"), info.get("features")) != (1, revision, features):
         raise ValueError("unpacked binary does not have the exact requested revision/profile")
+    if version is not None and (info.get("version") != version or cli("--version").strip() != f"ravel {version}"):
+        raise ValueError("unpacked --version or build-info disagrees with the package version")
     arch, _, target_os, *_ = target.split("-")
     os_name = "macos" if target_os == "darwin" else target_os
     if (info.get("arch"), info.get("os")) != (arch, os_name):

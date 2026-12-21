@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Offline regression tests for exact release identity and draft reconciliation."""
+import hashlib
 import importlib.util
 import json
 import os
 from pathlib import Path
 import tempfile
 import unittest
+import zipfile
 from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location("release_evidence", Path(__file__).with_name("release-evidence.py"))
@@ -67,6 +69,7 @@ class ReleaseProtocol(unittest.TestCase):
 
     def test_reused_artifacts_must_come_from_exact_completed_workflow(self):
         with tempfile.TemporaryDirectory() as path, patch.object(release, "before_cutoff"), \
+             patch.object(release, "check_source_version"), \
              patch.dict(os.environ, {
                  "GITHUB_REF":"refs/heads/main", "GITHUB_EVENT_NAME":"workflow_dispatch",
                  "GITHUB_REPOSITORY":REPO, "GITHUB_SHA":REVISION,
@@ -79,6 +82,101 @@ class ReleaseProtocol(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "exact completed trusted release"):
                 release.select()
             self.assertFalse((Path(path)/"outputs").exists())
+
+
+class PackageIdentity(unittest.TestCase):
+    def assemble(self, target_dir, *, version="0.2.0", cli="ravel 0.2.0", reported="0.2.0",
+                 incomplete=False, damaged=False):
+        target = "x86_64-pc-windows-msvc"
+        features = ["backend", "s3", "signing", "windows-host"]
+        payload = {
+            "ravel.exe": b"fixture bytes; not an executable",
+            "LICENSE": (Path(__file__).parent.parent / "LICENSE").read_bytes(),
+            "THIRD_PARTY_NOTICES.txt": b"fixture attribution",
+            "QUICKSTART.md": b"fixture instructions",
+            "portable_demo.py": b"# fixture demonstration",
+            "build-info.json": json.dumps({
+                "schema": 1, "version": reported, "revision": REVISION,
+                "arch": "x86_64", "os": "windows", "features": features,
+            }).encode(),
+        }
+        meta = {
+            "schema": 2, "version": version, "cli_version": cli, "revision": REVISION,
+            "target": target, "profile": "release-full", "features": features,
+            "files": {name: {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+                      for name, data in payload.items()},
+        }
+        if incomplete:
+            del payload["LICENSE"]
+        if damaged:
+            payload["THIRD_PARTY_NOTICES.txt"] += b" changed after manifest"
+        with zipfile.ZipFile(target_dir / "ravel-v0.2.0-windows-x64-full.zip", "w") as f:
+            for name, data in payload.items():
+                f.writestr("ravel/" + name, data)
+            f.writestr("ravel/manifest.json", json.dumps(meta))
+
+    def inspect(self, folder):
+        return release.evidence(folder, "v0.2.0", REVISION, "windows-x64-full")
+
+    def test_versioned_inventory_needs_all_exact_package_evidence(self):
+        cases = [
+            ({"version": "0.1.0"}, "manifest and executable version"),
+            ({"cli": "ravel 0.1.0"}, "manifest and executable version"),
+            ({"reported": "0.1.0"}, "recorded executable build-info"),
+            ({"incomplete": True}, "package inventory"),
+            ({"damaged": True}, "entry exceeds recorded size"),
+        ]
+        for args, message in cases:
+            with self.subTest(args=args), tempfile.TemporaryDirectory() as path:
+                directory = Path(path)
+                self.assemble(directory, **args)
+                with self.assertRaisesRegex(ValueError, message):
+                    self.inspect(directory)
+        with tempfile.TemporaryDirectory() as path:
+            directory = Path(path)
+            self.assemble(directory)
+            result = self.inspect(directory)
+            self.assertEqual(result["package_manifest"]["version"], "0.2.0")
+            self.assertEqual(result["target"], "x86_64-pc-windows-msvc")
+            self.assertIn("windows-host", result["features"])
+
+    def test_exact_source_version_must_match_both_toml_files(self):
+        cargo = '[package]\nname = "ravel"\nversion = "0.2.0"\nlicense = "Apache-2.0"'
+        old = '[[package]]\nname = "ravel"\nversion = "0.1.0"'
+        current = old.replace("0.1.0", "0.2.0")
+        with patch.object(release, "command", side_effect=[cargo, old]):
+            with self.assertRaisesRegex(ValueError, "Cargo.lock"):
+                release.check_source_version("v0.2.0", REVISION)
+        with patch.object(release, "command", side_effect=[cargo, current]):
+            with self.assertRaisesRegex(ValueError, "exact Cargo package"):
+                release.check_source_version("v0.1.0", REVISION)
+        with patch.object(release, "command", side_effect=[cargo, current]):
+            release.check_source_version("v0.2.0", REVISION)
+
+
+class FinalQualification(unittest.TestCase):
+    def run_row(self, id, title, status="completed", conclusion="success"):
+        return {"id": id, "display_title": title, "status": status,
+                "conclusion": conclusion, "event": "workflow_dispatch"}
+
+    def test_milestone_for_another_revision_does_not_authorize_receipt(self):
+        packaging = self.run_row(3, "Versioned Ravel release")
+        other = self.run_row(1, "Milestone final-v020 · " + "c" * 64)
+        with patch.object(release, "exact_final_runs", side_effect=[[other], [packaging]]):
+            self.assertIsNone(release.final_run_pair(REPO, REVISION))
+
+    def test_pending_milestone_does_not_authorize_receipt(self):
+        pending = self.run_row(1, f"Milestone final-v020 · {REVISION}", "in_progress", None)
+        packaging = self.run_row(3, "Versioned Ravel release")
+        with patch.object(release, "exact_final_runs", side_effect=[[pending], [packaging]]):
+            self.assertIsNone(release.final_run_pair(REPO, REVISION))
+
+    def test_two_successes_preserve_earlier_red_final_attempt(self):
+        red = self.run_row(1, f"Milestone final-v020 · {REVISION}", conclusion="failure")
+        green = self.run_row(2, f"Milestone final-v020 · {REVISION}")
+        packaging = self.run_row(3, "Versioned Ravel release")
+        with patch.object(release, "exact_final_runs", side_effect=[[green, red], [packaging]]):
+            self.assertEqual(release.final_run_pair(REPO, REVISION), (green, packaging, [red]))
 
 
 if __name__ == "__main__":

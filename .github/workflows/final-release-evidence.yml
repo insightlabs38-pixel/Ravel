@@ -1,0 +1,30 @@
+name: Record final Ravel qualification
+on:
+  workflow_run:
+    workflows: ['Versioned Ravel release', 'Exact Ravel milestone qualification']
+    types: [completed]
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  record:
+    if: >-
+      ${{ github.repository == 'insightlabs38-pixel/Ravel' &&
+          github.event.workflow_run.head_branch == 'main' &&
+          github.event.workflow_run.head_repository.full_name == github.repository }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GIT_DEFAULT_HASH: sha256
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/heads/main
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Reconcile exact release and qualification evidence
+        run: python3 scripts/release-evidence.py final-receipt

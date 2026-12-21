@@ -35,7 +35,7 @@ def describe(path: Path) -> dict:
         table = {item.filename: item for item in entries}
         prefix = "ravel/"
         manifest_entry = table.get(prefix + "manifest.json")
-        if (len(entries) != 3 or len(table) != 3 or manifest_entry is None
+        if (len(entries) != len(table) or manifest_entry is None
                 or manifest_entry.file_size > MAX_MANIFEST):
             raise ValueError("unexpected native ZIP contents")
         with archive.open(manifest_entry) as handle:
@@ -43,9 +43,17 @@ def describe(path: Path) -> dict:
         if not isinstance(manifest, dict):
             raise ValueError("native ZIP manifest must be a JSON object")
         files = manifest.get("files", {})
-        if (manifest.get("schema") != 1 or manifest.get("package") != "native-zip-v1"
+        schema = manifest.get("schema")
+        version = manifest.get("version")
+        if schema == 1:
+            expected = {"QUICKSTART.txt"}
+        elif schema == 2 and version and manifest.get("cli_version") == "ravel " + version:
+            expected = {"QUICKSTART.md", "LICENSE", "THIRD_PARTY_NOTICES.txt", "portable_demo.py", "build-info.json"}
+        else:
+            raise ValueError("unexpected native ZIP version or schema")
+        if (manifest.get("package") != "native-zip-v1"
                 or not isinstance(files, dict)
-                or set(files) not in ({"ravel", "QUICKSTART.txt"}, {"ravel.exe", "QUICKSTART.txt"})
+                or set(files) not in (expected | {"ravel"}, expected | {"ravel.exe"})
                 or set(table) != {prefix + item for item in (*files, "manifest.json")}):
             raise ValueError("unexpected native ZIP manifest")
         observed = {}
@@ -65,6 +73,7 @@ def describe(path: Path) -> dict:
                 pe = pe_timestamp(archive, entry)
     return {
         "revision": manifest["revision"],
+        "version": version,
         "target": manifest["target"],
         "profile": manifest["profile"],
         "compiler": manifest["compiler"],
@@ -83,7 +92,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     try:
         a, b = describe(args.first), describe(args.second)
-        keys = ("revision", "target", "profile", "compiler", "features")
+        keys = ("revision", "version", "target", "profile", "compiler", "features")
         if any(a[k] != b[k] for k in keys):
             raise ValueError("archives have different revisions, platforms, toolchains or profiles")
         output = {

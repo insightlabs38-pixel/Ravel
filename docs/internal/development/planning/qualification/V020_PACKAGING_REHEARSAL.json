@@ -1,0 +1,82 @@
+{
+  "archive_controls": {
+    "actual_release_profile_linux_x86_64_static_full": {
+      "archive_sha256": "9543debdd31ffd98b545813c665941c49079474537bf4e228b8c3bd20c902400",
+      "bytes": 13727798,
+      "compiled_features": [
+        "backend",
+        "s3",
+        "signing",
+        "linux-static-policy"
+      ],
+      "embedded_demo_ran_against_unpacked_executable": true,
+      "legal_demo_buildinfo": {
+        "LICENSE": {
+          "bytes": 11358,
+          "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+        },
+        "QUICKSTART.md": {
+          "bytes": 1532,
+          "sha256": "efd7e1d6b147c33c2d01a6c5baa510bfca6de0d5a46d8e4c0994cbf7fcebb841"
+        },
+        "THIRD_PARTY_NOTICES.txt": {
+          "bytes": 785570,
+          "sha256": "34fb52935a6ea83197e544cc92aa3df9dd0511673c5650623c72b749ebd2884c"
+        },
+        "build-info.json": {
+          "bytes": 216,
+          "sha256": "305c9ff7d498d65565d341d7e4b4b1d96ae7efbf9f3ad3bb080bf8251dff949b"
+        },
+        "portable_demo.py": {
+          "bytes": 9007,
+          "sha256": "e48796ef774093bb0bb2e778f3ce819ce33a88e6ef78103cc18e5de5092fe341"
+        }
+      },
+      "ordinary_dogfood_passed": true,
+      "revision": "9756d2e4a018a3a65d8ea1132d6799ffc9aac02c5c7088cfa83a2ea81255eb3d",
+      "target": "x86_64-unknown-linux-musl",
+      "version": "0.2.0"
+    },
+    "native_zip_local_linux_core": {
+      "archive_sha256": "a237e730f9dd56463e748ced2fa32f0117c0b95673b742c4638790ece08e9607",
+      "bytes": 9512198,
+      "compiled_features": [],
+      "embedded_demo_ran_against_unpacked_executable": true,
+      "independent_extraction_build_repeat": {
+        "archive_sha256": [
+          "a237e730f9dd56463e748ced2fa32f0117c0b95673b742c4638790ece08e9607",
+          "a237e730f9dd56463e748ced2fa32f0117c0b95673b742c4638790ece08e9607"
+        ],
+        "byte_identical": true
+      },
+      "legal_demo_buildinfo": {
+        "LICENSE": {
+          "bytes": 11358,
+          "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+        },
+        "QUICKSTART.md": {
+          "bytes": 1200,
+          "sha256": "72cf6a56153f96730d4e601fbc6cfb1495b263dd236fe9105e95cb9abac4481c"
+        },
+        "THIRD_PARTY_NOTICES.txt": {
+          "bytes": 436308,
+          "sha256": "aa3b7f5951eb3f5b96d989afcfb9265f4bfd049773cae8e1166da2037ea604c4"
+        },
+        "build-info.json": {
+          "bytes": 183,
+          "sha256": "9aead5bbfeec5895dd76ccf58600793795691f6e2feedd7a5214c0a175210ede"
+        },
+        "portable_demo.py": {
+          "bytes": 9007,
+          "sha256": "e48796ef774093bb0bb2e778f3ce819ce33a88e6ef78103cc18e5de5092fe341"
+        }
+      },
+      "original_environment_offline_recovery": true,
+      "revision": "6d9cfab7184cadfa5b6a67c34492a37bf31a95b849742c69b3c1176564116299",
+      "target": "x86_64-unknown-linux-gnu",
+      "version": "0.2.0"
+    }
+  },
+  "published": false,
+  "scope": "Private preview source commits; distribution construction and extracted demo only, not the judged release source"
+}

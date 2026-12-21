@@ -119,28 +119,39 @@ if [[ "$reuse_dependency_cache" == 1 ]]; then
     # silently reuse a newer revision. Third-party fingerprints stay warm.
     (cd "$d/source"; cargo clean --release -p ravel "${cargo_target[@]}")
 fi
-binary="$(
+mkdir "$d/content/ravel"
+if ! (
     cd "$d/source"
-    cargo build --release --locked --bin ravel "${cargo_target[@]}" "${cargo_features[@]}" --message-format=json |
-        python3 -c 'import json,sys
-paths = []
-for line in sys.stdin:
-    row = json.loads(line)
-    if row.get("reason") == "compiler-message" and row.get("message", {}).get("rendered"):
-        print(row["message"]["rendered"], end="", file=sys.stderr)
-    if row.get("reason") == "compiler-artifact" and row.get("executable"):
-        paths.append(row["executable"])
-if len(paths) != 1: sys.exit("Expected one native Ravel executable")
-print(paths[0])'
+    cargo build --release --locked --bin ravel "${cargo_target[@]}" "${cargo_features[@]}" --message-format=json
+) >"$d/build-output.json"; then
+    python3 - "$d/build-output.json" <<'PYTHON'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as rows:
+    for line in rows:
+        row = json.loads(line)
+        if row.get("reason") == "compiler-message" and row.get("message", {}).get("rendered"):
+            print(row["message"]["rendered"], end="", file=sys.stderr)
+PYTHON
+    exit 1
+fi
+asset_args=()
+if (( static_musl )); then asset_args+=(--static-musl); fi
+assets="$(
+    python3 "$d/source/scripts/package_assets.py" "$d/source" "$d/content/ravel" \
+        --target "$target" --profile "$profile" --build-log "$d/build-output.json" "${asset_args[@]}"
 )"
+binary="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["binary"])' <<<"$assets")"
+version="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["version"])' <<<"$assets")"
 verify_build_info() {
     local executable=$1
     local info
     info="$("$executable" --json build-info)"
-    python3 - "$rev" "$features" "$info" <<'PYTHON'
+    python3 - "$rev" "$features" "$version" "$info" "$("$executable" --version)" <<'PYTHON'
 import json, sys
-revision, features, raw = sys.argv[1:]
+revision, features, version, raw, printed = sys.argv[1:]
 info = json.loads(raw)
+if info.get("version") != version or printed != "ravel " + version:
+    raise SystemExit("Compiled --version or build-info does not match the package version")
 if info.get("schema") != 1 or info.get("revision") != revision:
     raise SystemExit("Compiled binary does not identify the requested package revision")
 if info.get("features") != (features.split(",") if features else []):
@@ -159,25 +170,9 @@ verify_static_linkage() {
 }
 verify_build_info "$binary"
 verify_static_linkage "$binary"
-mkdir "$d/content/ravel"
 cp -- "$binary" "$d/content/ravel/ravel"
 chmod 0755 "$d/content/ravel/ravel"
-cat > "$d/content/ravel/QUICKSTART.md" <<'QUICK'
-# Try Ravel locally
-
-This archive contains a native Linux executable. In a fresh working directory:
-```sh
-/path/to/ravel --version
-/path/to/ravel init
-printf 'first version\n' > hello.txt
-/path/to/ravel add hello.txt
-/path/to/ravel commit --author-name Example --author-email example@example.test -m 'First'
-/path/to/ravel log
-/path/to/ravel verify --deep
-```
-Run `ravel --help` to list commands. The manifest identifies the exact source
-revision, optional compiled features, and checksums of the executable and this guide.
-QUICK
+cp "$d/source/packaging/PACKAGE_QUICKSTART.md" "$d/content/ravel/QUICKSTART.md"
 if [[ "$profile" == full ]]; then
     printf '\nThis full build enables backend, remote S3, and signing commands. Runtime providers are separate.\n' >> "$d/content/ravel/QUICKSTART.md"
 else
@@ -190,15 +185,18 @@ if (( static_musl )); then
     printf '\nThis executable is statically linked with musl and does not require glibc. Tools used by individual workflows remain separate.\n' >> "$d/content/ravel/QUICKSTART.md"
 fi
 rustc --version > "$d/compiler"
-python3 - "$d/content/ravel" "$rev" "$target" "$d/compiler" "$profile" "$features" "$static_musl" <<'PY'
+verify_build_info "$d/content/ravel/ravel"
+"$d/content/ravel/ravel" --json build-info >"$d/content/ravel/build-info.json"
+python3 - "$d/content/ravel" "$rev" "$target" "$d/compiler" "$profile" "$features" "$static_musl" "$version" <<'PY'
 import hashlib, json, pathlib, sys
-root, rev, target, compiler, profile, features, static_musl = sys.argv[1:]
+root, rev, target, compiler, profile, features, static_musl, version = sys.argv[1:]
 directory = pathlib.Path(root)
 files = {}
-for name in ("ravel", "QUICKSTART.md"):
-    data = (directory / name).read_bytes()
-    files[name] = {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
-manifest = {"schema": 1, "revision": rev, "target": target, "compiler": pathlib.Path(compiler).read_text().strip(),
+for path in sorted(directory.iterdir()):
+    with path.open("rb") as handle:
+        digest = hashlib.file_digest(handle, "sha256").hexdigest()
+    files[path.name] = {"bytes": path.stat().st_size, "sha256": digest}
+manifest = {"schema": 2, "revision": rev, "version": version, "cli_version": "ravel " + version, "target": target, "compiler": pathlib.Path(compiler).read_text().strip(),
             "profile": "release-" + profile, "features": features.split(",") if features else [],
             "build_path_policy": "stable-linux-paths-v1", "files": files}
 if static_musl == "1":
@@ -207,10 +205,13 @@ if static_musl == "1":
 PY
 tar --sort=name --mtime="@$epoch" --owner=0 --group=0 --numeric-owner --format=gnu -cf - -C "$d/content" ravel | gzip -n > "$d/candidate.tar.gz"
 tar -xzf "$d/candidate.tar.gz" -C "$d/proof"
-python3 - "$d/proof/ravel" "$rev" "$profile" "$features" "$target" "$static_musl" <<'PY'
+python3 - "$d/proof/ravel" "$rev" "$profile" "$features" "$target" "$static_musl" "$version" <<'PY'
 import hashlib, json, pathlib, sys
 root = pathlib.Path(sys.argv[1])
 manifest = json.loads((root / "manifest.json").read_text())
+assert manifest["schema"] == 2 and manifest["version"] == sys.argv[7]
+assert {path.name for path in root.iterdir()} == set(manifest["files"]) | {"manifest.json"}
+assert {"LICENSE", "THIRD_PARTY_NOTICES.txt", "portable_demo.py", "QUICKSTART.md", "build-info.json", "ravel"} <= set(manifest["files"])
 assert manifest["revision"] == sys.argv[2]
 assert manifest["profile"] == "release-" + sys.argv[3]
 assert manifest["build_path_policy"] == "stable-linux-paths-v1"
@@ -223,6 +224,7 @@ for name, expected in manifest["files"].items():
     assert len(data) == expected["bytes"] and hashlib.sha256(data).hexdigest() == expected["sha256"], name
 PY
 verify_build_info "$d/proof/ravel/ravel"
+"$d/proof/ravel/ravel" --json build-info | cmp - "$d/proof/ravel/build-info.json"
 verify_static_linkage "$d/proof/ravel/ravel"
 "$d/proof/ravel/ravel" --version
 if [[ "$profile" == full ]]; then
@@ -230,6 +232,7 @@ if [[ "$profile" == full ]]; then
     "$d/proof/ravel/ravel" remote s3 --help >/dev/null
     "$d/proof/ravel/ravel" signature --help >/dev/null
 fi
+python3 "$d/proof/ravel/portable_demo.py" "$d/proof/ravel/ravel" --json
 bash "$d/source/scripts/dogfood.sh" "$d/proof/ravel/ravel"
 ln -T -- "$d/candidate.tar.gz" "$out"
 sha256sum -- "$out"

@@ -21,13 +21,22 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           python3 - <<'PY'
-          import json, os, re, pathlib, subprocess
+          import datetime, json, os, re, pathlib, subprocess, time
           data = json.loads(pathlib.Path(".github/ravel-milestone-request.json").read_text())
-          assert set(data) == {"revision", "label"}
+          assert {"revision", "label"} <= set(data) <= {"revision", "label", "not_before"}
           if data["revision"] == "event":
               data["revision"] = os.environ["GITHUB_SHA"]
           assert re.fullmatch("[0-9a-f]{64}", data["revision"])
           assert re.fullmatch("[a-z0-9-]{1,40}", data["label"])
+          scheduled = data.pop("not_before", None)
+          if scheduled is not None:
+              assert scheduled == "2026-12-21T17:30:00Z" and data["label"] == "final-v020"
+              start = datetime.datetime.fromisoformat(scheduled)
+              remaining = (start - datetime.datetime.now(datetime.timezone.utc)).total_seconds()
+              assert remaining <= 20 * 60
+              if remaining > 0:
+                  time.sleep(remaining)
+              assert datetime.datetime.now(datetime.timezone.utc) < datetime.datetime.fromisoformat("2026-12-21T18:00:00Z")
           ref = os.environ["GITHUB_REF_NAME"]
           assert ref in ("develop", "main")
           subprocess.run(["git", "merge-base", "--is-ancestor", data["revision"], os.environ["GITHUB_SHA"]], check=True)

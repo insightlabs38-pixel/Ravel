@@ -14,7 +14,8 @@ import tempfile
 import zipfile
 
 
-from portable_demo import exercise, require_build_identity, run
+from portable_demo import require_build_identity, run
+from package_assets import cargo_artifacts, stage, version_from_source
 
 
 def digest(path):
@@ -109,20 +110,15 @@ def build(source, revision, epoch, full, target_triple):
            "--bin", "ravel", "--message-format=json"]
     if full:
         cmd.append("--all-features")
-    paths = []
     result = subprocess.run(cmd, cwd=source, env=env, stdout=subprocess.PIPE,
                             text=True, encoding="utf-8")
-    output = result.stdout
-    for line in output.splitlines():
-        row = json.loads(line)
-        if row.get("reason") == "compiler-message":
-            sys.stderr.write(row.get("message", {}).get("rendered") or "")
-        if row.get("reason") == "compiler-artifact" and row.get("executable"):
-            paths.append(Path(row["executable"]))
-    result.check_returncode()
-    if len(paths) != 1:
-        raise ValueError("Cargo did not report exactly one native Ravel executable")
-    return paths[0]
+    if result.returncode:
+        for line in result.stdout.splitlines():
+            row = json.loads(line)
+            if row.get("reason") == "compiler-message":
+                sys.stderr.write(row.get("message", {}).get("rendered") or "")
+        result.check_returncode()
+    return cargo_artifacts(result.stdout.splitlines())
 
 
 def package_features(profile, target, cargo_toml):
@@ -159,16 +155,21 @@ def pack(commit, output, profile, expected_target):
                        cwd=root, check=True)
         unpack_source(archive, source)
         features = package_features(profile, target, (source / "Cargo.toml").read_text(encoding="utf-8"))
-        binary = build(source, revision, epoch, profile == "full", target)
+        version = version_from_source(source)
+        binary, used = build(source, revision, epoch, profile == "full", target)
         executable = "ravel.exe" if os.name == "nt" else "ravel"
         shutil.copyfile(binary, content / executable)
-        (content / "QUICKSTART.txt").write_bytes(
-            b"Put the Ravel executable on your PATH or run it from this directory.\n"
-            b"Use ravel --help, and ravel --json build-info to check this build.\n"
-            b"The manifest lists compiled features, not installed runtime providers.\n"
-        )
-        files = {name: digest(content / name) for name in [executable, "QUICKSTART.txt"]}
-        manifest = {"schema": 1, "package": "native-zip-v1", "revision": revision,
+        (content / executable).chmod(0o755)
+        shutil.copyfile(source / "packaging/PACKAGE_QUICKSTART.md", content / "QUICKSTART.md")
+        if stage(source, content, target, profile, used) != version:
+            raise ValueError("packaged assets did not match the exact source version")
+        installed = content / executable
+        built_info = require_build_identity(installed, revision, features, content, target, version)
+        built_version = run(str(installed), "--version", cwd=content).strip()
+        (content / "build-info.json").write_bytes((json.dumps(built_info, sort_keys=True) + "\n").encode())
+        files = {path.name: digest(path) for path in sorted(content.iterdir())}
+        manifest = {"schema": 2, "package": "native-zip-v1", "revision": revision, "version": version,
+                    "cli_version": built_version,
                     "profile": "release-" + profile, "target": target, "features": features,
                     "compiler": run("rustc", "--version").strip(), "files": files}
         manifest_path = content / "manifest.json"
@@ -191,8 +192,12 @@ def pack(commit, output, profile, expected_target):
         if checked != manifest or any(digest(unpacked / n) != v for n, v in files.items()):
             raise ValueError("archive did not preserve the recorded manifest and payloads")
         (unpacked / executable).chmod(0o755)
-        require_build_identity(unpacked / executable, revision, features, proof, target)
-        portable = exercise(unpacked / executable, proof, features, check_completion=True)
+        installed = unpacked / executable
+        info = require_build_identity(installed, revision, features, proof, target, version)
+        run(str(installed), "completion", "powershell", cwd=proof)
+        portable = json.loads(run(sys.executable, str(unpacked / "portable_demo.py"), str(installed), "--json", cwd=proof))
+        if info != built_info or portable["binary"] != info or not portable["demo"]["offline_historical_path"]:
+            raise ValueError("bundled demo did not verify the requested package and offline Project")
         print(json.dumps(portable, sort_keys=True))
         os.link(candidate, output)  # Same-volume atomic no-replace publication.
     print(json.dumps({"archive": str(output), "revision": revision, "target": target, **digest(output)}, sort_keys=True))
