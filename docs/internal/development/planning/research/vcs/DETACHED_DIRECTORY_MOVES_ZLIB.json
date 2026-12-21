@@ -1,0 +1,56 @@
+{
+  "evidence": "Real zlib directory bytes with controlled paths added and moved, not an observed upstream merge.",
+  "git_policy": "merge.directoryRenames=true, latest tested git 2.56.1",
+  "scope": "Detached Change combine only; existing branch-merge and replay interpretation unchanged.",
+  "repro": "scripts/change-directory-move-holdout.py",
+  "cases": [
+    {
+      "both_operand_orders": true,
+      "concurrent_file_sha256": "5b427365378b379661774b95036912e1237ed9e95689103db9dd46c67aa4baec",
+      "exact_git_and_native_tree": true,
+      "git_format": "sha256",
+      "git_merge_tree": "2188f6aade4ea8cc3420b2dab114509fd1dc60f0ddfecd23794e244292e04f01",
+      "git_version": "git version 2.56.1",
+      "independent_worktree_preserved_until_explicit_switch": true,
+      "native_proposals": [
+        "4d33c1ae5aff17850d42038b82a250905116fef6ad3cde8cd4780ba4dd9cb2af",
+        "cecf9827551f89e0699b42b61ea713a79a70a0eac5d97075dcb356b487ebcd55"
+      ],
+      "source": "da607da739fa6047df13e66a2af6b8bec7c2a498",
+      "source_leaves": 13,
+      "subtree": "examples"
+    },
+    {
+      "both_operand_orders": true,
+      "concurrent_file_sha256": "5b427365378b379661774b95036912e1237ed9e95689103db9dd46c67aa4baec",
+      "exact_git_and_native_tree": true,
+      "git_format": "sha1",
+      "git_merge_tree": "89bd40920097b4a4da41245cedb6bd2a89e7fc43",
+      "git_version": "git version 2.56.1",
+      "independent_worktree_preserved_until_explicit_switch": true,
+      "native_proposals": [
+        "a4f1e1138ebaff609df6f6cc73bb5ba0c86f4c56809d2f0dabc099361668db81",
+        "3e8a08354054a017cde35fe0d8b24ec437a54931c0cd47576403a355c691f87d"
+      ],
+      "source": "da607da739fa6047df13e66a2af6b8bec7c2a498",
+      "source_leaves": 9,
+      "subtree": "test"
+    },
+    {
+      "both_operand_orders": true,
+      "concurrent_file_sha256": "5b427365378b379661774b95036912e1237ed9e95689103db9dd46c67aa4baec",
+      "exact_git_and_native_tree": true,
+      "git_format": "sha256",
+      "git_merge_tree": "a4f56d34e8bf2605d83fe4447d8e3487d16141609ba53fc249c29092ab37da4f",
+      "git_version": "git version 2.56.1",
+      "independent_worktree_preserved_until_explicit_switch": true,
+      "native_proposals": [
+        "b2e94c6e15d8446b78e65c384f34f420102780b05e148ace8eab6e074ef17cf2",
+        "838adaad9fe7c06e87e83f86b6ef2087b6ffb56b9a15d52255b567260b8a169b"
+      ],
+      "source": "da607da739fa6047df13e66a2af6b8bec7c2a498",
+      "source_leaves": 35,
+      "subtree": "contrib/minizip"
+    }
+  ]
+}

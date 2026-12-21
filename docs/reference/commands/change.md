@@ -133,7 +133,7 @@ Options:
       --at <AT>                      Directory from which to resolve repository and project context
       --into <INTO>                  
       --json                         Emit versioned JSON instead of human-readable output
-      --merge-content                Allow the shared three-way planner to combine non-overlapping edits within a file
+      --merge-content                Combine independent edits and exact file or directory moves
       --author-name <AUTHOR_NAME>    Author name; defaults to the RAVEL_AUTHOR_NAME environment variable
       --author-email <AUTHOR_EMAIL>  Author email; defaults to the RAVEL_AUTHOR_EMAIL environment variable
   -h, --help                         Print help

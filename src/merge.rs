@@ -77,6 +77,126 @@ fn exact_moves(base: &Files, side: &Files) -> BTreeMap<RepoPath, RepoPath> {
         .collect()
 }
 
+/// Only a completely relocated directory supplies evidence for moving a
+/// new file from the opposite Change. Each base leaf must independently
+/// witness an exact, suffix-preserving move; no similarity score is used.
+fn exact_directory_additions(
+    base: &Files,
+    moving: &Files,
+    added: &Files,
+    moves: &BTreeMap<RepoPath, RepoPath>,
+    added_moves: &BTreeMap<RepoPath, RepoPath>,
+) -> io::Result<Vec<(RepoPath, RepoPath)>> {
+    if moves.len() < 2 {
+        return Ok(Vec::new());
+    }
+    fn under<'a>(files: &'a Files, prefix: &'a str) -> impl Iterator<Item = &'a RepoPath> {
+        files
+            .range::<str, _>((
+                std::ops::Bound::Included(prefix),
+                std::ops::Bound::Unbounded,
+            ))
+            .map(|(p, _)| p)
+            .take_while(move |p| p.as_str().starts_with(prefix))
+    }
+    fn occupied(files: &Files, path: &str) -> bool {
+        files.contains_key(path)
+            || path
+                .match_indices('/')
+                .any(|(i, _)| files.contains_key(&path[..i]))
+            || under(files, &format!("{path}/")).next().is_some()
+    }
+
+    let new_paths: Vec<_> = ordered_files(base, added)
+        .filter_map(|(path, before, after)| {
+            before
+                .is_none()
+                .then_some(after)
+                .flatten()
+                .map(|node| (path, node))
+        })
+        .collect();
+    if new_paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let relevant: BTreeSet<_> = new_paths
+        .iter()
+        .flat_map(|(path, _)| {
+            let raw = path.as_str();
+            raw.match_indices('/').map(move |(i, _)| &raw[..i])
+        })
+        .collect();
+    let mut counts = BTreeMap::<(&str, &str), usize>::new();
+    for (from, to) in moves {
+        let from = from.as_str();
+        let to = to.as_str();
+        for (i, _) in from.rmatch_indices('/') {
+            let suffix = &from[i..];
+            let Some(target) = to.strip_suffix(suffix) else {
+                break;
+            };
+            let source = &from[..i];
+            if relevant.contains(source)
+                && !target.is_empty()
+                && target != source
+                && !target
+                    .strip_prefix(source)
+                    .is_some_and(|s| s.starts_with('/'))
+                && !source
+                    .strip_prefix(target)
+                    .is_some_and(|s| s.starts_with('/'))
+            {
+                *counts.entry((source, target)).or_default() += 1;
+            }
+        }
+    }
+    let mut inferred = BTreeMap::new();
+    for ((from, to), count) in counts {
+        if count >= 2
+            && !occupied(moving, from)
+            && !occupied(base, to)
+            && under(base, &format!("{from}/")).take(count + 1).count() == count
+        {
+            inferred.insert(from, to);
+        }
+    }
+    if inferred.is_empty() {
+        return Ok(Vec::new());
+    }
+    let move_targets: BTreeSet<_> = added_moves.values().collect();
+    let mut additions = Vec::new();
+    let mut destinations = BTreeSet::new();
+    for (path, node) in new_paths {
+        let raw = path.as_str();
+        let Some((prefix, suffix)) = raw
+            .rmatch_indices('/')
+            .find_map(|(i, _)| inferred.get(&raw[..i]).map(|prefix| (*prefix, &raw[i..])))
+        else {
+            continue;
+        };
+        let to: RepoPath = format!("{prefix}{suffix}")
+            .parse()
+            .map_err(io::Error::other)?;
+        if !matches!(node.0, Mode::File | Mode::Executable)
+            || move_targets.contains(path)
+            || occupied(moving, to.as_str())
+            || occupied(added, to.as_str())
+            || !destinations.insert(to.clone())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!(
+                    "cannot carry {} to {} across an exact directory move; nothing was published",
+                    path.as_str(),
+                    to.as_str()
+                ),
+            ));
+        }
+        additions.push((path.clone(), to));
+    }
+    Ok(additions)
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MergeKind {
@@ -480,7 +600,7 @@ impl Repository {
         &self,
         [base, left, right]: [(ObjectId, &Files); 3],
     ) -> io::Result<(ObjectId, usize)> {
-        let plan = self.three_way_nodes(
+        let plan = self.plan_exact_moves(
             MergePlan {
                 branch: "detached-combine".parse().map_err(io::Error::other)?,
                 ours: Some(left.0),
@@ -493,9 +613,11 @@ impl Repository {
                 exact_renames: Vec::new(),
                 virtual_base: None,
             },
+            std::borrow::Cow::Borrowed(base.1),
             left.1,
-            merge_paths(base.1, left.1, right.1),
+            std::borrow::Cow::Borrowed(right.1),
             false,
+            true,
         )?;
         if let Some(first) = plan.conflicts.first() {
             return Err(io::Error::new(
@@ -541,6 +663,28 @@ impl Repository {
                 allow_worktree_topology,
             );
         }
+        self.plan_exact_moves(
+            plan,
+            std::borrow::Cow::Owned(base_files),
+            our_files,
+            std::borrow::Cow::Owned(their_files),
+            allow_worktree_topology,
+            false,
+        )
+    }
+
+    /// Use the same exact move rule for native merges, replay, and detached
+    /// Change combinations. Borrow preverified projections until a real
+    /// move requires rewriting the merge view.
+    fn plan_exact_moves(
+        &self,
+        plan: MergePlan,
+        base_files: std::borrow::Cow<'_, Files>,
+        our_files: &Files,
+        their_files: std::borrow::Cow<'_, Files>,
+        allow_worktree_topology: bool,
+        carry_directory_additions: bool,
+    ) -> io::Result<MergePlan> {
         let ours_moved = exact_moves(&base_files, our_files);
         let theirs_moved = exact_moves(&base_files, &their_files);
         if ours_moved.is_empty() && theirs_moved.is_empty() {
@@ -551,9 +695,25 @@ impl Repository {
                 allow_worktree_topology,
             );
         }
-        let mut base = base_files;
+        let mut base = base_files.into_owned();
         let mut ours = our_files.clone();
-        let mut theirs = their_files;
+        let mut theirs = their_files.into_owned();
+        // A detached combination is new immutable history. Historical
+        // replay and workspace merge retain their prior interpretation.
+        if carry_directory_additions {
+            let added_by_them =
+                exact_directory_additions(&base, &ours, &theirs, &ours_moved, &theirs_moved)?;
+            let added_by_us =
+                exact_directory_additions(&base, &theirs, &ours, &theirs_moved, &ours_moved)?;
+            for (added, files) in [(added_by_them, &mut theirs), (added_by_us, &mut ours)] {
+                for (from, to) in added {
+                    let content = files.remove(&from).ok_or_else(|| {
+                        invalid("directory addition no longer matches its merge projection")
+                    })?;
+                    files.insert(to, content);
+                }
+            }
+        }
         let mut renames = Vec::new();
         let mut forced = BTreeMap::new();
         // Determine all conflicts against the original observations before

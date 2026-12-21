@@ -73,7 +73,7 @@ pub(super) enum ChangeCommand {
         right: ObjectId,
         #[arg(long)]
         into: String,
-        /// Allow the shared three-way planner to combine non-overlapping edits within a file.
+        /// Combine independent edits and exact file or directory moves.
         #[arg(long)]
         merge_content: bool,
         /// Author name; defaults to the RAVEL_AUTHOR_NAME environment variable.

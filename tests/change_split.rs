@@ -547,3 +547,222 @@ fn frozen_hunks_partition_one_file_and_recombine_without_touching_local_state() 
         revision
     );
 }
+
+#[test]
+fn detached_combine_carries_exact_edits_across_a_unique_move_only() {
+    use ravel::object::blob_id;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let repo = Repository::initialize(root).unwrap();
+    let main = "main".parse().unwrap();
+    let original = b"unique origin content\n";
+    let edited = b"an independent edit follows the move\n";
+    fs::write(root.join("original"), original).unwrap();
+    repo.stage_files(vec!["original".parse().unwrap()]).unwrap();
+    let base = repo
+        .commit_staged(&main, person(), b"base".to_vec())
+        .unwrap();
+    let source = |name| {
+        repo.create_change(name, name, &Revision::Commit(base))
+            .unwrap()
+            .current
+            .id
+    };
+    let mover = source("mover");
+    let editor = source("editor");
+    let divergent = source("divergent");
+    let capture = |name, expected, to: &str| {
+        fs::remove_file(root.join("original")).unwrap();
+        fs::write(root.join(to), original).unwrap();
+        let revision = repo
+            .revise_change(
+                name,
+                RevisionCapture {
+                    include: vec![to.parse().unwrap()],
+                    remove: vec!["original".parse().unwrap()],
+                    author: person(),
+                    message: format!("Move to {to}"),
+                    expected,
+                },
+            )
+            .unwrap();
+        fs::remove_file(root.join(to)).unwrap();
+        fs::write(root.join("original"), original).unwrap();
+        revision
+    };
+    let moved = capture("mover", mover, "destination");
+    let alternative = capture("divergent", divergent, "alternative");
+    fs::write(root.join("original"), edited).unwrap();
+    let edited_change = repo
+        .revise_change(
+            "editor",
+            RevisionCapture {
+                include: vec!["original".parse().unwrap()],
+                remove: vec![],
+                author: person(),
+                message: "Edit the original".into(),
+                expected: editor,
+            },
+        )
+        .unwrap();
+    fs::write(root.join("original"), b"independent working bytes\n").unwrap();
+    fs::write(root.join("unrelated"), b"staged independently\n").unwrap();
+    repo.stage_files(vec!["unrelated".parse().unwrap()])
+        .unwrap();
+    let index = repo.staged_entries().unwrap();
+
+    assert!(
+        repo.combine_changes("plain", moved.id, edited_change.id, person())
+            .is_err()
+    );
+    let proved = repo
+        .combine_changes_merging_content("joined", moved.id, edited_change.id, person())
+        .unwrap();
+    let reversed = repo
+        .combine_changes_merging_content("reversed-move", edited_change.id, moved.id, person())
+        .unwrap();
+    let refused = repo
+        .combine_changes_merging_content("refused-destinations", moved.id, alternative.id, person())
+        .unwrap_err();
+    assert!(refused.to_string().contains("conflicting path"));
+    assert!(repo.change("refused-destinations").is_err());
+    for change in [proved.change, reversed.change] {
+        let rows = repo
+            .diff_commit(Some(base), change.current.proposed, true)
+            .unwrap();
+        let inspection = repo
+            .inspect_revision(&Revision::Commit(change.current.proposed))
+            .unwrap();
+        assert_eq!(inspection.commit.parents, [base]);
+        assert_eq!(
+            rows.iter().map(|r| r.path.as_str()).collect::<Vec<_>>(),
+            ["destination", "original"]
+        );
+        assert_eq!(
+            rows[0].after.as_deref(),
+            Some(blob_id(edited).to_string().as_str())
+        );
+        assert!(rows[1].after.is_none());
+        let source = repo.change_source(&change.name).unwrap().unwrap();
+        assert_eq!(source.partition, "combined-content");
+    }
+    let reopened = Repository::open(root).unwrap();
+    assert_eq!(reopened.read_branch(&main).unwrap(), Some(base));
+    assert_eq!(reopened.staged_entries().unwrap(), index);
+    assert_eq!(
+        fs::read(root.join("original")).unwrap(),
+        b"independent working bytes\n"
+    );
+    assert!(!root.join("destination").exists());
+    reopened.verify(true).unwrap();
+}
+
+#[test]
+fn detached_combine_carries_new_path_only_for_a_whole_exact_directory_move() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let repo = Repository::initialize(root).unwrap();
+    let main = "main".parse().unwrap();
+    for prefix in ["before", "after"] {
+        fs::create_dir_all(root.join(prefix).join("inner")).unwrap();
+        fs::write(root.join(prefix).join("app"), b"unique first leaf\n").unwrap();
+        fs::write(
+            root.join(prefix).join("inner/library"),
+            b"unique second leaf\n",
+        )
+        .unwrap();
+        fs::write(root.join(prefix).join("readme"), b"unique third leaf\n").unwrap();
+    }
+    let paths = |names: &[&str]| {
+        names
+            .iter()
+            .map(|name| name.parse().unwrap())
+            .collect::<Vec<_>>()
+    };
+    let old = ["before/app", "before/inner/library", "before/readme"];
+    let new = ["after/app", "after/inner/library", "after/readme"];
+    repo.stage_files(paths(&old)).unwrap();
+    let base = repo
+        .commit_staged(&main, person(), b"base".to_vec())
+        .unwrap();
+    for prefix in ["before", "after"] {
+        fs::write(root.join(prefix).join("inner/new"), b"added separately\n").unwrap();
+    }
+    let create = |name: &str, writes: &[&str], removes: &[&str]| {
+        let expected = repo
+            .create_change(name, name, &Revision::Commit(base))
+            .unwrap()
+            .current
+            .id;
+        // Revision capture requires a removed tracked file to be absent.
+        let previous: Vec<_> = removes
+            .iter()
+            .map(|remove| {
+                let path = root.join(remove);
+                let bytes = fs::read(&path).unwrap();
+                fs::remove_file(&path).unwrap();
+                (path, bytes)
+            })
+            .collect();
+        let result = repo
+            .revise_change(
+                name,
+                RevisionCapture {
+                    include: paths(writes),
+                    remove: paths(removes),
+                    author: person(),
+                    message: name.into(),
+                    expected,
+                },
+            )
+            .unwrap();
+        for (path, bytes) in previous {
+            fs::write(path, bytes).unwrap();
+        }
+        result.id
+    };
+    let whole = create("whole", &new, &old);
+    let partial = create("partial", &new[..2], &old[..2]);
+    let addition = create("addition", &["before/inner/new"], &[]);
+    let collision = create("collision", &["before/inner/new", "after/inner/new"], &[]);
+    let content = |name: &str, first, second| {
+        let combined = repo
+            .combine_changes_merging_content(name, first, second, person())
+            .unwrap();
+        repo.diff_commit(Some(base), combined.change.current.proposed, true)
+            .unwrap()
+    };
+    for rows in [
+        content("joined-dir", whole, addition),
+        content("reversed-dir", addition, whole),
+    ] {
+        assert!(
+            rows.iter()
+                .any(|row| row.path.as_str() == "after/inner/new" && row.after.is_some())
+        );
+        assert!(
+            !rows
+                .iter()
+                .any(|row| row.path.as_str() == "before/inner/new")
+        );
+    }
+    let unchanged = content("incomplete-move", partial, addition);
+    assert!(
+        unchanged
+            .iter()
+            .any(|row| row.path.as_str() == "before/inner/new" && row.after.is_some())
+    );
+    assert!(
+        !unchanged
+            .iter()
+            .any(|row| row.path.as_str() == "after/inner/new")
+    );
+    let error = repo
+        .combine_changes_merging_content("blocked-dir", whole, collision, person())
+        .unwrap_err();
+    assert!(error.to_string().contains("exact directory move"));
+    assert!(repo.change("blocked-dir").is_err());
+    assert_eq!(repo.read_branch(&main).unwrap(), Some(base));
+    assert!(repo.staged_entries().unwrap().is_empty());
+    repo.verify(true).unwrap();
+}
