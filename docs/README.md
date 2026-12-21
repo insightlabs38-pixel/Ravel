@@ -15,13 +15,17 @@ or the source of an offline recovery.
 | Pin and edit versions of several independent repositories | [Projects, Snapshots, and Workspaces](guides/projects.md) |
 | Freeze revisions, review a proposal, or rehearse a queue | [Changes and Change Sets](guides/changes.md) |
 | Move a Git history or a multi-repository composition | [Git interoperability](guides/git.md) |
-| Build, validate, pin, and recover outputs | [CI and artifacts](guides/ci.md) |
+| Build and qualify an exact revision or Project | [Pinned pipelines and Runs](guides/ci.md) |
+| Inspect, retain, and recover task outputs | [Artifacts and pins](guides/artifacts.md) |
+| Run a pinned multi-service development session | [Local development environments](guides/development.md) |
 | Serve a checked build or roll it back | [Local deployment](guides/deployment.md) |
 | Exchange history through filesystem or S3 remotes | [Native remotes](guides/remotes.md) |
 | Recover precise repository, Project, or release state | [Backup and recovery](guides/recovery.md) |
 | Understand object layout, packing, and maintenance | [Object storage and integrity](reference/storage.md) |
 | Find a command or its diagnostics | [CLI conventions and complete command reference](reference/cli.md) |
-| Understand identity, trust, and platform boundaries | [Architecture and trust](reference/architecture.md) |
+| Understand object identity and execution trust boundaries | [Architecture and trust](reference/architecture.md) |
+| Sign and verify statements about exact history or outputs | [Identity, signatures, and provenance](reference/provenance.md) |
+| Choose a package and understand host limitations | [Platforms and profiles](reference/platforms.md) |
 | Test a source checkout or inspect a build | [Qualification and release](reference/qualification.md) |
 | Check how the system was measured | [Empirical evidence](reference/research.md) |
 

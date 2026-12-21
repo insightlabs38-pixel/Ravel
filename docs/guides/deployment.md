@@ -1,36 +1,139 @@
-# Local delivery and recovery
+# Local deployment, rollout, and rollback
 
-Ravel can promote a local static site, or supported local backend and
-coordinated Project service configurations. A desired generation records
-its exact source composition, qualifying Run and output identities;
-serving state is observed separately. A configured intent is not evidence
-that a service is healthy.
+Ravel serves verified local outputs on loopback. It can track an
+ordinary repository's static deployment or coordinate a Project's
+coherent multi-service generation using an exact source composition
+and a qualifying Run. These operations are distinct from
+[development sessions](development.md), which start explicitly trusted
+development services, and from previews, which inspect result bytes
+without selecting them as desired deployment state.
 
-Try the basic static and failure-handling loop from a source checkout:
+## Understand desired and observed state
 
-```sh
-bash scripts/project-static-session-dogfood.sh /absolute/path/to/ravel
+A **release** identifies exact source pins, the selected pipeline and
+Run, and the verified service output identities. A **generation** is a
+selection of that release for a particular local rollout. **Desired**
+means that the rollout was told to select a generation. **Serving**
+means that the supervisor has actually prepared and accepted it. A
+desired generation can fail to activate, so inspect both fields before
+telling someone which bytes are available.
+
+A good operational handoff records the Project Snapshot ID, exact Run,
+release or generation ID, and the observed endpoint. A new build on
+the same branch or a renamed output directory does not identify the
+same release. Use `project rollout trace` to see the pinned source
+composition and artifact relationships behind a recorded generation;
+`trace-pin`, `trace-change-set`, and `trace-artifact` answer historical
+containment questions without changing the serving pointer.
+
+## Rehearse a static rollout
+
+A simple static release-outcome manifest names the task whose verified
+result becomes a service:
+
+```toml
+schema = 1
+migration = "none"
+
+[[services]]
+name = "site"
+task = "build"
 ```
 
-That run serves successive exact outputs on loopback, rejects a failed build,
-and demonstrates recovery after the source directories are unavailable.
-You can inspect or preview candidate bytes without making them the desired
-production generation. A Project rollout is a coherent composition, not a
-set of independently updated services each choosing an arbitrary branch.
+The build must declare and produce a suitable output, such as
+`index.html`. Confirm that the recorded Run is a full qualifying
+Run for the intended Snapshot. Inspect the plan before selecting it:
 
-On eligible physical providers, a failed desired generation can keep the
-previous healthy bytes serving. Explicit rollback selects a retained
-generation. Qualified warm standby may reuse an already healthy service.
-This is not database migration, schema coordination, application data
-rollback, public hosted infrastructure, or a distributed orchestration
-guarantee.
+```sh
+ravel --at review project release-plan "$PWD/release.toml" --snapshot SNAPSHOT --run RUN
+ravel --at review project rollout init local --port 8080
+ravel --at review project rollout promote local "$PWD/release.toml" \
+  --snapshot SNAPSHOT --run RUN
+ravel --at review project rollout status local
+ravel --at review project rollout serve local
+```
 
-An independent historical output backup can serve exact archived files or
-ranges without the original Runtime. A source capsule can independently
-recover the source Snapshot and rebuild against the recorded definitions;
-an output comparison can find a build that depended on its directory.
-A restored artifact alone is not a successful fresh validation or an
-approval record.
+Use the current expected desired-generation guard via `--expect`
+when an update is conditional on the previous operator choice.
+Test the loopback endpoint from another shell while the foreground
+supervisor runs. In the Project composition, the service path for this
+example is `http://127.0.0.1:8080/site/index.html`. Use the actual
+configured port and service name. A checked preview may be a better
+fit if the goal is to inspect those bytes without moving a deployment.
 
-See [deployment receipts and behavior](../internal/development/planning/subsystems/deployment/)
-and [supported trust and platform boundaries](../reference/architecture.md).
+For one ordinary component's static result, use the separate
+`deploy init`, `deploy promote`, and `deploy serve` commands.
+Standalone deployment is not an implicit projection of a multi-owner
+Project. The backend commands are likewise distinct: qualified backends
+require supported startup, confinement, and verified outputs, not an
+arbitrary task interpreted as a web server.
+
+## Follow one defined pipeline without losing the last healthy result
+
+A follow rule records an explicit Project ref and exact pipeline
+identity rather than “whatever built last”:
+
+```sh
+ravel --at review project rollout follow local "$PWD/release.toml" \
+  --ref main --pipeline PIPELINE_ID
+ravel --at review project rollout supervise local pipeline.toml \
+  --component app --trusted-host
+```
+
+The compound supervisor can watch the chosen publication stream and
+manage the serving state in one foreground process. Granting trusted
+host authority here applies to executable tasks accepted by this
+explicit rule; do not enroll an untrusted change stream casually.
+If the intended pipeline definition changes, inspect it as a new
+input rather than silently treating its path as proof of sameness.
+`follow-status` shows the recorded cursor and result;
+`unfollow` stops automatic promotion without swapping the current
+generation. A short status inspection is different from endlessly
+rerunning CI after a failed build.
+
+On supported providers, an update must prepare and validate its
+generation before replacing the last healthy route. A failed build
+does not gain promotion authority. A failed activation can leave the
+previous generation serving while the receipt preserves the attempted
+one for diagnosis. `rollout retry` rechecks the exact failed **desired**
+generation; it is not another arbitrary selection of a newer Run.
+Explicit rollback chooses a retained verified generation and stops a
+follow rule where appropriate. Recheck observed state after rollback.
+
+The [static rollout rehearsal](../../scripts/project-static-session-dogfood.sh)
+exercises two successful updates, a failed third build, continued
+serving of the previously verified bytes, and restart behavior. It is
+a real local loopback exercise. It does not claim a distributed
+production SLO or robustness to failures outside the tested contracts.
+
+## Check configuration and preserve a usable recovery path
+
+Use `project release-compare` to identify changed release inputs and
+dependent services before changing the serving state. When working with
+a supported trusted backend, `release-preflight` checks startup
+without activating a live route. If preflight is interrupted,
+`release-preflight-recover` handles its own retained state. The
+container daemon and local listening host remain trusted. Optional
+warm standby applies only to qualified matching conditions and is not
+a substitute for a health check or a migration plan.
+
+Choose the backup matching the intended recovery:
+
+- `project rollout backup-artifacts` records exact generation outputs
+  without copying the source.
+- `project rollout export-generation` retains a verified static source
+  capsule and its output relationship for offline restore or comparison.
+- `project preview-rollout-backup` and `project preview-release-archive`
+  can serve retained verified historical bytes without the original
+  Runtime or application source.
+- `project rebuild-release-archive` tests the selected build's
+  reproducibility from recovered source. It distinguishes matching
+  artifact bytes from a successful execution that produced a different
+  result.
+
+These mechanisms roll back application *delivery*, not database
+schema, persistent volumes, or business state. This local listener is
+not a hosted public ingress, an authentication service, or an
+automatic TLS/DNS management feature. Maintain the separate
+[restore procedure](recovery.md) for exact source and output data and
+validate it with the original source and Runtime disconnected.

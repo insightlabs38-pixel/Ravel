@@ -52,3 +52,96 @@ changes on `develop` and `next-stable`, distinguished the original on
 Independent Git ancestry and zero-context patch IDs corroborated both
 copies. This observed single debug run computed 77 full patch identities
 after exact path checks; it is not a portability or latency guarantee.
+
+## How to reproduce a comparison
+
+1. Record the exact source and packaged executable. A source checkout
+   can have a newer CLI than the binary actually being timed. Save
+   `ravel --json build-info` and the binary hash alongside the result.
+2. Record where each input comes from. For migration, preserve the Git
+   format, exact ref IDs, an ordered parent digest, and whether explicit
+   local donor stores were involved. For archive recovery, disconnect
+   the originating repositories when the claim is a standalone restore.
+3. Use the same inputs, budgets, and verification in both arms. If one
+   arm opens only a selected file while the other verifies a full
+   archive, report the scopes separately rather than calling that a
+   change in whole-archive speed.
+4. Run multiple interleaved trials for performance and report the
+   distribution or paired observations. Label single-run observations
+   as such. Record filesystem type, cache assumptions, provider and
+   network topology, and the actual host profile.
+5. Independently check results: strict Git verification and ancestry
+   for interoperability, exact output IDs and actual contents for CI,
+   complete published ref IDs and byte verification for recovery.
+   Important refusal, interruption, and restart controls should
+   verify that the previous state remains authoritative.
+
+For example, the [QEMU pack-reuse pairs](../internal/development/planning/research/storage/PACK_REUSE_QEMU_PAIRS.jsonl)
+tested the same native tip, pack identity, and 6.72 GB of decoded
+content. Four trials, two per arm, gave median elapsed times of
+80.8 s for the stream-and-build route and 52.4 s for reusing the
+verified pack. That is evidence for one large offline filesystem
+clone, not a CI or WAN throughput estimate. The small number of
+pairs does not characterize variability on other disks.
+
+The [QEMU Git exactness receipt](../internal/development/planning/research/exchange/GIT_QEMU_V210_EXACT.json)
+documents a full historical workload with 55,397 commits and 327,331
+Git objects and checks ordered parents and strict Git verification
+independently. The million-object QOI-derived workload exercises higher
+object cardinality but is derived from a much smaller real source and
+has deliberately repetitive structure. Use both types of workload:
+the former reduces overfitting to manufactured paths, while the latter
+tests scale boundaries that are difficult to exercise repeatedly.
+
+## Experiment on combinations without publishing them
+
+A first-parent bisection answers a different question from composition
+testing. The former locates a boundary in a line of observed revisions;
+the latter selectively varies independently pinned component inputs in
+a controlled experiment. Ravel records which configuration and
+provider ran, and keeps each experiment in an independent ledger, so
+the test does not manufacture a Project publication or a protected
+approval.
+
+Prepare exact good and bad Snapshot anchors and qualifying fresh Run
+evidence on the same relevant pipeline and provider. The following
+example intentionally costs up to 48 fresh executions; choose a budget
+that fits the workload:
+
+```sh
+ravel --at review project bisect-composition --good GOOD_SNAPSHOT --bad BAD_SNAPSHOT \
+  --run GOOD_RUN --run BAD_RUN --task verify --pipeline pipeline.toml --component app \
+  --provider trusted-host --adaptive --disjoint --repeats 2 --budget 48 --into analysis-ledger
+```
+
+Choose the received exact Run IDs independently. The `--resume` path
+reuses checked observations from this exact ledger; it does not assume
+a renamed pipeline or changed anchor is equivalent. A compact ledger
+can discard private task checkouts after conclusive Runs while retaining
+evidence and inconclusive checkouts. Choose a normal ledger if you need
+the full experimental working directories.
+
+A combination can pass even if a subset failed, or vice versa.
+Repeated disagreement is evidence of uncertainty, not an instruction
+to select a favorable result. The recommended pins are the chosen
+largest **observed** passing candidate under the search and budget,
+not a proof that no larger safe combination exists. The
+[manifest-change holdout](../internal/development/planning/research/project/BISECT_MANIFEST_DOGFOOD.json)
+makes an actual task fail when a support mount moves and tests exact
+historical inputs rather than retroactively substituting a current
+manifest. For pending Changes, queue triage applies the same discipline
+to exact speculative selections before any protected validation.
+
+## Hold weaker alternatives instead of moving the default
+
+The independent parity checks matter because a faster parser can read
+a narrower subset, a faster verifier can prove fewer bytes, and a
+smaller archive can defer work to every reader. Retained depth-one
+deltas and fixed seekable geometry are useful examples of why a
+positive narrow benchmark need not become a default. For a new
+profile, write down the situations where you would keep the incumbent
+and check both warm and cold paths. Preserve measured negative results
+and the explanation for not shipping them. Treat an optional
+experimental profile as distinct from production support until it has
+appropriate correctness, interruption, memory, and interoperability
+evidence.
