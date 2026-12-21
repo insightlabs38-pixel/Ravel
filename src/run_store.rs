@@ -1118,6 +1118,31 @@ impl RunStore {
         tail_lines(&mut file, length, lines)
     }
 
+    /// A fixed byte suffix for private diagnostic receipts, even for a single very long line.
+    #[cfg(any(unix, all(windows, feature = "windows-host")))]
+    pub(crate) fn diagnostic_log_suffix(
+        &self,
+        id: Uuid,
+        name: &str,
+        stderr: bool,
+        maximum: usize,
+    ) -> io::Result<Option<(Vec<u8>, bool)>> {
+        let mut file = match self.log_file(id, name, stderr) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let length = file.metadata()?.len();
+        if length > RUN_LOG_LIMIT {
+            return Err(invalid("Run log exceeds its recorded stream byte limit"));
+        }
+        let kept = length.min(maximum as u64);
+        file.seek(SeekFrom::Start(length - kept))?;
+        let mut bytes = vec![0; kept as usize];
+        file.read_exact(&mut bytes)?;
+        Ok(Some((bytes, length != kept)))
+    }
+
     fn log_file(&self, id: Uuid, name: &str, stderr: bool) -> io::Result<fs::File> {
         let c = self.connection()?;
         let ordinal: u32 = c

@@ -253,6 +253,9 @@ pub(super) struct ProjectRebuildReleaseArchiveArgs {
     /// Reconstruct the archived source in private packed repository pools.
     #[arg(long)]
     packed_source: bool,
+    /// Include bounded stdout and stderr suffixes from failed tasks; may contain sensitive output.
+    #[arg(long, conflicts_with = "plan")]
+    failure_logs: bool,
     /// Limit detailed changed-path rows across all services (counts remain exact).
     #[arg(long, default_value_t = 128, value_parser = clap::value_parser!(u16).range(0..=16_384))]
     max_output_differences: u16,
@@ -1330,6 +1333,7 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
         output_budget,
         source_admission,
         packed_source,
+        failure_logs,
         max_output_differences,
     }) = command
     {
@@ -1402,6 +1406,7 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
                 archived_outputs,
                 artifact_budget: *artifact_budget,
                 output_budget: *output_budget,
+                failure_logs: *failure_logs,
                 source_budget: (*source_admission).into(),
                 packed_source: *packed_source,
                 max_output_differences: *max_output_differences as usize,
@@ -1432,6 +1437,26 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
                         writeln!(out, "  {} additional changed paths", details.omitted)?;
                     }
                 }
+            }
+            for task in &report.failure_logs {
+                for (name, suffix) in [("stdout", &task.stdout), ("stderr", &task.stderr)] {
+                    if let Some(suffix) = suffix.as_ref().filter(|suffix| !suffix.text.is_empty()) {
+                        let clipped = if suffix.truncated { " tail" } else { "" };
+                        writeln!(
+                            out,
+                            "{} {name}{clipped}: {}",
+                            task.task,
+                            suffix.text.escape_debug()
+                        )?;
+                    }
+                }
+            }
+            if report.omitted_failure_logs != 0 {
+                writeln!(
+                    out,
+                    "{} additional failed task logs omitted.",
+                    report.omitted_failure_logs
+                )?;
             }
             writeln!(
                 out,

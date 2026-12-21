@@ -9,6 +9,7 @@ pub struct ArchiveRebuild<'a> {
     pub archived_outputs: ArchivedOutputCheck,
     pub artifact_budget: Option<u64>,
     pub output_budget: Option<u64>,
+    pub failure_logs: bool,
     pub source_budget: ReleaseSourceBudget,
     pub packed_source: bool,
     /// Maximum number of detailed path rows across all services; counts remain exact.
@@ -142,6 +143,51 @@ pub struct ArchiveTaskPrerequisite {
     pub directory: Option<String>,
 }
 
+#[derive(Debug, Serialize)]
+pub struct ArchiveFailedTaskLog {
+    pub task: String,
+    pub stdout: Option<ArchiveLogSuffix>,
+    pub stderr: Option<ArchiveLogSuffix>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ArchiveLogSuffix {
+    pub text: String,
+    pub truncated: bool,
+}
+
+fn failed_task_logs(
+    store: &RunStore,
+    run: &RunReceipt,
+) -> io::Result<(Vec<ArchiveFailedTaskLog>, usize)> {
+    const MAX_TASKS: usize = 16;
+    const MAX_STREAM_BYTES: usize = 2048;
+    let mut logs = Vec::new();
+    let mut omitted = 0;
+    for attempt in run.attempts.iter().filter(|row| row.state == "failed") {
+        if logs.len() == MAX_TASKS {
+            omitted += 1;
+            continue;
+        }
+        let suffix = |stderr| {
+            store
+                .diagnostic_log_suffix(run.id, &attempt.task, stderr, MAX_STREAM_BYTES)
+                .map(|suffix| {
+                    suffix.map(|(bytes, truncated)| ArchiveLogSuffix {
+                        text: String::from_utf8_lossy(&bytes).into_owned(),
+                        truncated,
+                    })
+                })
+        };
+        logs.push(ArchiveFailedTaskLog {
+            task: attempt.task.clone(),
+            stdout: suffix(false)?,
+            stderr: suffix(true)?,
+        });
+    }
+    Ok((logs, omitted))
+}
+
 pub type ArchiveSourceProjection = crate::pipeline::SourceProjection;
 
 #[derive(Debug, Serialize)]
@@ -155,8 +201,16 @@ pub struct ArchiveRebuildReceipt {
     /// The whole source capsule was verified before projecting execution inputs.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_projection: Option<ArchiveSourceProjection>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub failure_logs: Vec<ArchiveFailedTaskLog>,
+    #[serde(skip_serializing_if = "skip_zero")]
+    pub omitted_failure_logs: usize,
     pub matches: bool,
     pub publication_eligible: bool,
+}
+
+fn skip_zero(value: &usize) -> bool {
+    *value == 0
 }
 
 /// Executes archived source on the caller-selected trusted local provider.
@@ -286,6 +340,11 @@ pub fn rebuild_static_generation_archive(
         })
         .collect::<io::Result<Vec<_>>>()?;
     let matches = rebuilt.state == "succeeded" && services.iter().all(|service| service.matches);
+    let (failure_logs, omitted_failure_logs) = if spec.failure_logs {
+        failed_task_logs(&store, &rebuilt)?
+    } else {
+        (Vec::new(), 0)
+    };
     Ok(ArchiveRebuildReceipt {
         archive,
         location,
@@ -294,6 +353,8 @@ pub fn rebuild_static_generation_archive(
         services,
         selected_services: chosen.into_iter().collect(),
         source_projection,
+        failure_logs,
+        omitted_failure_logs,
         matches,
         publication_eligible: false,
     })

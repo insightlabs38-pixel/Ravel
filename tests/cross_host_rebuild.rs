@@ -16,12 +16,15 @@ fn trusted_host_rebuilds_selected_service_of_a_verified_linux_release_with_nativ
         serde_json::from_slice(&fs::read(fixture.join("receipt.json")).unwrap()).unwrap();
     let id = expected["id"].as_str().unwrap();
     let invoke = |mode: &str| {
-        let out = Command::new(env!("CARGO_BIN_EXE_ravel"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ravel"));
+        command
             .args(["--json", "project", "rebuild-release-archive"])
             .arg(&archive)
-            .args(["--expect", id, "--service", "page", mode])
-            .output()
-            .unwrap();
+            .args(["--expect", id, "--service", "page", mode]);
+        if mode == "--trusted-host" {
+            command.arg("--failure-logs");
+        }
+        let out = command.output().unwrap();
         assert!(out.status.success(), "{out:?}");
         serde_json::from_slice::<Value>(&out.stdout).unwrap()
     };
@@ -108,7 +111,13 @@ fn source_only_rebuild_compares_exact_output_without_reading_the_original_bodies
         plan["archive_rebuild_plan"]["archived_outputs"],
         "manifest_only"
     );
-    let out = invoke(&["--expect", id, "--source-only", "--trusted-host"]);
+    let out = invoke(&[
+        "--expect",
+        id,
+        "--source-only",
+        "--trusted-host",
+        "--failure-logs",
+    ]);
     assert!(out.status.success(), "{out:?}");
     let rebuilt: Value = serde_json::from_slice(&out.stdout).unwrap();
     let rebuilt = &rebuilt["archive_rebuild"];

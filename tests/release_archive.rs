@@ -1463,6 +1463,17 @@ fn archive_fixture(use_s3: bool, wide: bool, body_bank: bool) {
         assert_eq!(failed["matches"], false);
         assert_eq!(failed["rebuilt"]["state"], "failed");
         assert_eq!(failed["publication_eligible"], false);
+        assert!(failed.get("failure_logs").is_none());
+        assert!(!discover(&["--plan", "--failure-logs"]).status.success());
+        let diagnostic = discover(&["--trusted-host", "--output-budget", "1", "--failure-logs"]);
+        assert!(diagnostic.status.success(), "{diagnostic:?}");
+        let diagnostic: serde_json::Value = serde_json::from_slice(&diagnostic.stdout).unwrap();
+        let failed_logs = diagnostic["archive_rebuild"]["failure_logs"]
+            .as_array()
+            .unwrap();
+        assert_eq!(failed_logs.len(), 1);
+        assert_eq!(failed_logs[0]["task"], "compile");
+        assert_eq!(failed_logs[0]["stderr"]["truncated"], false);
         assert_eq!(
             fs::read(archive.join("REPRODUCTION.json")).unwrap(),
             before_manifest
@@ -2132,6 +2143,7 @@ outputs=["index.html"]
             expected,
             ArchiveRebuild {
                 archived_outputs: Default::default(),
+                failure_logs: false,
                 location: Some(("site", &config_path)),
                 services,
                 docker: false,
