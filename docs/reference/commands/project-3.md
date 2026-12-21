@@ -1,0 +1,828 @@
+# `ravel project`, part 3
+
+[All `project` reference sections](project.md)
+
+## `ravel project preview-proposal`
+
+```text
+Build and serve a private preview of an exact prepared proposal
+
+Usage: ravel project preview-proposal [OPTIONS] --pipeline <PIPELINE> --component <COMPONENT> --task <TASK> <OPERATION>
+
+Arguments:
+  <OPERATION>  
+
+Options:
+      --at <AT>                        Directory from which to resolve repository and project context
+      --pipeline <PIPELINE>            
+      --component <COMPONENT>          
+      --json                           Emit versioned JSON instead of human-readable output
+      --task <TASK>                    
+      --focused                        Run only this output task and its declared dependencies in isolated checkouts
+      --trusted-host                   
+      --docker                         
+      --port <PORT>                    [default: 0]
+      --requests <REQUESTS>            
+      --serve-for <SERVE_FOR>          Stop admitting requests this many seconds after the preview is ready
+      --evidence <EVIDENCE>            Keep the non-authoritative preview ledger in a new independent directory
+      --output-budget <OUTPUT_BUDGET>  Maximum captured artifact bytes for each task
+      --spool-budget <SPOOL_BUDGET>    Keep verified preview bodies on disk under this logical byte budget
+  -h, --help                           Print help
+```
+
+
+## `ravel project doctor`
+
+```text
+Verify one published Snapshot ancestry, its bindings and exact native retention
+
+Usage: ravel project doctor [OPTIONS] [SNAPSHOT]
+
+Arguments:
+  [SNAPSHOT]  
+
+Options:
+      --all-refs                       Check every published ref and deduplicate its shared ancestry
+      --at <AT>                        Directory from which to resolve repository and project context
+      --deep                           
+      --json                           Emit versioned JSON instead of human-readable output
+      --object-budget <OBJECT_BUDGET>  Maximum typed objects across all verified repositories
+      --runtime                        Report recorded CI and rollout state without starting or probing anything
+      --artifact-storage               Include local artifact storage and its recorded deployment roles
+      --artifact-deep                  Verify exact artifact bytes instead of just observing their envelopes
+      --storage                        Observe physical object pools bound to one exact published Snapshot
+  -h, --help                           Print help
+```
+
+
+## `ravel project release-plan`
+
+```text
+Verify one full Run and show a coherent multi-service release plan without deploying
+
+Usage: ravel project release-plan [OPTIONS] --snapshot <SNAPSHOT> --run <RUN> <INPUT>
+
+Arguments:
+  <INPUT>  
+
+Options:
+      --at <AT>
+          Directory from which to resolve repository and project context
+      --snapshot <SNAPSHOT>
+          
+      --json
+          Emit versioned JSON instead of human-readable output
+      --run <RUN>
+          
+      --artifact-budget <ARTIFACT_BUDGET>
+          Admit this aggregate logical artifact count before reading release bodies
+  -h, --help
+          Print help
+```
+
+
+## `ravel project release-compare`
+
+```text
+Compare recorded release inputs and service dependencies without starting anything
+
+Usage: ravel project release-compare [OPTIONS] --before-snapshot <BEFORE_SNAPSHOT> --before-run <BEFORE_RUN> --after-snapshot <AFTER_SNAPSHOT> --after-run <AFTER_RUN> <BEFORE> <AFTER>
+
+Arguments:
+  <BEFORE>  Prior release specification
+  <AFTER>   New release specification
+
+Options:
+      --at <AT>
+          Directory from which to resolve repository and project context
+      --before-snapshot <BEFORE_SNAPSHOT>
+          
+      --before-run <BEFORE_RUN>
+          
+      --json
+          Emit versioned JSON instead of human-readable output
+      --after-snapshot <AFTER_SNAPSHOT>
+          
+      --after-run <AFTER_RUN>
+          
+  -h, --help
+          Print help
+```
+
+
+## `ravel project release-preflight`
+
+```text
+Exercise exact trusted backend startup without activating a rollout
+
+Usage: ravel project release-preflight [OPTIONS] --snapshot <SNAPSHOT> --run <RUN> <INPUT>
+
+Arguments:
+  <INPUT>  
+
+Options:
+      --at <AT>              Directory from which to resolve repository and project context
+      --snapshot <SNAPSHOT>  
+      --json                 Emit versioned JSON instead of human-readable output
+      --run <RUN>            
+  -h, --help                 Print help
+```
+
+
+## `ravel project release-preflight-recover`
+
+```text
+Remove interrupted preflight containers without touching serving routes
+
+Usage: ravel project release-preflight-recover [OPTIONS]
+
+Options:
+      --at <AT>  Directory from which to resolve repository and project context
+      --json     Emit versioned JSON instead of human-readable output
+  -h, --help     Print help
+```
+
+
+## `ravel project rollout`
+
+```text
+Manage a coherent generation of loopback static Project services
+
+Usage: ravel project rollout [OPTIONS] <COMMAND>
+
+Commands:
+  trace              Explain the exact source pins and task outputs of recorded generations
+  trace-pin          Find recorded deployments containing one exact independent repository Commit
+  trace-change-set   Find recorded generations containing every exact pin from a published Change Set
+  trace-artifact     Page through recorded deployment generations that use an exact artifact ID
+  init               
+  init-backend       Register a coherent local OCI Project rollout on a loopback port
+  status             
+  backup-artifacts   Archive an exact generation's verified service outputs without copying source
+  export-generation  Archive an exact static generation's native source, pipeline and verified outputs
+  retry              Recheck the exact failed desired generation without creating another generation
+  promote            
+  promote-latest     Promote the newest full success for one exact Snapshot and explicitly selected pipeline
+  follow             Follow one published Project ref and exact pipeline while the supervisor is running
+  follow-status      
+  unfollow           Stop automatic promotion without changing the desired or serving generation
+  promote-signed     Promote only after verifying the exact release against an explicit key or local trust policy
+  rollback           
+  serve              
+  supervise          Run a followed rollout and its exact trusted CI watch together
+  serve-backend      Run all backends together behind one loopback listener
+  help               Print this message or the help of the given subcommand(s)
+
+Options:
+      --at <AT>  Directory from which to resolve repository and project context
+      --json     Emit versioned JSON instead of human-readable output
+  -h, --help     Print help
+```
+
+
+## `ravel project rollout trace`
+
+```text
+Explain the exact source pins and task outputs of recorded generations
+
+Usage: ravel project rollout trace [OPTIONS] <NAME>
+
+Arguments:
+  <NAME>  
+
+Options:
+      --at <AT>                  Directory from which to resolve repository and project context
+      --generation <GENERATION>  
+      --deep                     Read and verify retained artifact payload bytes
+      --json                     Emit versioned JSON instead of human-readable output
+  -h, --help                     Print help
+```
+
+
+## `ravel project rollout trace-pin`
+
+```text
+Find recorded deployments containing one exact independent repository Commit
+
+Usage: ravel project rollout trace-pin [OPTIONS] --repository <REPOSITORY> --commit <COMMIT>
+
+Options:
+      --at <AT>                  Directory from which to resolve repository and project context
+      --repository <REPOSITORY>  
+      --commit <COMMIT>          
+      --json                     Emit versioned JSON instead of human-readable output
+      --contains                 Match if an exact component pin contains this native Commit in its history
+      --carries                  Also match exact copies of the Commit's change (cherry-picks, squashes) not reverted afterwards, by patch identity
+      --retained                 Also inspect inactive retained generations
+      --after <AFTER>            Continue after the generation ID returned by the preceding page
+      --scan <SCAN>              Maximum generation records to inspect on this page [default: 128]
+      --limit <LIMIT>            Maximum matches to return on this page [default: 20]
+  -h, --help                     Print help
+```
+
+
+## `ravel project rollout trace-change-set`
+
+```text
+Find recorded generations containing every exact pin from a published Change Set
+
+Usage: ravel project rollout trace-change-set [OPTIONS] <CHANGE_SET>
+
+Arguments:
+  <CHANGE_SET>  
+
+Options:
+      --at <AT>        Directory from which to resolve repository and project context
+      --retained       
+      --after <AFTER>  
+      --json           Emit versioned JSON instead of human-readable output
+      --scan <SCAN>    [default: 128]
+      --limit <LIMIT>  [default: 20]
+  -h, --help           Print help
+```
+
+
+## `ravel project rollout trace-artifact`
+
+```text
+Page through recorded deployment generations that use an exact artifact ID
+
+Usage: ravel project rollout trace-artifact [OPTIONS] <ARTIFACT>
+
+Arguments:
+  <ARTIFACT>  
+
+Options:
+      --at <AT>        Directory from which to resolve repository and project context
+      --retained       Include inactive retained generations
+      --after <AFTER>  Continue after the generation ID returned by the preceding page
+      --json           Emit versioned JSON instead of human-readable output
+      --scan <SCAN>    Maximum generation records to inspect [default: 128]
+      --limit <LIMIT>  Maximum matching generations to return, with all matching services [default: 20]
+  -h, --help           Print help
+```
+
+
+## `ravel project rollout init`
+
+```text
+Usage: ravel project rollout init [OPTIONS] --port <PORT> <NAME>
+
+Arguments:
+  <NAME>  
+
+Options:
+      --at <AT>                      Directory from which to resolve repository and project context
+      --port <PORT>                  
+      --json                         Emit versioned JSON instead of human-readable output
+      --spool-budget <SPOOL_BUDGET>  Verify and serve each generation from disk within this logical byte budget
+  -h, --help                         Print help
+```
+
+
+## `ravel project rollout init-backend`
+
+```text
+Register a coherent local OCI Project rollout on a loopback port
+
+Usage: ravel project rollout init-backend [OPTIONS] --port <PORT> <NAME>
+
+Arguments:
+  <NAME>  
+
+Options:
+      --at <AT>      Directory from which to resolve repository and project context
+      --port <PORT>  
+      --json         Emit versioned JSON instead of human-readable output
+  -h, --help         Print help
+```
+
+
+## `ravel project rollout status`
+
+```text
+Usage: ravel project rollout status [OPTIONS] <NAME>
+
+Arguments:
+  <NAME>  
+
+Options:
+      --at <AT>  Directory from which to resolve repository and project context
+      --json     Emit versioned JSON instead of human-readable output
+  -h, --help     Print help
+```
+
+
+## `ravel project rollout backup-artifacts`
+
+```text
+Archive an exact generation's verified service outputs without copying source
+
+Usage: ravel project rollout backup-artifacts [OPTIONS] --generation <GENERATION> --into <INTO> <NAME>
+
+Arguments:
+  <NAME>  
+
+Options:
+      --at <AT>
+          Directory from which to resolve repository and project context
+      --generation <GENERATION>
+          
+      --into <INTO>
+          
+      --json
+          Emit versioned JSON instead of human-readable output
+      --artifact-budget <ARTIFACT_BUDGET>
+          Aggregate distinct logical output bytes, default 512 MiB
+  -h, --help
+          Print help
+```
+
+
+## `ravel project rollout export-generation`
+
+```text
+Archive an exact static generation's native source, pipeline and verified outputs
+
+Usage: ravel project rollout export-generation [OPTIONS] --generation <GENERATION> --into <INTO> <NAME>
+
+Arguments:
+  <NAME>  
+
+Options:
+      --at <AT>
+          Directory from which to resolve repository and project context
+      --generation <GENERATION>
+          
+      --into <INTO>
+          
+      --json
+          Emit versioned JSON instead of human-readable output
+      --artifact-budget <ARTIFACT_BUDGET>
+          Explicit logical artifact bytes for this archive (independent of serving storage)
+      --body-bank
+          Store each verified Blob once, separate from logical paths and modes
+      --source-byte-budget <SOURCE_BYTE_BUDGET>
+          Admit this many decoded historical source object bytes (default: 2 GiB)
+      --source-wire-budget <SOURCE_WIRE_BUDGET>
+          Admit this many encoded sealed source archive bytes (default: 3 GiB)
+      --source-object-budget <SOURCE_OBJECT_BUDGET>
+          Independently admit typed source objects across all pinned repositories
+  -h, --help
+          Print help
+```
+
+
+## `ravel project rollout retry`
+
+```text
+Recheck the exact failed desired generation without creating another generation
+
+Usage: ravel project rollout retry [OPTIONS] --expect <EXPECT> <NAME>
+
+Arguments:
+  <NAME>  
+
+Options:
+      --at <AT>          Directory from which to resolve repository and project context
+      --expect <EXPECT>  
+      --json             Emit versioned JSON instead of human-readable output
+  -h, --help             Print help
+```
+
+
+## `ravel project rollout promote`
+
+```text
+Usage: ravel project rollout promote [OPTIONS] --snapshot <SNAPSHOT> --run <RUN> <NAME> <INPUT>
+
+Arguments:
+  <NAME>   
+  <INPUT>  
+
+Options:
+      --at <AT>              Directory from which to resolve repository and project context
+      --snapshot <SNAPSHOT>  
+      --json                 Emit versioned JSON instead of human-readable output
+      --run <RUN>            
+      --expect <EXPECT>      
+  -h, --help                 Print help
+```
+
+
+## `ravel project rollout promote-latest`
+
+```text
+Promote the newest full success for one exact Snapshot and explicitly selected pipeline
+
+Usage: ravel project rollout promote-latest [OPTIONS] --snapshot <SNAPSHOT> --pipeline <PIPELINE> <NAME> <INPUT>
+
+Arguments:
+  <NAME>   
+  <INPUT>  
+
+Options:
+      --at <AT>              Directory from which to resolve repository and project context
+      --snapshot <SNAPSHOT>  
+      --json                 Emit versioned JSON instead of human-readable output
+      --pipeline <PIPELINE>  
+      --expect <EXPECT>      
+  -h, --help                 Print help
+```
+
+
+## `ravel project rollout follow`
+
+```text
+Follow one published Project ref and exact pipeline while the supervisor is running
+
+Usage: ravel project rollout follow [OPTIONS] --pipeline <PIPELINE> <NAME> <INPUT>
+
+Arguments:
+  <NAME>   
+  <INPUT>  
+
+Options:
+      --at <AT>              Directory from which to resolve repository and project context
+      --ref <REFERENCE>      [default: main]
+      --json                 Emit versioned JSON instead of human-readable output
+      --pipeline <PIPELINE>  
+      --expect <EXPECT>      
+  -h, --help                 Print help
+```
+
+
+## `ravel project rollout follow-status`
+
+```text
+Usage: ravel project rollout follow-status [OPTIONS] <NAME>
+
+Arguments:
+  <NAME>  
+
+Options:
+      --at <AT>  Directory from which to resolve repository and project context
+      --json     Emit versioned JSON instead of human-readable output
+  -h, --help     Print help
+```
+
+
+## `ravel project rollout unfollow`
+
+```text
+Stop automatic promotion without changing the desired or serving generation
+
+Usage: ravel project rollout unfollow [OPTIONS] <NAME>
+
+Arguments:
+  <NAME>  
+
+Options:
+      --at <AT>  Directory from which to resolve repository and project context
+      --json     Emit versioned JSON instead of human-readable output
+  -h, --help     Print help
+```
+
+
+## `ravel project rollout promote-signed`
+
+```text
+Promote only after verifying the exact release against an explicit key or local trust policy
+
+Usage: ravel project rollout promote-signed [OPTIONS] --snapshot <SNAPSHOT> --run <RUN> --signature <SIGNATURE> <NAME> <INPUT>
+
+Arguments:
+  <NAME>   
+  <INPUT>  
+
+Options:
+      --at <AT>                Directory from which to resolve repository and project context
+      --snapshot <SNAPSHOT>    
+      --json                   Emit versioned JSON instead of human-readable output
+      --run <RUN>              
+      --expect <EXPECT>        
+      --public <PUBLIC>        Trust this exact public key for this verification
+      --trust <TRUST>          Apply a local key, scope and statement-type allowlist
+      --signature <SIGNATURE>  
+  -h, --help                   Print help
+```
+
+
+## `ravel project rollout rollback`
+
+```text
+Usage: ravel project rollout rollback [OPTIONS] --expect <EXPECT> --to <TO> <NAME>
+
+Arguments:
+  <NAME>  
+
+Options:
+      --at <AT>          Directory from which to resolve repository and project context
+      --expect <EXPECT>  
+      --json             Emit versioned JSON instead of human-readable output
+      --to <TO>          
+  -h, --help             Print help
+```
+
+
+## `ravel project rollout serve`
+
+```text
+Usage: ravel project rollout serve [OPTIONS] <NAME>
+
+Arguments:
+  <NAME>  
+
+Options:
+      --at <AT>              Directory from which to resolve repository and project context
+      --requests <REQUESTS>  
+      --json                 Emit versioned JSON instead of human-readable output
+  -h, --help                 Print help
+```
+
+
+## `ravel project rollout supervise`
+
+```text
+Run a followed rollout and its exact trusted CI watch together
+
+Usage: ravel project rollout supervise [OPTIONS] --component <COMPONENT> <NAME> <PATH>
+
+Arguments:
+  <NAME>  
+  <PATH>  
+
+Options:
+      --at <AT>                 Directory from which to resolve repository and project context
+      --component <COMPONENT>   
+      --json                    Emit versioned JSON instead of human-readable output
+      --trusted-host            
+      --docker                  
+      --trusted-docker-backend  Use the configured digest-pinned OCI backend; never auto-detect trusted execution
+      --requests <REQUESTS>     Stop after this many HTTP requests and drain the current Run
+      --drain-on-stdin          Drain on the first readable stdin byte or EOF; intended for a launcher-owned pipe
+  -h, --help                    Print help
+```
+
+
+## `ravel project rollout serve-backend`
+
+```text
+Run all backends together behind one loopback listener
+
+Usage: ravel project rollout serve-backend [OPTIONS] <NAME>
+
+Arguments:
+  <NAME>  
+
+Options:
+      --at <AT>
+          Directory from which to resolve repository and project context
+      --trusted-docker
+          
+      --json
+          Emit versioned JSON instead of human-readable output
+      --requests <REQUESTS>
+          
+      --health-fallback <HEALTH_FALLBACK>
+          On post-activation health failure, serve exactly this DESIRED:RECOVERY pair
+      --prewarm-recovery
+          Keep one verified recovery generation ready while the exact desired generation is healthy
+  -h, --help
+          Print help
+```
+
+
+## `ravel project bundle`
+
+```text
+Export a published Snapshot and its complete portable ancestor closure
+
+Usage: ravel project bundle [OPTIONS] --into <INTO> [SNAPSHOT]
+
+Arguments:
+  [SNAPSHOT]  [default: main]
+
+Options:
+      --at <AT>                        Directory from which to resolve repository and project context
+      --into <INTO>                    
+      --compact                        Wrap the exact portable Snapshot archive in a bounded Zstd frame
+      --json                           Emit versioned JSON instead of human-readable output
+      --byte-budget <BYTE_BUDGET>      Independently admit this many decoded native object bytes
+      --object-budget <OBJECT_BUDGET>  Maximum typed objects across the full archive (default: one million)
+  -h, --help                           Print help
+```
+
+
+## `ravel project bundle-refs`
+
+```text
+Export all or selected published refs and their exact ancestor closure
+
+Usage: ravel project bundle-refs [OPTIONS] --into <INTO>
+
+Options:
+      --at <AT>                        Directory from which to resolve repository and project context
+      --primary <PRIMARY>              [default: main]
+      --include-ref <REFS>             Exact published name to include; repeat and include the primary
+      --json                           Emit versioned JSON instead of human-readable output
+      --into <INTO>                    
+      --compact                        Wrap the exact named-ref archive in a bounded Zstd frame
+      --byte-budget <BYTE_BUDGET>      Independently admit this many decoded native object bytes
+      --object-budget <OBJECT_BUDGET>  Maximum typed objects across the full archive (default: one million)
+  -h, --help                           Print help
+```
+
+
+## `ravel project verify-bundle-refs`
+
+```text
+Deep-check a multi-ref Project archive or thin increment in disposable scratch
+
+Usage: ravel project verify-bundle-refs [OPTIONS] <INPUT>
+
+Arguments:
+  <INPUT>  
+
+Options:
+      --at <AT>
+          Directory from which to resolve repository and project context
+      --base <BASE>
+          When INPUT is a thin increment, supply its exact base backup
+      --json
+          Emit versioned JSON instead of human-readable output
+      --scratch <SCRATCH>
+          
+      --byte-budget <BYTE_BUDGET>
+          Independently admit this many decoded native object bytes
+      --object-budget <OBJECT_BUDGET>
+          Maximum typed objects across the full archive (default: one million)
+      --packed
+          Use independent verified Blob packs instead of loose restores
+      --base-byte-budget <BASE_BYTE_BUDGET>
+          Independently admit this many decoded object bytes from the base archive
+      --target-byte-budget <TARGET_BYTE_BUDGET>
+          Independently admit this many decoded object bytes from the exact target
+      --base-object-budget <BASE_OBJECT_BUDGET>
+          Independently bound typed objects in the exact input backup
+      --target-object-budget <TARGET_OBJECT_BUDGET>
+          Independently bound typed objects in the reconstructed target archive
+  -h, --help
+          Print help
+```
+
+
+## `ravel project restore-refs`
+
+```text
+Restore every published ref from a multi-ref backup into a new directory
+
+Usage: ravel project restore-refs [OPTIONS] --into <INTO> <INPUT>
+
+Arguments:
+  <INPUT>  
+
+Options:
+      --at <AT>
+          Directory from which to resolve repository and project context
+      --base <BASE>
+          When INPUT is a thin increment, supply its exact base backup
+      --into <INTO>
+          
+      --json
+          Emit versioned JSON instead of human-readable output
+      --byte-budget <BYTE_BUDGET>
+          Independently admit this many decoded native object bytes
+      --object-budget <OBJECT_BUDGET>
+          Maximum typed objects across the full archive (default: one million)
+      --packed
+          Use independent verified Blob packs instead of loose restores
+      --base-byte-budget <BASE_BYTE_BUDGET>
+          Independently admit this many decoded object bytes from the base archive
+      --target-byte-budget <TARGET_BYTE_BUDGET>
+          Independently admit this many decoded object bytes from the exact target
+      --base-object-budget <BASE_OBJECT_BUDGET>
+          Independently bound typed objects in the exact input backup
+      --target-object-budget <TARGET_OBJECT_BUDGET>
+          Independently bound typed objects in the reconstructed target archive
+  -h, --help
+          Print help
+```
+
+
+## `ravel project bundle-delta`
+
+```text
+Write a compact increment from two exact multi-ref Project backup files
+
+Usage: ravel project bundle-delta [OPTIONS] --into <INTO> <BASE> <TARGET>
+
+Arguments:
+  <BASE>    
+  <TARGET>  
+
+Options:
+      --at <AT>
+          Directory from which to resolve repository and project context
+      --into <INTO>
+          
+      --base-byte-budget <BASE_BYTE_BUDGET>
+          Independently admit this many decoded object bytes from the base archive
+      --json
+          Emit versioned JSON instead of human-readable output
+      --target-byte-budget <TARGET_BYTE_BUDGET>
+          Independently admit this many decoded object bytes from the exact target
+      --base-object-budget <BASE_OBJECT_BUDGET>
+          Independently bound typed objects in the exact input backup
+      --target-object-budget <TARGET_OBJECT_BUDGET>
+          Independently bound typed objects in the reconstructed target archive
+  -h, --help
+          Print help
+```
+
+
+## `ravel project bundle-delta-live`
+
+```text
+Export a thin increment directly from this Project's published refs
+
+Usage: ravel project bundle-delta-live [OPTIONS] --into <INTO> <BASE>
+
+Arguments:
+  <BASE>  
+
+Options:
+      --at <AT>
+          Directory from which to resolve repository and project context
+      --primary <PRIMARY>
+          [default: main]
+      --include-ref <REFS>
+          Exact published name to include; repeat and include the primary
+      --json
+          Emit versioned JSON instead of human-readable output
+      --into <INTO>
+          
+      --base-byte-budget <BASE_BYTE_BUDGET>
+          Independently admit this many decoded object bytes from the base archive
+      --target-byte-budget <TARGET_BYTE_BUDGET>
+          Independently admit this many decoded object bytes from the exact target
+      --base-object-budget <BASE_OBJECT_BUDGET>
+          Independently bound typed objects in the exact input backup
+      --target-object-budget <TARGET_OBJECT_BUDGET>
+          Independently bound typed objects in the reconstructed target archive
+  -h, --help
+          Print help
+```
+
+
+## `ravel project expand-bundle`
+
+```text
+Reconstruct an exact full backup file from its base and increment
+
+Usage: ravel project expand-bundle [OPTIONS] --into <INTO> <BASE> <DELTA>
+
+Arguments:
+  <BASE>   
+  <DELTA>  
+
+Options:
+      --at <AT>
+          Directory from which to resolve repository and project context
+      --into <INTO>
+          
+      --base-byte-budget <BASE_BYTE_BUDGET>
+          Independently admit this many decoded object bytes from the base archive
+      --json
+          Emit versioned JSON instead of human-readable output
+      --target-byte-budget <TARGET_BYTE_BUDGET>
+          Independently admit this many decoded object bytes from the exact target
+      --base-object-budget <BASE_OBJECT_BUDGET>
+          Independently bound typed objects in the exact input backup
+      --target-object-budget <TARGET_OBJECT_BUDGET>
+          Independently bound typed objects in the reconstructed target archive
+  -h, --help
+          Print help
+```
+
+
+## `ravel project verify-bundle`
+
+```text
+Deep-check a portable Project archive without keeping a restored workspace
+
+Usage: ravel project verify-bundle [OPTIONS] <INPUT>
+
+Arguments:
+  <INPUT>  
+
+Options:
+      --at <AT>                        Directory from which to resolve repository and project context
+      --scratch <SCRATCH>              
+      --byte-budget <BYTE_BUDGET>      Independently admit this many decoded native object bytes
+      --json                           Emit versioned JSON instead of human-readable output
+      --object-budget <OBJECT_BUDGET>  Maximum typed objects across the full archive (default: one million)
+      --packed                         Use independent verified Blob packs instead of loose restores
+  -h, --help                           Print help
+```
+

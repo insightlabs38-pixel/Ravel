@@ -10,12 +10,15 @@ or the source of an offline recovery.
 | I want to… | Start here |
 | --- | --- |
 | Install Ravel or run my first repository | [Install and start](guides/getting-started.md) |
-| Coordinate Changes across independent repositories | [Projects and Workspaces](guides/projects.md) |
+| Stage files, work with branches, or inspect what changed | [Standalone repositories](guides/repository.md) |
+| Merge, replay, resolve conflicts, or exchange exact edits | [History and replay](guides/history.md) |
+| Pin and edit versions of several independent repositories | [Projects, Snapshots, and Workspaces](guides/projects.md) |
+| Freeze revisions, review a proposal, or rehearse a queue | [Changes and Change Sets](guides/changes.md) |
 | Move a Git history or a multi-repository composition | [Git interoperability](guides/git.md) |
 | Build, validate, pin, and recover outputs | [CI and artifacts](guides/ci.md) |
 | Serve a checked build or roll it back | [Local deployment](guides/deployment.md) |
 | Choose an exchange, storage, or recovery format | [Storage and recovery](reference/storage.md) |
-| Find a command or its diagnostics | [CLI map](reference/cli.md) |
+| Find a command or its diagnostics | [CLI conventions and complete command reference](reference/cli.md) |
 | Understand identity, trust, and platform boundaries | [Architecture and trust](reference/architecture.md) |
 | Test a source checkout or inspect a build | [Qualification and release](reference/qualification.md) |
 | Check how the system was measured | [Empirical evidence](reference/research.md) |
