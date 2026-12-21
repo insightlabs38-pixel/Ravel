@@ -229,8 +229,12 @@ With the original Runtime offline, use
 --into NEW_DIR` requires the exact expected artifact and verifies only
 its selected bodies before exposing output. `--artifact-budget` admits
 larger whole-backup or selected-output work explicitly. Recovery writes
-no Run, cache, attestation, or approval record. Read the canonical
-manifest to identify the captured named IDs.
+no Run, cache, attestation, or approval record. For either operation
+use `--expect-backup ID` with a receipt saved independently to check
+the entire manifest, including any recorded rollout origin, before
+opening the pack. This is content identity, not a signature or trust
+decision. Read the canonical manifest to identify the captured ID
+for each named output.
 
 The [real holdout](../../research/ci/RUNTIME_PIN_BACKUP_RAVEL_QOI.jsonl)
 built QOI output alongside an 84 MB exact Ravel executable. Both the

@@ -19,7 +19,10 @@ mod pin_archive;
 mod pins;
 pub(crate) use census::CensusObservation;
 pub use census::{ArtifactCensus, ArtifactCensusIssue, ArtifactFootprint, ArtifactRoleCensus};
-pub use pin_archive::{PinBackupReceipt, recover_pin_artifact, verify_pin_backup};
+pub use pin_archive::{
+    PinBackupReceipt, RolloutArtifactOrigin, recover_pin_artifact, recover_pin_artifact_expected,
+    verify_pin_backup, verify_pin_backup_expected,
+};
 pub use pins::{ArtifactRetentionPage, ArtifactRetentionPin};
 
 pub(crate) const DEFAULT_ARTIFACT_BYTES: u64 = 512 << 20;

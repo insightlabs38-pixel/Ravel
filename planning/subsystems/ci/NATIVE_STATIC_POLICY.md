@@ -29,6 +29,7 @@ for the permissions model.
 
 The [exact native Linux job](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50696748677/job/156436192797)
 passed the standalone policy checks and reproduced the exact 30-byte
-QOI image. The Project test separately pins two independent repositories
-and changes their live inputs before launching the protected fixture
-paths. Its result cannot approve the Snapshot.
+QOI image. The [exact Project native job](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50697319868/job/156438021043)
+reproduced that image from a Snapshot pinning two independent repositories
+after deliberately dirtying both live checkouts. The exact output was
+verified; the scoped Run could not approve the Snapshot.

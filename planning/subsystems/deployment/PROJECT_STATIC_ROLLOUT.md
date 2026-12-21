@@ -409,3 +409,29 @@ The process stops admitting requests at expiry; a request already admitted
 uses the ordinary HTTP timeouts. An earlier `--requests` limit wins.
 Temporary previews retire with the process. An explicit evidence directory
 retains its original non-authoritative Run and artifact receipts.
+
+
+### Recover service outputs without archiving source
+
+```sh
+ravel project rollout backup-artifacts NAME --generation UUID --into NEW_DIR
+ravel pipeline verify-artifact-pin-backup NEW_DIR --expect-backup BACKUP_ID
+ravel pipeline recover-artifact-pin NEW_DIR --pin SERVICE \
+  --expect-artifact ARTIFACT_ID --expect-backup BACKUP_ID --into RECOVERED
+```
+
+The first command checks the exact Project, named historical generation,
+Snapshot, successful Run and service output attempts. It writes only
+verified artifacts and their recorded origin, not source trees, live
+state, Runtime rows or deployable configuration. Save the reported
+backup ID separately to bind later recovery to that recorded origin.
+Distinct payloads are charged before copying and shared across service
+names; use `--artifact-budget BYTES` for a larger archive. The release
+archive remains the separate path for a rebuild or historical preview.
+
+The [integrated static-session holdout](../../research/deployment/ROLLOUT_ARTIFACT_BACKUP.json) backed up an older healthy
+generation after a newer deployment. Two service names shared one
+manifest and one verified payload. The wrong artifact and a short
+budget published nothing. Both services recovered byte-for-byte after
+hiding the original Project and repository, without changing rollout
+status.

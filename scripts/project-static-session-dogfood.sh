@@ -42,6 +42,13 @@ migration='none'
 name='site'
 task='build'
 TOML
+if [[ "${RAVEL_TEST_ROLLOUT_ARTIFACT_BACKUP:-0}" == 1 ]]; then
+    cat >>"$d/release.toml" <<'TOML'
+[[services]]
+name='site-copy'
+task='build'
+TOML
+fi
 printf 'first\n' >"$d/app/page"
 r app init >/dev/null
 commit page pipeline.toml
@@ -292,10 +299,57 @@ finally:
 PY
 
 old_generation="$(j snapshot_evidence.generations.0.id <<<"$old_proof")"
+if [[ "${RAVEL_TEST_ROLLOUT_ARTIFACT_BACKUP:-0}" == 1 ]]; then
+    before_backup="$(r project project rollout status local)"
+    if r project project rollout backup-artifacts local --generation "$old_generation" \
+        --artifact-budget 0 --into "$d/never-published" >"$d/refused-backup"; then
+        echo 'Expected a byte-budget admission refusal before backup.' >&2
+        exit 1
+    fi
+    test ! -e "$d/never-published"
+    r project project rollout backup-artifacts local --generation "$old_generation" \
+        --into "$d/offline-service-outputs" >"$d/artifact-backup-receipt"
+    test "$(r project project rollout status local)" = "$before_backup"
+    test ! -e "$d/offline-service-outputs/source.rvp"
+    site_pin="$(j pins.site <"$d/offline-service-outputs/pins.json")"
+    test "$site_pin" = "$(j pins.site-copy <"$d/offline-service-outputs/pins.json")"
+    backup_id="$(j rollout_artifact_backup.backup <"$d/artifact-backup-receipt")"
+fi
 archive="$(r project project rollout export-generation local --generation "$old_generation" --body-bank --into "$d/offline-output" | j release_archive.id)"
 mv "$d/offline-output/source.rvp" "$d/source-unavailable"
 mv "$d/project" "$d/project-offline"
 mv "$d/app" "$d/app-offline"
+if [[ "${RAVEL_TEST_ROLLOUT_ARTIFACT_BACKUP:-0}" == 1 ]]; then
+    r . pipeline verify-artifact-pin-backup "$d/offline-service-outputs" \
+        --expect-backup "$backup_id" >"$d/artifact-backup-verify"
+    test "$(j artifact_pin_backup.rollout.generation <"$d/artifact-backup-verify")" = "$old_generation"
+    r . pipeline recover-artifact-pin "$d/offline-service-outputs" --pin site \
+        --expect-artifact "$site_pin" --expect-backup "$backup_id" --into "$d/recovered-old-site" >"$d/artifact-backup-restore"
+    printf 'first\n' | cmp "$d/recovered-old-site/index.html" -
+    r . pipeline recover-artifact-pin "$d/offline-service-outputs" --pin site-copy \
+        --expect-artifact "$site_pin" --expect-backup "$backup_id" --into "$d/recovered-old-site-copy" >/dev/null
+    cmp "$d/recovered-old-site/index.html" "$d/recovered-old-site-copy/index.html"
+    if r . pipeline recover-artifact-pin "$d/offline-service-outputs" --pin site \
+        --expect-artifact "$(printf '0%.0s' {1..64})" --into "$d/wrong-output"; then
+        echo 'Expected exact artifact mismatch refusal.' >&2
+        exit 1
+    fi
+    test ! -e "$d/wrong-output"
+    python3 - "$d" <<'ARTIFACT_BACKUP'
+import json
+import sys
+from pathlib import Path
+root = Path(sys.argv[1])
+created = json.loads((root / "artifact-backup-receipt").read_text())["rollout_artifact_backup"]
+checked = json.loads((root / "artifact-backup-verify").read_text())["artifact_pin_backup"]
+assert created == checked
+assert checked["names"] == 2 and checked["manifests"] == 1 and checked["distinct_payloads"] == 1
+print(json.dumps({"historical_generation_artifact_backup": checked,
+                  "rollout_unchanged": True, "no_source_bundle": True,
+                  "offline_service_bytes_exact": True},sort_keys=True))
+ARTIFACT_BACKUP
+fi
+
 python3 - "$ravel" "$d" "$archive" <<'PY'
 import http.client, json, select, subprocess, sys, urllib.parse
 from pathlib import Path

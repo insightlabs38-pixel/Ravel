@@ -42,4 +42,8 @@ printf 'Core test target: %s\n' "$target"
 bash scripts/qualify-cli-stack.sh "$binary"
 bash scripts/dogfood.sh "$binary"
 bash scripts/project-fetch-protected-dogfood.sh "$binary"
-bash scripts/project-static-session-dogfood.sh "$binary"
+if [[ "${1:-}" == --full && "${RAVEL_RELEASE_COMPARISON_PROOF:-0}" != 1 ]]; then
+    RAVEL_TEST_ROLLOUT_ARTIFACT_BACKUP=1 bash scripts/project-static-session-dogfood.sh "$binary"
+else
+    bash scripts/project-static-session-dogfood.sh "$binary"
+fi

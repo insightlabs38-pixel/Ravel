@@ -80,6 +80,18 @@ pub(super) enum RolloutRead {
     },
 }
 
+#[derive(clap::Args)]
+pub(super) struct BackupArtifactsArgs {
+    name: String,
+    #[arg(long)]
+    generation: uuid::Uuid,
+    #[arg(long)]
+    into: PathBuf,
+    /// Aggregate distinct logical output bytes, default 512 MiB.
+    #[arg(long)]
+    artifact_budget: Option<u64>,
+}
+
 #[derive(Subcommand)]
 pub(super) enum RolloutWrite {
     Init {
@@ -100,6 +112,8 @@ pub(super) enum RolloutWrite {
     Status {
         name: String,
     },
+    /// Archive an exact generation's verified service outputs without copying source.
+    BackupArtifacts(BackupArtifactsArgs),
     /// Archive an exact static generation's native source, pipeline and verified outputs.
     ExportGeneration {
         name: String,
@@ -463,6 +477,27 @@ fn run_write(cli: &crate::Cli, at: &Path, command: &RolloutWrite) -> io::Result<
                     out,
                     "Local supervisor: {}",
                     state.as_str().unwrap_or("unknown").replace('_', " ")
+                )
+            }
+        }
+        RolloutWrite::BackupArtifacts(args) => {
+            let receipt = project.backup_rollout_artifacts(
+                &args.name,
+                args.generation,
+                &args.into,
+                args.artifact_budget,
+            )?;
+            if cli.json {
+                writeln!(
+                    out,
+                    "{}",
+                    serde_json::json!({"schema":1,"rollout_artifact_backup":receipt})
+                )
+            } else {
+                writeln!(
+                    out,
+                    "Backed up {} service outputs for generation {} as {}.",
+                    receipt.names, args.generation, receipt.backup
                 )
             }
         }

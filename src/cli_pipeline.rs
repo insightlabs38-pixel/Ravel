@@ -32,6 +32,9 @@ pub(super) struct BackupArtifactPinsArgs {
 #[derive(Args)]
 pub(super) struct VerifyArtifactPinBackupArgs {
     backup: PathBuf,
+    /// Exact backup ID from an independent receipt, including its recorded origin.
+    #[arg(long)]
+    expect_backup: Option<ravel::object::ObjectId>,
     #[arg(long)]
     artifact_budget: Option<u64>,
 }
@@ -43,6 +46,9 @@ pub(super) struct RecoverArtifactPinArgs {
     pin: ravel::refs::BranchName,
     #[arg(long)]
     expect_artifact: ravel::object::ObjectId,
+    /// Also bind the backup manifest and recorded origin to an independent receipt.
+    #[arg(long)]
+    expect_backup: Option<ravel::object::ObjectId>,
     #[arg(long)]
     into: PathBuf,
     /// Maximum logical bytes admitted for this selected output.
@@ -1385,9 +1391,14 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
         }
         PipelineCommand::VerifyArtifactPinBackup(VerifyArtifactPinBackupArgs {
             backup,
+            expect_backup,
             artifact_budget,
         }) => {
-            let receipt = ravel::artifacts::verify_pin_backup(backup, *artifact_budget)?;
+            let receipt = ravel::artifacts::verify_pin_backup_expected(
+                backup,
+                *expect_backup,
+                *artifact_budget,
+            )?;
             let mut out = io::stdout().lock();
             if cli.json {
                 writeln!(out, "{}", json!({"schema":1,"artifact_pin_backup":receipt}))
@@ -1403,13 +1414,15 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
             backup,
             pin,
             expect_artifact,
+            expect_backup,
             into,
             artifact_budget,
         }) => {
-            let recovered = ravel::artifacts::recover_pin_artifact(
+            let recovered = ravel::artifacts::recover_pin_artifact_expected(
                 backup,
                 pin,
                 *expect_artifact,
+                *expect_backup,
                 into,
                 *artifact_budget,
             )?;

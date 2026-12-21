@@ -1,0 +1,23 @@
+{
+  "backup_id_checked_before_opening_pack": true,
+  "historical_generation_artifact_backup": {
+    "backup": "907765e885c2151d84cf4570410398ad5c955e5fd8e56397a7fb50e4fc954df1",
+    "distinct_payloads": 1,
+    "logical_payload_bytes": 6,
+    "manifests": 1,
+    "names": 2,
+    "pack": "94e86e2caa2af2c9798c98dd158c40796e63b9e2db64d4633decd4d2a0bf27e9",
+    "rollout": {
+      "generation": "0b049780-0fbc-4e97-ac6a-7e4ed0c15ce2",
+      "project": "3893dbe1-c961-4fa6-83d9-ee173ac0a7a4",
+      "release": "259bfed0f14d9ba20b6246d0bc8e55ce54732e9d86b49a57466b2ecf0c70894f",
+      "rollout": "local",
+      "snapshot": "b434c0993601d4a19d363cb6db432f2dc214a5b29ff123e7ed42f492492620d6"
+    },
+    "verified": true
+  },
+  "no_source_bundle": true,
+  "offline_service_bytes_exact": true,
+  "reproduce": "RAVEL_TEST_ROLLOUT_ARTIFACT_BACKUP=1 bash scripts/project-static-session-dogfood.sh RAVEL_BINARY",
+  "rollout_unchanged": true
+}

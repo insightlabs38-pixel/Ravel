@@ -20,9 +20,22 @@ const MAX_METADATA_BYTES: u64 = 16 << 20;
 #[serde(deny_unknown_fields)]
 struct Manifest {
     schema: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rollout: Option<RolloutArtifactOrigin>,
     pins: BTreeMap<String, String>,
     artifacts: BTreeMap<String, Artifact>,
     pack: String,
+}
+
+/// Exact observed source of an artifact-only Project generation backup.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RolloutArtifactOrigin {
+    pub project: Uuid,
+    pub rollout: String,
+    pub generation: Uuid,
+    pub snapshot: String,
+    pub release: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -34,12 +47,32 @@ pub struct PinBackupReceipt {
     pub distinct_payloads: usize,
     pub logical_payload_bytes: u64,
     pub verified: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rollout: Option<RolloutArtifactOrigin>,
 }
 
 impl Manifest {
     fn inventory(&self, budget: u64) -> io::Result<BTreeMap<ObjectId, u64>> {
-        if self.schema != 1 || self.pins.is_empty() {
+        if !matches!((self.schema, &self.rollout), (1, None) | (2, Some(_))) || self.pins.is_empty()
+        {
             return Err(invalid("unknown or empty artifact pin backup"));
+        }
+        if let Some(origin) = &self.rollout {
+            origin
+                .rollout
+                .parse::<BranchName>()
+                .map_err(io::Error::other)?;
+            for value in [&origin.snapshot, &origin.release] {
+                let id: ObjectId = value.parse().map_err(io::Error::other)?;
+                if id.to_string() != *value {
+                    return Err(invalid(
+                        "generation backup origin has a noncanonical identity",
+                    ));
+                }
+            }
+            if origin.project.is_nil() || origin.generation.is_nil() {
+                return Err(invalid("generation backup origin is missing its exact IDs"));
+            }
         }
         let mut seen = std::collections::BTreeSet::new();
         for (name, artifact) in &self.pins {
@@ -84,16 +117,15 @@ impl Manifest {
     }
 
     fn receipt(&self, wire: &[u8], ids: &BTreeMap<ObjectId, u64>) -> PinBackupReceipt {
-        let mut h = blake3::Hasher::new_derive_key("ravel runtime artifact pin backup v1");
-        h.update(wire);
         PinBackupReceipt {
-            backup: ObjectId(*h.finalize().as_bytes()).to_string(),
+            backup: backup_id(wire).to_string(),
             pack: self.pack.clone(),
             names: self.pins.len(),
             manifests: self.artifacts.len(),
             distinct_payloads: ids.len(),
             logical_payload_bytes: ids.values().sum(),
             verified: true,
+            rollout: self.rollout.clone(),
         }
     }
 }
@@ -146,44 +178,21 @@ impl RunStore {
                 "Runtime has no artifact retention pins",
             ));
         }
-        let mut manifest = Manifest {
-            schema: 1,
-            pins: BTreeMap::new(),
-            artifacts: BTreeMap::new(),
-            // Keep the same bounded wire shape before any payload read.
-            pack: "0".repeat(64),
-        };
-        let mut wire_bytes = 0u64;
-        for name in requested {
-            let id = pin_id(&tx, name)?;
-            let id_text = id.to_string();
-            if manifest
-                .pins
-                .insert(name.as_str().into(), id_text.clone())
-                .is_some()
-            {
-                return Err(invalid("artifact pin backup names must be distinct"));
-            }
-            let encoded = if let std::collections::btree_map::Entry::Vacant(entry) =
-                manifest.artifacts.entry(id_text)
-            {
-                let artifact = pin_manifest(&tx, id)?;
-                let size = serde_json::to_vec(&artifact)
-                    .map_err(io::Error::other)?
-                    .len();
-                entry.insert(artifact);
-                size
-            } else {
-                0
-            };
-            wire_bytes = wire_bytes
-                .checked_add((name.as_str().len() + 80 + encoded) as u64)
-                .filter(|bytes| *bytes <= MAX_METADATA_BYTES)
-                .ok_or_else(|| {
-                    invalid("selected artifact metadata exceeds the backup wire budget")
-                })?;
-        }
+        let requested = requested
+            .iter()
+            .map(|name| Ok((name.clone(), pin_id(&tx, name)?)))
+            .collect::<io::Result<Vec<_>>>()?;
+        let manifest = capture(&tx, requested, None)?;
         tx.commit().map_err(sql_error)?;
+        self.write_pin_backup(manifest, into, budget)
+    }
+
+    fn write_pin_backup(
+        &self,
+        mut manifest: Manifest,
+        into: &Path,
+        budget: Option<u64>,
+    ) -> io::Result<PinBackupReceipt> {
         let ids = manifest.inventory(budget.unwrap_or(DEFAULT_ARTIFACT_BYTES))?;
         let wire = canonical(&manifest)?;
         drop(wire);
@@ -220,6 +229,110 @@ impl RunStore {
             },
             || crate::bundle::restore_cut("before-artifact-pin-backup"),
         )
+    }
+}
+
+fn capture(
+    db: &Connection,
+    selected: impl IntoIterator<Item = (BranchName, ObjectId)>,
+    rollout: Option<RolloutArtifactOrigin>,
+) -> io::Result<Manifest> {
+    let mut manifest = Manifest {
+        schema: if rollout.is_some() { 2 } else { 1 },
+        rollout,
+        pins: BTreeMap::new(),
+        artifacts: BTreeMap::new(),
+        // Keep the same wire shape before any payload read.
+        pack: "0".repeat(64),
+    };
+    let mut wire_bytes = 0u64;
+    for (name, id) in selected {
+        let id_text = id.to_string();
+        if manifest
+            .pins
+            .insert(name.as_str().into(), id_text.clone())
+            .is_some()
+        {
+            return Err(invalid("artifact backup names must be distinct"));
+        }
+        let encoded = if let std::collections::btree_map::Entry::Vacant(entry) =
+            manifest.artifacts.entry(id_text)
+        {
+            let artifact = pin_manifest(db, id)?;
+            let size = serde_json::to_vec(&artifact)
+                .map_err(io::Error::other)?
+                .len();
+            entry.insert(artifact);
+            size
+        } else {
+            0
+        };
+        wire_bytes = wire_bytes
+            .checked_add((name.as_str().len() + 80 + encoded) as u64)
+            .filter(|bytes| *bytes <= MAX_METADATA_BYTES)
+            .ok_or_else(|| invalid("selected artifact metadata exceeds the backup wire budget"))?;
+    }
+    Ok(manifest)
+}
+
+impl crate::project::Project {
+    pub fn backup_rollout_artifacts(
+        &self,
+        rollout: &str,
+        id: Uuid,
+        into: &Path,
+        budget: Option<u64>,
+    ) -> io::Result<PinBackupReceipt> {
+        use crate::project_rollout::{generation, status};
+        let metadata = self.info().root.join(crate::project::METADATA);
+        let into_parent = into
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."))
+            .canonicalize()?;
+        if into_parent.starts_with(&metadata) {
+            return Err(invalid(
+                "rollout artifact backup cannot be placed inside Project metadata",
+            ));
+        }
+        let store = RunStore::open_read_only(&metadata)?;
+        let mut connection = store.connection()?;
+        let tx = connection.transaction().map_err(sql_error)?;
+        let current = status(&tx, rollout)?;
+        let (release, evidence) = generation(&tx, &current.name, id)?;
+        if evidence.identity()? != release || evidence.project != self.info().id {
+            return Err(invalid(
+                "rollout artifact backup does not match the exact Project release",
+            ));
+        }
+        let trace = self.rollout_trace(&current.name, Some(id), false)?;
+        if trace
+            .generations
+            .first()
+            .is_none_or(|row| row.release != release)
+        {
+            return Err(invalid("rollout generation changed before artifact backup"));
+        }
+        let mut named = Vec::with_capacity(evidence.services.len());
+        for service in &evidence.services {
+            named.push((
+                service.name.parse().map_err(io::Error::other)?,
+                service.artifact.parse().map_err(io::Error::other)?,
+            ));
+        }
+        let manifest = capture(
+            &tx,
+            named,
+            Some(RolloutArtifactOrigin {
+                project: evidence.project,
+                rollout: current.name,
+                generation: id,
+                snapshot: evidence.snapshot,
+                release,
+            }),
+        )?;
+        tx.commit().map_err(sql_error)?;
+        store.write_pin_backup(manifest, into, budget)
     }
 }
 
@@ -279,8 +392,33 @@ fn check_index(pack: &mut BlobPack, ids: &BTreeMap<ObjectId, u64>) -> io::Result
     Ok(())
 }
 
+fn backup_id(wire: &[u8]) -> ObjectId {
+    let mut h = blake3::Hasher::new_derive_key("ravel runtime artifact pin backup v1");
+    h.update(wire);
+    ObjectId(*h.finalize().as_bytes())
+}
+
+fn require_backup_id(wire: &[u8], expected: Option<ObjectId>) -> io::Result<()> {
+    if expected.is_some_and(|id| backup_id(wire) != id) {
+        return Err(invalid(
+            "artifact backup differs from the exact expected backup",
+        ));
+    }
+    Ok(())
+}
+
 pub fn verify_pin_backup(path: &Path, budget: Option<u64>) -> io::Result<PinBackupReceipt> {
+    verify_pin_backup_expected(path, None, budget)
+}
+
+/// Verify a complete backup, optionally anchored to an independently saved receipt.
+pub fn verify_pin_backup_expected(
+    path: &Path,
+    expected_backup: Option<ObjectId>,
+    budget: Option<u64>,
+) -> io::Result<PinBackupReceipt> {
     let (manifest, wire, directory) = open_archive(path)?;
+    require_backup_id(&wire, expected_backup)?;
     let ids = manifest.inventory(budget.unwrap_or(DEFAULT_ARTIFACT_BYTES))?;
     let mut pack = BlobPack::open_inventory(open_record(&directory, PAYLOAD)?)?;
     check_index(&mut pack, &ids)?;
@@ -296,7 +434,20 @@ pub fn recover_pin_artifact(
     into: &Path,
     budget: Option<u64>,
 ) -> io::Result<Artifact> {
-    let (mut manifest, _, directory) = open_archive(backup)?;
+    recover_pin_artifact_expected(backup, name, expect, None, into, budget)
+}
+
+/// Recover checked selected bytes, also binding the manifest and its recorded origin.
+pub fn recover_pin_artifact_expected(
+    backup: &Path,
+    name: &BranchName,
+    expect_artifact: ObjectId,
+    expected_backup: Option<ObjectId>,
+    into: &Path,
+    budget: Option<u64>,
+) -> io::Result<Artifact> {
+    let (mut manifest, wire, directory) = open_archive(backup)?;
+    require_backup_id(&wire, expected_backup)?;
     let _ = manifest.inventory(u64::MAX)?;
     let selected = manifest.pins.get(name.as_str()).ok_or_else(|| {
         io::Error::new(
@@ -304,7 +455,7 @@ pub fn recover_pin_artifact(
             "artifact retention pin is absent from backup",
         )
     })?;
-    if selected != &expect.to_string() {
+    if selected != &expect_artifact.to_string() {
         return Err(invalid(
             "backup pin differs from the exact expected artifact",
         ));
@@ -421,6 +572,26 @@ mod tests {
         let verified = verify_pin_backup(&archive, Some(distinct)).unwrap();
         assert_eq!(verified.backup, reported.backup);
         let receiver = tmp.path().join("receiver");
+        let known = reported.backup.parse().unwrap();
+        let wrong = ObjectId([0; 32]);
+        assert_eq!(
+            verify_pin_backup_expected(&archive, Some(known), Some(distinct))
+                .unwrap()
+                .backup,
+            reported.backup
+        );
+        let pack_path = archive.join(PAYLOAD);
+        let parked = tmp.path().join("pack-not-openable");
+        fs::rename(&pack_path, &parked).unwrap();
+        for err in [
+            verify_pin_backup_expected(&archive, Some(wrong), None).unwrap_err(),
+            recover_pin_artifact_expected(&archive, &left, one, Some(wrong), &receiver, None)
+                .unwrap_err(),
+        ] {
+            assert!(err.to_string().contains("exact expected backup"));
+        }
+        assert!(!receiver.exists());
+        fs::rename(&parked, &pack_path).unwrap();
         assert!(recover_pin_artifact(&archive, &left, two, &receiver, None).is_err());
         assert!(!receiver.exists());
         assert!(
