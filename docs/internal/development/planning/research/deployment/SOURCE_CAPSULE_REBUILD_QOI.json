@@ -1,0 +1,126 @@
+{
+  "experiment": "exact archived output comparison without original output bodies",
+  "platform": "Linux x86-64",
+  "worktrees": "original native Project and component paths offline",
+  "results": [
+    {
+      "archive": "77731844b64e530678c3886002c30e5caef554dab91d6df19ac6de0fbd815704",
+      "archived_source_bytes": 8781,
+      "arm": "equal",
+      "captured_source_projection": null,
+      "engine_commit": "4f3229a684bb37d8e3199dda6edb552123de33da720477d13dad545b56852e1c",
+      "fresh_non_authoritative": true,
+      "output_comparison": {
+        "codec": {
+          "differences": 0,
+          "files": [],
+          "omitted": 0
+        },
+        "environment": {
+          "differences": 0,
+          "files": [],
+          "omitted": 0
+        }
+      },
+      "qoi_commit": "ffb2d2cb74a1de60819b21b939f7209aa53e91c1",
+      "rebuilt_service_matches": {
+        "codec": true,
+        "environment": true
+      },
+      "source_offline": true,
+      "source_only_comparison_matched_full_proof": true,
+      "unneeded_executable_offline": false,
+      "unselected_asset_bytes": 0,
+      "verified_config_location": {
+        "component": "engine",
+        "path": "config/build/exact.toml",
+        "selection": "discovered_by_exact_config_blob"
+      }
+    },
+    {
+      "archive": "6a7fa368d892ee0270beb83aeeeed178b1b9b19f3c5be3750d90182e89aeb261",
+      "archived_source_bytes": 8808,
+      "arm": "varied",
+      "captured_source_projection": null,
+      "engine_commit": "4f3229a684bb37d8e3199dda6edb552123de33da720477d13dad545b56852e1c",
+      "fresh_non_authoritative": true,
+      "output_comparison": {
+        "codec": {
+          "differences": 0,
+          "files": [],
+          "omitted": 0
+        },
+        "environment": {
+          "differences": 1,
+          "files": [
+            {
+              "after": {
+                "blob": "22fcc5d218b2050d49785eaaac8be3650430a39c87416164feb4051fd19a3524",
+                "bytes": 94,
+                "mode": 1
+              },
+              "before": {
+                "blob": "d562ef0887d77058cb3ea5d86863ecda7af978c8dbc7c6c8b69d424cbd306485",
+                "bytes": 95,
+                "mode": 1
+              },
+              "change": "content",
+              "path": "index.html"
+            }
+          ],
+          "omitted": 0
+        }
+      },
+      "qoi_commit": "ffb2d2cb74a1de60819b21b939f7209aa53e91c1",
+      "rebuilt_service_matches": {
+        "codec": true,
+        "environment": false
+      },
+      "source_offline": true,
+      "source_only_comparison_matched_full_proof": true,
+      "unneeded_executable_offline": false,
+      "unselected_asset_bytes": 0,
+      "verified_config_location": {
+        "component": "companion",
+        "path": "mirror-config.txt",
+        "selection": "discovered_by_exact_config_blob"
+      }
+    },
+    {
+      "archive": "b6b87078f1f3cb6ceaa464b2dff0d0a61acad2c8a4f56428a10f2945b348f3d8",
+      "archived_source_bytes": 8878,
+      "arm": "selective",
+      "captured_source_projection": {
+        "declared_paths": [
+          "companion/qoi.h",
+          "engine/Cargo.toml",
+          "engine/codec.c"
+        ],
+        "input_view": "bb02865a8e20b0b5b3e12d8a2baf0541bf89206d147d5a627d23c1bde3fc05ee",
+        "source_bytes": 21379
+      },
+      "engine_commit": "4f3229a684bb37d8e3199dda6edb552123de33da720477d13dad545b56852e1c",
+      "fresh_non_authoritative": true,
+      "output_comparison": {
+        "codec": {
+          "differences": 0,
+          "files": [],
+          "omitted": 0
+        }
+      },
+      "qoi_commit": "ffb2d2cb74a1de60819b21b939f7209aa53e91c1",
+      "rebuilt_service_matches": {
+        "codec": true
+      },
+      "source_offline": true,
+      "source_only_comparison_matched_full_proof": true,
+      "unneeded_executable_offline": true,
+      "unselected_asset_bytes": 0,
+      "verified_config_location": {
+        "component": "engine",
+        "path": "config/build/exact.toml",
+        "selection": "discovered_by_exact_config_blob"
+      }
+    }
+  ]
+}

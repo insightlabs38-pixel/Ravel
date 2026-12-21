@@ -243,6 +243,9 @@ pub(super) struct ProjectRebuildReleaseArchiveArgs {
     docker: bool,
     #[arg(long)]
     artifact_budget: Option<u64>,
+    /// Compare rebuilt output against the exact archived manifest without reading original output bodies.
+    #[arg(long, conflicts_with = "artifact_budget")]
+    source_only: bool,
     #[arg(long)]
     output_budget: Option<u64>,
     #[command(flatten)]
@@ -1323,13 +1326,20 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
         trusted_host: _,
         docker,
         artifact_budget,
+        source_only,
         output_budget,
         source_admission,
         packed_source,
         max_output_differences,
     }) = command
     {
+        use ravel::release_archive::ArchivedOutputCheck;
         let location = component.as_deref().zip(pipeline.as_ref());
+        let archived_outputs = if *source_only {
+            ArchivedOutputCheck::ManifestOnly
+        } else {
+            ArchivedOutputCheck::VerifiedBodies
+        };
         if *plan {
             let report = ravel::release_archive::plan_static_generation_rebuild_profile(
                 archive,
@@ -1341,6 +1351,7 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
                     source_budget: (*source_admission).into(),
                     packed_source: *packed_source,
                 },
+                archived_outputs,
             )?;
             if cli.json {
                 writeln!(
@@ -1357,6 +1368,9 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
                     report.location.path,
                     report.provider
                 )?;
+                if *source_only {
+                    writeln!(out, "Original archived output bodies were not verified.")?;
+                }
                 if !report.execution_supported_on_platform {
                     writeln!(
                         out,
@@ -1385,6 +1399,7 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
                 location,
                 services,
                 docker: *docker,
+                archived_outputs,
                 artifact_budget: *artifact_budget,
                 output_budget: *output_budget,
                 source_budget: (*source_admission).into(),
@@ -1395,6 +1410,9 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
         if cli.json {
             writeln!(out, "{}", json!({"schema":1, "archive_rebuild":report}))?;
         } else {
+            if *source_only {
+                writeln!(out, "Original archived output bodies were not verified.")?;
+            }
             for service in &report.services {
                 writeln!(
                     out,

@@ -74,3 +74,72 @@ fn trusted_host_rebuilds_selected_service_of_a_verified_linux_release_with_nativ
             })
     );
 }
+
+#[test]
+fn source_only_rebuild_compares_exact_output_without_reading_the_original_bodies() {
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/portable-archive-selective");
+    let expected: Value =
+        serde_json::from_slice(&fs::read(fixture.join("receipt.json")).unwrap()).unwrap();
+    let id = expected["id"].as_str().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    for name in ["REPRODUCTION.json", "source.rvp"] {
+        fs::copy(fixture.join("archive").join(name), temp.path().join(name)).unwrap();
+    }
+    let invoke = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .args(["--json", "project", "rebuild-release-archive"])
+            .arg(temp.path())
+            .args(["--service", "page"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let full = invoke(&["--expect", id, "--plan"]);
+    assert!(!full.status.success(), "{full:?}");
+    let plan = invoke(&["--expect", id, "--source-only", "--plan"]);
+    assert!(plan.status.success(), "{plan:?}");
+    let plan: Value = serde_json::from_slice(&plan.stdout).unwrap();
+    assert_eq!(
+        plan["archive_rebuild_plan"]["archived_outputs"],
+        "manifest_only"
+    );
+    let out = invoke(&["--expect", id, "--source-only", "--trusted-host"]);
+    assert!(out.status.success(), "{out:?}");
+    let rebuilt: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let rebuilt = &rebuilt["archive_rebuild"];
+    assert_eq!(rebuilt["matches"], true);
+    assert_eq!(rebuilt["archived_outputs"], "manifest_only");
+    assert_eq!(rebuilt["publication_eligible"], false);
+    assert_eq!(rebuilt["rebuilt"]["full_coverage"], false);
+    assert_eq!(rebuilt["archive"]["id"], id);
+    assert_eq!(
+        rebuilt["services"][0]["expected_artifact"],
+        rebuilt["services"][0]["rebuilt_artifact"]
+    );
+
+    let wrong_id = "01".repeat(32);
+    let wrong = invoke(&["--expect", &wrong_id, "--source-only", "--plan"]);
+    assert!(!wrong.status.success(), "{wrong:?}");
+    assert!(String::from_utf8_lossy(&wrong.stderr).contains("independently expected ID"));
+
+    let limit = (fs::metadata(temp.path().join("source.rvp")).unwrap().len() - 1).to_string();
+    let short = invoke(&[
+        "--expect",
+        id,
+        "--source-only",
+        "--plan",
+        "--source-wire-budget",
+        &limit,
+    ]);
+    assert!(!short.status.success(), "{short:?}");
+    assert!(String::from_utf8_lossy(&short.stderr).contains("wire byte budget"));
+
+    let source = temp.path().join("source.rvp");
+    let mut bytes = fs::read(&source).unwrap();
+    let offset = bytes.len() / 2;
+    bytes[offset] ^= 1;
+    fs::write(&source, bytes).unwrap();
+    let altered = invoke(&["--expect", id, "--source-only", "--plan"]);
+    assert!(!altered.status.success(), "{altered:?}");
+}

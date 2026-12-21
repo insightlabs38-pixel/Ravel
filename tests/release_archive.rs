@@ -2131,6 +2131,7 @@ outputs=["index.html"]
             &archive,
             expected,
             ArchiveRebuild {
+                archived_outputs: Default::default(),
                 location: Some(("site", &config_path)),
                 services,
                 docker: false,

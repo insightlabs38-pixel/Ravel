@@ -128,6 +128,26 @@ TOML
     fi
     "$bin" --json project rebuild-release-archive "$d/archive" --expect "$archive" --plan "${scope[@]}" >"$d/plan.json"
     "$bin" --json project rebuild-release-archive "$d/archive" --expect "$archive" --trusted-host "${scope[@]}" >"$d/proof.json"
+    if [[ "${RAVEL_REBUILD_CHECK_SOURCE_CAPSULE:-0}" == 1 ]]; then
+        capsule="$d/capsule-$arm"
+        mkdir "$capsule"
+        for name in REPRODUCTION.json source.rvp; do ln "$d/archive/$name" "$capsule/$name"; done
+        if "$bin" --json project verify-release-archive "$capsule" --expect "$archive" >/dev/null 2>&1; then exit 1; fi
+        "$bin" --json project rebuild-release-archive "$capsule" --expect "$archive" \
+            --source-only --trusted-host "${scope[@]}" >"$d/source-only-$arm.json"
+        jq -e --slurpfile full "$d/proof.json" '
+            .archive_rebuild as $proof | $full[0].archive_rebuild as $baseline
+            | ($proof.archived_outputs == "manifest_only") and
+              ($proof.matches == $baseline.matches) and
+              ($proof.archive == $baseline.archive) and
+              ($proof.location == $baseline.location) and
+              ($proof.selected_services == $baseline.selected_services) and
+              (def comparable: map(del(.rebuilt_artifact,
+                 .output_comparison.files[]?.after));
+                 ($proof.services | comparable) == ($baseline.services | comparable)) and
+              ($proof.publication_eligible | not)
+        ' "$d/source-only-$arm.json" >/dev/null
+    fi
     python3 - "$d/proof.json" "$arm" "$engine_pin" "$companion_pin" "$d/plan.json" <<'PY'
 import json, os, sys
 from pathlib import Path
@@ -175,6 +195,8 @@ elif arm == "equal":
 print(json.dumps({"arm": arm, "archive": report["archive"]["id"], "engine_commit": sys.argv[3],
                   "qoi_commit": sys.argv[4], "source_offline": True, "fresh_non_authoritative": True,
                   "archived_source_bytes": report["archive"]["source_bytes"],
+                  "source_only_comparison_matched_full_proof": (
+                      os.environ.get("RAVEL_REBUILD_CHECK_SOURCE_CAPSULE") == "1"),
                   "rebuilt_service_matches": services, "verified_config_location": plan["location"],
                   "unneeded_executable_offline": arm == "selective",
                   "captured_source_projection": report.get("source_projection"),

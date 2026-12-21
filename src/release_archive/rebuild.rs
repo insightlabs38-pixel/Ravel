@@ -6,12 +6,23 @@ pub struct ArchiveRebuild<'a> {
     pub location: Option<(&'a str, &'a RepoPath)>,
     pub services: &'a [String],
     pub docker: bool,
+    pub archived_outputs: ArchivedOutputCheck,
     pub artifact_budget: Option<u64>,
     pub output_budget: Option<u64>,
     pub source_budget: ReleaseSourceBudget,
     pub packed_source: bool,
     /// Maximum number of detailed path rows across all services; counts remain exact.
     pub max_output_differences: usize,
+}
+
+/// Choose whether original artifact bytes are needed. Both modes check the
+/// expected archive identity, canonical output manifests and exact source.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArchivedOutputCheck {
+    #[default]
+    VerifiedBodies,
+    ManifestOnly,
 }
 
 #[derive(Debug, Serialize)]
@@ -115,6 +126,7 @@ pub struct ArchiveRebuildPlan {
     pub location: ArchivePipelineLocation,
     pub provider: &'static str,
     pub prerequisites: Vec<ArchiveTaskPrerequisite>,
+    pub archived_outputs: ArchivedOutputCheck,
     /// Provider support on this platform, not an installed-tool check.
     pub execution_supported_on_platform: bool,
     pub selected_services: Vec<String>,
@@ -137,9 +149,10 @@ pub struct ArchiveRebuildReceipt {
     pub archive: ReleaseArchiveReceipt,
     pub location: ArchivePipelineLocation,
     pub rebuilt: RunReceipt,
+    pub archived_outputs: ArchivedOutputCheck,
     pub services: Vec<ArchiveRebuiltService>,
     pub selected_services: Vec<String>,
-    /// The whole archive was verified; only the execution capture was projected.
+    /// The whole source capsule was verified before projecting execution inputs.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_projection: Option<ArchiveSourceProjection>,
     pub matches: bool,
@@ -181,6 +194,7 @@ pub fn rebuild_static_generation_archive(
             packed_source: spec.packed_source,
         },
         Some(spec.docker),
+        spec.archived_outputs,
     )?;
     let ledger = scratch.path().join("ledger");
     fs::create_dir(&ledger)?;
@@ -276,6 +290,7 @@ pub fn rebuild_static_generation_archive(
         archive,
         location,
         rebuilt,
+        archived_outputs: spec.archived_outputs,
         services,
         selected_services: chosen.into_iter().collect(),
         source_projection,
@@ -304,6 +319,7 @@ pub fn plan_static_generation_rebuild(
             source_budget,
             packed_source: false,
         },
+        ArchivedOutputCheck::VerifiedBodies,
     )
 }
 
@@ -313,8 +329,17 @@ pub fn plan_static_generation_rebuild_profile(
     location: Option<(&str, &RepoPath)>,
     services: &[String],
     verification: ReleaseArchiveVerification,
+    archived_outputs: ArchivedOutputCheck,
 ) -> io::Result<ArchiveRebuildPlan> {
-    let checked = checked_build(path, expected, location, services, verification, None)?;
+    let checked = checked_build(
+        path,
+        expected,
+        location,
+        services,
+        verification,
+        None,
+        archived_outputs,
+    )?;
     let task_set = checked.selection.as_ref().map(|impact| {
         impact
             .tasks
@@ -375,6 +400,7 @@ pub fn plan_static_generation_rebuild_profile(
         location: checked.location,
         provider,
         prerequisites,
+        archived_outputs,
         execution_supported_on_platform,
         selected_services: checked.chosen.into_iter().collect(),
         publication_eligible: false,
@@ -445,6 +471,7 @@ fn checked_build(
     services: &[String],
     verification: ReleaseArchiveVerification,
     approved_docker: Option<bool>,
+    archived_outputs: ArchivedOutputCheck,
 ) -> io::Result<CheckedBuild> {
     let ReleaseArchiveVerification {
         artifact_budget,
@@ -454,15 +481,36 @@ fn checked_build(
     platform()?;
     let root = fs::canonicalize(path)?;
     let cap = Dir::open_ambient_dir(&root, ambient_authority())?;
-    let (manifest, archive) = read_archive(&cap, Some(expected), artifact_budget, source_budget)?;
+    let (manifest, archive) = match archived_outputs {
+        ArchivedOutputCheck::VerifiedBodies => {
+            read_archive(&cap, Some(expected), artifact_budget, source_budget)?
+        }
+        ArchivedOutputCheck::ManifestOnly => {
+            if artifact_budget.is_some() {
+                return invalid(
+                    "an artifact byte budget requires verifying archived output bodies",
+                );
+            }
+            // This only permits the bounded metadata declaration to describe a
+            // larger archive; no original artifact body is required or opened.
+            read_archive_manifest_bounded(
+                &cap,
+                Some(expected),
+                Some(u64::MAX),
+                source_budget.wire_limit(),
+            )?
+        }
+    };
     if approved_docker.is_some_and(|docker| manifest.pipeline.uses_oci() != docker) {
         return invalid("the approved provider differs from the archived pipeline");
     }
     let (chosen, selection) = select_archived_services(&manifest, services)?;
-    if manifest.body_bank {
-        bank::verify(&cap, &manifest.artifacts)?;
-    } else {
-        verify_artifacts(&cap, &manifest.artifacts)?;
+    if archived_outputs == ArchivedOutputCheck::VerifiedBodies {
+        if manifest.body_bank {
+            bank::verify(&cap, &manifest.artifacts)?;
+        } else {
+            verify_artifacts(&cap, &manifest.artifacts)?;
+        }
     }
     let scratch = tempfile::Builder::new()
         .prefix(".ravel-archive-rebuild-")
