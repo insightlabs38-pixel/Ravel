@@ -1,0 +1,19 @@
+{
+  "exact_output_file_digest": "1596ad97007e92d955eb20f083ae5c57c0b68335e9fca88e7d5a9e01d1f04120",
+  "exact_selected_paths": 3072,
+  "missing_path_and_short_budget_left_no_destination": true,
+  "no_native_worktree_metadata": true,
+  "path_file_bytes": 139774,
+  "platform": "native Linux x86-64",
+  "reproduce": "python3 scripts/project-workspace-path-manifest-holdout.py RAVEL RAVEL_GIT RAVEL_COMMIT QOI_GIT QOI_COMMIT",
+  "scope": "Verified fresh local Project Workspace projections accept a bounded literal path file. This is not a writable sparse checkout or remote demand paging. Omitted owners are not opened.",
+  "selection": {
+    "paths": 3072,
+    "selection": "aa9450da66e55b6655ef14ebc7ccb71005f6276fa8cc66ab8182bc87374196e5"
+  },
+  "snapshot": "6262166af326ddb7146e19227927f9b125d56f95f11d7471c217e00a18bda8c0",
+  "source_codec_git": "ffb2d2cb74a1de60819b21b939f7209aa53e91c1",
+  "source_engine_git": "4f3229a684bb37d8e3199dda6edb552123de33da720477d13dad545b56852e1c",
+  "unselected_owner_unavailable": true,
+  "validation": "Separate integration controls cover CRLF, duplicates, missing committed paths, byte admission, and metadata-root rejection. Real holdout resolves 3,072 paths from two repositories even with a third owner offline and ignores an uncommitted modification."
+}

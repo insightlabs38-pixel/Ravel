@@ -137,6 +137,12 @@ pub(super) enum WorkspaceCommand {
         components: Vec<String>,
         #[arg(long, requires = "components")]
         include_dependencies: bool,
+        /// Read exact mounted paths, one UTF-8 path per line.
+        #[arg(long, conflicts_with_all = ["paths", "components", "include_dependencies"])]
+        paths_from: Option<PathBuf>,
+        /// Bound path manifest input bytes (default: 1 MiB).
+        #[arg(long, requires = "paths_from")]
+        paths_byte_budget: Option<u64>,
         /// An exact Project mount or path beneath it. Can be repeated.
         #[arg(long = "select", conflicts_with_all = ["components", "include_dependencies"])]
         paths: Vec<ravel::path::RepoPath>,
@@ -452,8 +458,36 @@ pub(super) fn run(
             components,
             include_dependencies,
             paths,
+            paths_from,
+            paths_byte_budget,
         } => {
             let v = p.workspace(name.as_deref())?;
+            if let Some(source) = paths_from {
+                if !paths.is_empty() || !components.is_empty() || *include_dependencies {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "--paths-from excludes --select, --component, and --include-dependencies",
+                    ));
+                }
+                let export = p.materialize_path_manifest(
+                    &SnapshotSelector::Id(v.snapshot),
+                    source,
+                    paths_byte_budget.unwrap_or(1 << 20),
+                    into,
+                )?;
+                return if cli.json {
+                    writeln!(out, "{}", json!({"schema":1,"workspace_export":export}))
+                } else {
+                    let proof = export.manifest_selection.as_ref().ok_or_else(|| {
+                        io::Error::other("verified path manifest lost its selection identity")
+                    })?;
+                    writeln!(
+                        out,
+                        "Exported {} exact Project path selectors from {} (selection {}).",
+                        proof.paths, export.snapshot, proof.selection,
+                    )
+                };
+            }
             if !paths.is_empty() {
                 let export = p.materialize_paths(&SnapshotSelector::Id(v.snapshot), paths, into)?;
                 return if cli.json {

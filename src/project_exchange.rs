@@ -1249,6 +1249,7 @@ pub struct RemoteWorkspaceSelection<'a> {
 pub(crate) enum BankWorkspaceScope<'a> {
     Components(&'a RemoteWorkspaceSelection<'a>),
     Paths(&'a [RepoPath]),
+    PathManifest(&'a [RepoPath]),
 }
 
 pub(crate) struct SelectedBankWorkspace {
@@ -1256,6 +1257,7 @@ pub(crate) struct SelectedBankWorkspace {
     snapshot: ObjectId,
     content: ObjectId,
     selected_paths: Vec<String>,
+    manifest_selection: Option<WorkspaceManifestSelection>,
     components: Vec<BankWorkspaceMount>,
 }
 
@@ -1266,6 +1268,12 @@ struct BankWorkspaceMount {
 }
 
 impl SelectedBankWorkspace {
+    pub(crate) fn owners(&self) -> impl Iterator<Item = (Uuid, Uuid)> + '_ {
+        self.components
+            .iter()
+            .map(|entry| entry.component.owner_identity())
+    }
+
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub(crate) fn exact_file_scopes(
         &self,
@@ -1277,7 +1285,9 @@ impl SelectedBankWorkspace {
 
     #[cfg(feature = "s3")]
     pub(crate) fn can_share_full_outputs(&self) -> bool {
-        self.selected_paths.is_empty() && self.components.len() > 1
+        self.manifest_selection.is_none()
+            && self.selected_paths.is_empty()
+            && self.components.len() > 1
     }
 }
 
@@ -1290,6 +1300,14 @@ pub struct RemoteWorkspaceExport {
     pub components: Vec<RemoteWorkspaceExportComponent>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub selected_paths: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub manifest_selection: Option<WorkspaceManifestSelection>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct WorkspaceManifestSelection {
+    pub paths: usize,
+    pub selection: String,
 }
 
 /// A plain exact Project workspace export, regardless of source transport.
@@ -1322,16 +1340,28 @@ pub(crate) fn select_local_workspace_paths(
     manifest: &crate::project::ManifestVersion,
     paths: &[RepoPath],
 ) -> io::Result<SelectedBankWorkspace> {
+    select_local_workspace(head, manifest, BankWorkspaceScope::Paths(paths))
+}
+
+pub(crate) fn select_local_workspace_manifest(
+    head: &Snapshot,
+    manifest: &crate::project::ManifestVersion,
+    paths: &[RepoPath],
+) -> io::Result<SelectedBankWorkspace> {
+    select_local_workspace(head, manifest, BankWorkspaceScope::PathManifest(paths))
+}
+
+fn select_local_workspace(
+    head: &Snapshot,
+    manifest: &crate::project::ManifestVersion,
+    scope: BankWorkspaceScope<'_>,
+) -> io::Result<SelectedBankWorkspace> {
     if head.manifest != manifest.id || head.project != manifest.manifest.id {
         return Err(invalid(
             "workspace manifest disagrees with its exact Snapshot",
         ));
     }
-    select_snapshot_workspace(
-        head,
-        &manifest.manifest.components,
-        BankWorkspaceScope::Paths(paths),
-    )
+    select_snapshot_workspace(head, &manifest.manifest.components, scope)
 }
 
 fn select_snapshot_workspace(
@@ -1343,13 +1373,34 @@ fn select_snapshot_workspace(
     let snapshot = head.id;
     let pins: BTreeMap<_, _> = head.pins.iter().map(|pin| (pin.component, pin)).collect();
     let mut selected_paths = Vec::new();
+    let mut manifest_selection = None;
     let pending = match scope {
         BankWorkspaceScope::Components(request) => select_workspace_components(rows, request)?
             .into_iter()
             .map(|row| (row, None))
             .collect(),
         BankWorkspaceScope::Paths(paths) => {
-            select_workspace_paths(rows, paths, &mut selected_paths)?
+            select_workspace_paths(rows, paths, 1024, &mut selected_paths)?
+        }
+        BankWorkspaceScope::PathManifest(paths) => {
+            let chosen = select_workspace_paths(
+                rows,
+                paths,
+                crate::materialize::MAX_ENTRIES,
+                &mut selected_paths,
+            )?;
+            let mut hash = blake3::Hasher::new();
+            hash.update(b"RAVEL\0PROJECT-PATH-SELECTION\0v1\0");
+            for path in &selected_paths {
+                hash.update(&(path.len() as u32).to_le_bytes());
+                hash.update(path.as_bytes());
+            }
+            manifest_selection = Some(WorkspaceManifestSelection {
+                paths: selected_paths.len(),
+                selection: hash.finalize().to_hex().to_string(),
+            });
+            selected_paths.clear();
+            chosen
         }
     };
     let mut components = pending
@@ -1385,6 +1436,7 @@ fn select_snapshot_workspace(
         snapshot,
         content: head.content,
         selected_paths,
+        manifest_selection,
         components,
     })
 }
@@ -1454,12 +1506,13 @@ type WorkspacePathPlan<'a> = Vec<(&'a Component, Option<Vec<RepoPath>>)>;
 fn select_workspace_paths<'a>(
     rows: &'a [Component],
     paths: &[RepoPath],
+    limit: usize,
     selected_paths: &mut Vec<String>,
 ) -> io::Result<WorkspacePathPlan<'a>> {
-    if !(1..=1024).contains(&paths.len()) {
+    if !(1..=limit).contains(&paths.len()) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "select 1–1024 exact Project paths",
+            format!("select 1–{limit} exact Project paths"),
         ));
     }
     let exact: BTreeSet<_> = paths.iter().map(RepoPath::as_str).collect();
@@ -1578,13 +1631,16 @@ pub(crate) fn export_banked_workspace(
         project: selected.project,
         snapshot: selected.snapshot.to_string(),
         source_content: selected.content.to_string(),
-        scope: if selected.selected_paths.is_empty() {
+        scope: if selected.manifest_selection.is_some() {
+            "verified_working_path_manifest_export"
+        } else if selected.selected_paths.is_empty() {
             "verified_working_export"
         } else {
             "verified_working_path_export"
         },
         components: exported,
         selected_paths: selected.selected_paths,
+        manifest_selection: selected.manifest_selection,
     })
 }
 
@@ -1603,6 +1659,18 @@ pub(crate) fn export_banked_component(
     paths: Option<&[crate::path::RepoPath]>,
     into: &Path,
     readable_tree: bool,
+    metadata: impl FnMut(ObjectId, Kind) -> io::Result<crate::format::MetadataObject>,
+    blob: impl FnMut(ObjectId, &mut File) -> io::Result<()>,
+) -> io::Result<ComponentPathExport> {
+    export_banked_component_profile(selected, paths, into, readable_tree, false, metadata, blob)
+}
+
+pub(crate) fn export_banked_component_profile(
+    selected: SelectedComponent,
+    paths: Option<&[RepoPath]>,
+    into: &Path,
+    readable_tree: bool,
+    path_manifest: bool,
     mut metadata: impl FnMut(ObjectId, Kind) -> io::Result<crate::format::MetadataObject>,
     blob: impl FnMut(ObjectId, &mut File) -> io::Result<()>,
 ) -> io::Result<ComponentPathExport> {
@@ -1622,6 +1690,15 @@ pub(crate) fn export_banked_component(
                 ));
             }
             if let Some(paths) = paths {
+                if path_manifest {
+                    return crate::materialize::private_path_manifest_plan(
+                        selected.commit,
+                        selected.tree,
+                        paths,
+                        |id| metadata(id, Kind::Tree),
+                    )?
+                    .materialize(stage, blob);
+                }
                 crate::materialize::materialize_private_paths(
                     selected.commit,
                     selected.tree,

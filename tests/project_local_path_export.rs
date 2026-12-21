@@ -215,6 +215,67 @@ fn local_exact_project_paths_skip_omitted_owners_and_never_publish_partial_resul
     );
     assert!(!whole.join("shared").exists());
 
+    let manifest = root.join("selection.txt");
+    let exported = root.join("selection-export");
+    let files = [
+        "shared/library/data/selected",
+        "modules/product/app/data/selected",
+    ];
+    fs::write(&manifest, files.join("\r\n")).unwrap();
+    let selection_args = |destination: &Path| {
+        vec![
+            "project".to_owned(),
+            "workspace".into(),
+            "materialize".into(),
+            "exact".into(),
+            "--paths-from".into(),
+            manifest.to_str().unwrap().into(),
+            "--into".into(),
+            destination.to_str().unwrap().into(),
+        ]
+    };
+    let invoke = |words: Vec<String>, ok| {
+        command(
+            &project_root,
+            &words.iter().map(String::as_str).collect::<Vec<_>>(),
+            ok,
+        )
+    };
+    let reported = invoke(selection_args(&exported), true)["workspace_export"].clone();
+    assert_eq!(reported["snapshot"], original.id.to_string());
+    assert_eq!(reported["scope"], "verified_working_path_manifest_export");
+    assert_eq!(reported["manifest_selection"]["paths"], 2);
+    assert!(reported.get("selected_paths").is_none());
+    for name in files {
+        assert_eq!(
+            fs::read(exported.join(name)).unwrap(),
+            fs::read(output.join(name)).unwrap()
+        );
+    }
+    assert!(!exported.join("media").exists());
+
+    let protected = project_root.join(".ravel-project/incorrect-output");
+    invoke(selection_args(&protected), false);
+    assert!(!protected.exists());
+    let protected = root.join("app/.ravel/incorrect-output");
+    invoke(selection_args(&protected), false);
+    assert!(!protected.exists());
+    let missing = root.join("manifest-refused");
+    let mut budget = selection_args(&missing);
+    budget.extend(["--paths-byte-budget".to_owned(), "1".to_owned()]);
+    invoke(budget, false);
+    assert!(!missing.exists());
+    fs::write(&manifest, [files[0], files[0]].join("\n")).unwrap();
+    invoke(selection_args(&missing), false);
+    assert!(!missing.exists());
+    fs::write(
+        &manifest,
+        [files[0], "modules/product/app/missing"].join("\n"),
+    )
+    .unwrap();
+    invoke(selection_args(&missing), false);
+    assert!(!missing.exists());
+
     let blob = ravel::object::blob_id(b"pinned library").to_string();
     let physical = root
         .join("lib/.ravel/pool/objects")

@@ -432,22 +432,95 @@ impl Project {
         paths: &[crate::path::RepoPath],
         into: &Path,
     ) -> io::Result<crate::project_exchange::WorkspaceExport> {
+        self.materialize_paths_with_policy(source, paths, into, false)
+    }
+
+    /// Export an exact bulk list of mounted paths, without using argv
+    /// size or opening an owner outside the manifest's selected mounts.
+    pub fn materialize_path_manifest(
+        &self,
+        source: &SnapshotSelector,
+        manifest: &Path,
+        path_byte_budget: u64,
+        into: &Path,
+    ) -> io::Result<crate::project_exchange::WorkspaceExport> {
+        let mut input = crate::io::open_regular_nofollow(manifest)?;
+        let before = input.metadata()?;
+        if before.len() > path_byte_budget {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "path manifest exceeds --paths-byte-budget",
+            ));
+        }
+        let paths = crate::path::read_literal_path_manifest(
+            std::io::BufReader::new(&mut input),
+            path_byte_budget,
+        )?;
+        let after = input.metadata()?;
+        if (before.len(), before.modified()?) != (after.len(), after.modified()?) {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "path manifest changed while it was read",
+            ));
+        }
+        self.materialize_paths_with_policy(source, &paths, into, true)
+    }
+
+    fn materialize_paths_with_policy(
+        &self,
+        source: &SnapshotSelector,
+        paths: &[crate::path::RepoPath],
+        into: &Path,
+        path_manifest: bool,
+    ) -> io::Result<crate::project_exchange::WorkspaceExport> {
         use crate::project_exchange::{
-            export_banked_component, export_banked_workspace, select_local_workspace_paths,
+            export_banked_component_profile, export_banked_workspace,
+            select_local_workspace_manifest, select_local_workspace_paths,
         };
 
+        let destination_parent = into
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .canonicalize()?;
+        if destination_parent.starts_with(self.info().root.join(crate::project::METADATA)) {
+            return Err(invalid(
+                "workspace export cannot write into Project metadata",
+            ));
+        }
         let snapshot = self.resolve_snapshot(source)?;
         let manifest = self.snapshot_manifest(snapshot.manifest)?;
-        let selected = select_local_workspace_paths(&snapshot, &manifest, paths)?;
+        let selected = if path_manifest {
+            select_local_workspace_manifest(&snapshot, &manifest, paths)?
+        } else {
+            select_local_workspace_paths(&snapshot, &manifest, paths)?
+        };
         let local = bindings(&self.connection()?)?;
+        let owners = selected
+            .owners()
+            .map(|(id, repository)| {
+                let repo = bound_repository(&local, id, repository)?;
+                if destination_parent.starts_with(repo.info().root.join(".ravel"))
+                    || destination_parent.starts_with(repo.pool().root())
+                {
+                    return Err(invalid(
+                        "workspace export cannot write into selected owner metadata",
+                    ));
+                }
+                Ok((id, repo))
+            })
+            .collect::<io::Result<BTreeMap<_, _>>>()?;
         export_banked_workspace(selected, into, |component, paths, stage| {
-            let (id, repository) = component.owner_identity();
-            let repo = bound_repository(&local, id, repository)?;
-            export_banked_component(
+            let (id, _) = component.owner_identity();
+            let repo = owners
+                .get(&id)
+                .ok_or_else(|| invalid("workspace export lost a verified owner"))?;
+            export_banked_component_profile(
                 component,
                 paths,
                 stage,
                 false,
+                path_manifest,
                 |id, kind| repo.pool().get_metadata(id, kind),
                 |id, out| repo.pool().copy_blob(id, out),
             )

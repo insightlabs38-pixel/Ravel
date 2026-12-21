@@ -117,45 +117,8 @@ impl PathScope {
         Ok(Self::normalize(picks.to_vec()))
     }
 
-    pub(crate) fn from_manifest(mut reader: impl BufRead, limit: u64) -> io::Result<Self> {
-        let mut paths = Vec::new();
-        let mut charged = 0u64;
-        let mut line = Vec::with_capacity(256);
-        loop {
-            line.clear();
-            // At most 4096 path bytes plus CRLF. A full buffer without
-            // newline is overlong regardless of later input.
-            let n = (&mut reader).take(4098).read_until(b'\n', &mut line)?;
-            if n == 0 {
-                break;
-            }
-            charged = charged
-                .checked_add(n as u64)
-                .filter(|&v| v <= limit)
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "path manifest exceeds --paths-byte-budget",
-                    )
-                })?;
-            let bytes = line
-                .strip_suffix(b"\n")
-                .map_or(&line[..], |line| line.strip_suffix(b"\r").unwrap_or(line));
-            let path = std::str::from_utf8(bytes)
-                .map_err(|_| {
-                    io::Error::new(io::ErrorKind::InvalidData, "path manifest must be UTF-8")
-                })?
-                .parse()
-                .map_err(io::Error::other)?;
-            paths.push(path);
-        }
-        if paths.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "path manifest is empty",
-            ));
-        }
-        Ok(Self::normalize(paths))
+    pub(crate) fn from_manifest(reader: impl BufRead, limit: u64) -> io::Result<Self> {
+        Ok(Self::normalize(read_literal_path_manifest(reader, limit)?))
     }
 
     fn normalize(mut sorted: Vec<RepoPath>) -> Self {
@@ -194,6 +157,50 @@ impl PathScope {
             .next()
             .is_some_and(|pick| pick.as_str().starts_with(&prefix))
     }
+}
+
+/// Parse without deduplicating or coalescing paths. Exact export must
+/// validate each explicitly requested entry, including paths below a pick.
+pub(crate) fn read_literal_path_manifest(
+    mut reader: impl BufRead,
+    limit: u64,
+) -> io::Result<Vec<RepoPath>> {
+    let mut paths = Vec::new();
+    let mut charged = 0u64;
+    let mut line = Vec::with_capacity(256);
+    loop {
+        line.clear();
+        // At most 4096 path bytes plus CRLF. A full buffer without
+        // newline is overlong regardless of later input.
+        let n = (&mut reader).take(4098).read_until(b'\n', &mut line)?;
+        if n == 0 {
+            break;
+        }
+        charged = charged
+            .checked_add(n as u64)
+            .filter(|&v| v <= limit)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "path manifest exceeds --paths-byte-budget",
+                )
+            })?;
+        let bytes = line
+            .strip_suffix(b"\n")
+            .map_or(&line[..], |line| line.strip_suffix(b"\r").unwrap_or(line));
+        let path = std::str::from_utf8(bytes)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "path manifest must be UTF-8"))?
+            .parse()
+            .map_err(io::Error::other)?;
+        paths.push(path);
+    }
+    if paths.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path manifest is empty",
+        ));
+    }
+    Ok(paths)
 }
 
 /// Conservative portable comparison used before physical publication. The

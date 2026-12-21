@@ -44,7 +44,7 @@ pub(crate) use lfs::{LfsPlan, open_lfs_store};
 
 pub(crate) const MAX_LINK_TARGET: u64 = 4096;
 const MARKER: &str = ".ravel";
-const MAX_ENTRIES: usize = 1_000_000;
+pub(crate) const MAX_ENTRIES: usize = 1_000_000;
 const PATH_BUDGET: usize = 64 << 20;
 
 #[derive(Debug, Serialize)]
@@ -597,6 +597,22 @@ pub(crate) fn private_path_plan(
     })
 }
 
+/// The caller admitted a bounded path manifest instead of literal argv.
+pub(crate) fn private_path_manifest_plan(
+    commit: ObjectId,
+    tree: ObjectId,
+    paths: &[RepoPath],
+    tree_reader: impl FnMut(ObjectId) -> io::Result<MetadataObject>,
+) -> io::Result<PrivatePathPlan> {
+    let picks = selected_paths_with_limit(paths, MAX_ENTRIES)?;
+    let manifest = Manifest::collect_from(tree, Some(&picks), tree_reader)?;
+    Ok(PrivatePathPlan {
+        commit,
+        manifest,
+        root: MaterializeRoot::Private,
+    })
+}
+
 impl PrivatePathPlan {
     pub(crate) fn blobs(&self) -> impl Iterator<Item = ObjectId> + '_ {
         self.manifest
@@ -853,9 +869,14 @@ fn verify_exact_export_names(
 }
 
 fn selected_paths(paths: &[RepoPath]) -> io::Result<BTreeSet<String>> {
-    if !(1..=1024).contains(&paths.len()) {
-        return Err(invalid(
-            "sparse materialization requires 1–1024 selected paths",
+    selected_paths_with_limit(paths, 1024)
+}
+
+fn selected_paths_with_limit(paths: &[RepoPath], limit: usize) -> io::Result<BTreeSet<String>> {
+    if !(1..=limit).contains(&paths.len()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("sparse materialization requires 1–{limit} selected paths"),
         ));
     }
     let selected: BTreeSet<_> = paths.iter().map(|path| path.as_str().to_owned()).collect();
