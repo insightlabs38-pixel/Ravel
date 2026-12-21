@@ -30,7 +30,11 @@ use std::{
 use uuid::Uuid;
 
 mod bank;
+mod comparison;
 pub use bank::{OutputProof, export_outputs};
+#[cfg(feature = "s3")]
+pub(crate) use comparison::compare_wire_release_archives;
+pub use comparison::{ReleaseArchiveComparison, compare_release_archives};
 mod preview;
 #[cfg(any(unix, all(windows, feature = "windows-host")))]
 mod rebuild;
@@ -132,6 +136,15 @@ pub struct ReleaseArchiveReceipt {
 
 impl Archive {
     fn validate(&self, artifact_budget: Option<u64>, max_source_wire: u64) -> io::Result<u64> {
+        self.validate_inventory(artifact_budget, max_source_wire, true)
+    }
+
+    fn validate_inventory(
+        &self,
+        artifact_budget: Option<u64>,
+        max_source_wire: u64,
+        check_receiver_modes: bool,
+    ) -> io::Result<u64> {
         if !(1..=max_source_wire).contains(&self.source_bytes) {
             return invalid("release source archive exceeds its wire byte budget or is empty");
         }
@@ -210,8 +223,12 @@ impl Archive {
         {
             return invalid("release archive artifact membership does not match its release");
         }
-        let actual =
-            validate_static_inventory(&self.evidence, &self.artifacts, budget, self.body_bank)?;
+        let actual = validate_static_inventory(
+            &self.evidence,
+            &self.artifacts,
+            budget,
+            self.body_bank || !check_receiver_modes,
+        )?;
         if self
             .logical_artifact_bytes
             .is_some_and(|declared| declared != actual)
@@ -252,12 +269,12 @@ fn validate_static_inventory(
     evidence: &ReleaseEvidence,
     artifacts: &[Artifact],
     budget: u64,
-    body_bank: bool,
+    portable_modes: bool,
 ) -> io::Result<u64> {
     let mut manifests = BTreeMap::new();
     for artifact in artifacts {
         artifact.validate_manifest_content()?;
-        if !body_bank {
+        if !portable_modes {
             crate::artifacts::require_output_modes(artifact)?;
         }
         manifests.insert(artifact.id.as_str(), artifact);
@@ -704,10 +721,20 @@ fn read_archive_manifest_admitted(
     artifact_budget: Option<u64>,
     max_source_wire: u64,
 ) -> io::Result<(Archive, ReleaseArchiveReceipt, u64)> {
+    read_archive_manifest_with(cap, expected, |manifest| {
+        manifest.validate(artifact_budget, max_source_wire)
+    })
+}
+
+fn read_archive_manifest_with(
+    cap: &Dir,
+    expected: Option<ObjectId>,
+    validate: impl FnOnce(&Archive) -> io::Result<u64>,
+) -> io::Result<(Archive, ReleaseArchiveReceipt, u64)> {
     let raw = read_bounded(ordinary_file(cap, MANIFEST)?, MAX_MANIFEST)?;
     let manifest: Archive = serde_json::from_slice(&raw).map_err(io::Error::other)?;
     require_canonical_json(&manifest, &raw, "release archive manifest is not canonical")?;
-    let artifact_bytes = manifest.validate(artifact_budget, max_source_wire)?;
+    let artifact_bytes = validate(&manifest)?;
     let receipt = manifest.receipt(&raw);
     if expected.is_some_and(|id| id.to_string() != receipt.id) {
         return invalid("release archive does not match the independently expected ID");
@@ -1198,6 +1225,17 @@ fn read_wire_archive(
     artifact_budget: Option<u64>,
     max_source_wire: u64,
 ) -> io::Result<(Archive, ReleaseArchiveReceipt, u64)> {
+    read_wire_archive_with(manifest, expected, |decoded| {
+        decoded.validate(artifact_budget, max_source_wire)
+    })
+}
+
+#[cfg(feature = "s3")]
+fn read_wire_archive_with(
+    manifest: &str,
+    expected: ObjectId,
+    validate: impl FnOnce(&Archive) -> io::Result<u64>,
+) -> io::Result<(Archive, ReleaseArchiveReceipt, u64)> {
     if manifest.len() as u64 > MAX_MANIFEST {
         return invalid("release wire manifest exceeds its bound");
     }
@@ -1207,7 +1245,7 @@ fn read_wire_archive(
         manifest.as_bytes(),
         "release wire manifest is not canonical",
     )?;
-    let logical = decoded.validate(artifact_budget, max_source_wire)?;
+    let logical = validate(&decoded)?;
     let receipt = decoded.receipt(manifest.as_bytes());
     if receipt.id != expected.to_string() {
         return invalid("release wire manifest differs from the exact requested ID");

@@ -1146,6 +1146,14 @@ enum S3Command {
         #[arg(long)]
         transfer_byte_budget: Option<u64>,
     },
+    /// Compare two pinned release descriptors without downloading any body parts.
+    ReleaseCompare {
+        before: ObjectId,
+        after: ObjectId,
+        /// Also compare exact output paths, modes, and Blob identities for this service.
+        #[arg(long)]
+        service: Option<String>,
+    },
     /// Recover a verified static release archive into a new directory.
     ReleaseFetch(S3ReleaseFetchArgs),
     /// Restore only the native Project source of an exact release, without fetching outputs.
@@ -1673,6 +1681,15 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
         }
         S3Command::ReleaseInspect { id, .. } => {
             json!({"schema":1,"release_admission":remote.inspect_static_release(*id)?})
+        }
+        S3Command::ReleaseCompare {
+            before,
+            after,
+            service,
+        } => {
+            let (report, metadata_bytes) =
+                remote.compare_static_releases(*before, *after, service.as_deref())?;
+            json!({"schema":1,"archive_comparison":report,"descriptor_bytes":metadata_bytes,"payload_bytes":0})
         }
         S3Command::ReleaseFetch(S3ReleaseFetchArgs {
             id,

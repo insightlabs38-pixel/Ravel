@@ -620,6 +620,52 @@ fn archive_fixture(use_s3: bool, wide: bool, body_bank: bool) {
         .is_err()
     );
     assert_eq!(fs::read_dir(&inspection).unwrap().count(), 1);
+    if !use_s3 && !wide {
+        let newer_archive = d.path().join("newer-release-archive");
+        let newer = project
+            .export_static_generation("site", latest.id, &newer_archive)
+            .unwrap();
+        let newer_manifest = d.path().join("only-newer-release-manifest");
+        fs::create_dir(&newer_manifest).unwrap();
+        fs::copy(
+            newer_archive.join("REPRODUCTION.json"),
+            newer_manifest.join("REPRODUCTION.json"),
+        )
+        .unwrap();
+        let compare = |expect: &str, service: &str| {
+            call(d.path())
+                .args(["project", "compare-release-archives"])
+                .arg(&inspection)
+                .arg(&newer_manifest)
+                .args([
+                    "--expect-before",
+                    expected_id,
+                    "--expect-after",
+                    expect,
+                    "--service",
+                    service,
+                ])
+                .output()
+                .unwrap()
+        };
+        let result = compare(&newer.id, "main");
+        assert!(result.status.success(), "{result:?}");
+        let result: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        let report = &result["archive_comparison"];
+        assert_eq!(report["before"]["snapshot"], initial.to_string());
+        assert_eq!(report["after"]["snapshot"], tip.to_string());
+        assert_eq!(report["source_content_changed"], true);
+        assert_eq!(report["pipeline_changed"], false);
+        assert_eq!(report["source_verified"], false);
+        assert_eq!(report["artifact_bodies_verified"], false);
+        let files = report["service_output"]["changes"].as_array().unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0]["path"], "index.html");
+        assert_eq!(files[0]["changed"], serde_json::json!(["content"]));
+        assert!(!compare(expected_id, "main").status.success());
+        assert!(!compare(&newer.id, "absent").status.success());
+        assert_eq!(fs::read_dir(&newer_manifest).unwrap().count(), 1);
+    }
     if !wide {
         fs::hard_link(archive.join("source.rvp"), inspection.join("source.rvp")).unwrap();
         let only_source = d.path().join("only-source-restored");

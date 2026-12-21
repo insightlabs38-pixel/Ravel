@@ -600,6 +600,18 @@ pub(super) enum ProjectCommand {
         #[arg(long)]
         expect: Option<ObjectId>,
     },
+    /// Compare independently pinned offline release manifests without reading source or outputs.
+    CompareReleaseArchives {
+        before: PathBuf,
+        after: PathBuf,
+        #[arg(long)]
+        expect_before: ObjectId,
+        #[arg(long)]
+        expect_after: ObjectId,
+        /// Also compare exact output paths, modes, and Blob identities for this service.
+        #[arg(long)]
+        service: Option<String>,
+    },
     /// Recover pinned native source without requiring or verifying archived outputs.
     RestoreReleaseSource(RestoreReleaseSourceArgs),
     /// Verify a static release archive offline and optionally restore only its native source.
@@ -1248,6 +1260,59 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
             writeln!(out, "Primary Snapshot: {}.", proof.snapshot)
         };
     }
+    if let ProjectCommand::CompareReleaseArchives {
+        before,
+        after,
+        expect_before,
+        expect_after,
+        service,
+    } = command
+    {
+        let report = ravel::release_archive::compare_release_archives(
+            before,
+            *expect_before,
+            after,
+            *expect_after,
+            service.as_deref(),
+        )?;
+        if cli.json {
+            return writeln!(out, "{}", json!({"schema":1,"archive_comparison":report}));
+        }
+        writeln!(
+            out,
+            "Release {} -> {} (pinned manifests only).",
+            report.before.release, report.after.release,
+        )?;
+        for row in report.services {
+            if row.status != "unchanged" || !row.affected_by.is_empty() {
+                writeln!(
+                    out,
+                    "  {}: {}; changed: {}; affected by: {}",
+                    row.name,
+                    row.status,
+                    row.changed.join(", "),
+                    row.affected_by.join(", "),
+                )?;
+            }
+        }
+        if let Some(output) = report.service_output {
+            writeln!(
+                out,
+                "{}: {} changed output paths",
+                output.service,
+                output.changes.len()
+            )?;
+            for row in output.changes {
+                writeln!(
+                    out,
+                    "  {}: {}",
+                    row.path.escape_debug(),
+                    row.changed.join(", ")
+                )?;
+            }
+        }
+        return writeln!(out, "No source or output body was read or verified.");
+    }
     if let ProjectCommand::InspectReleaseArchive { archive, expect } = command {
         let report = ravel::release_archive::inspect_release_archive_admission(archive, *expect)?;
         if cli.json {
@@ -1876,6 +1941,7 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
         | ProjectCommand::Archive(ArchiveCommand::VerifyBundle { .. })
         | ProjectCommand::VerifyReleaseArchive(VerifyReleaseArchiveArgs { .. })
         | ProjectCommand::InspectReleaseArchive { .. }
+        | ProjectCommand::CompareReleaseArchives { .. }
         | ProjectCommand::InspectBundle { .. }
         | ProjectCommand::CheckBundle(CheckBundleArgs { .. })
         | ProjectCommand::RecoverBundlePaths(_)

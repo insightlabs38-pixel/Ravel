@@ -1,0 +1,275 @@
+{
+  "experiment": "compare two pinned sealed releases without payload access",
+  "local": {
+    "both_archive_identities_independently_pinned": true,
+    "capsule_bytes_omitted": 13715926,
+    "codec_git": "ffb2d2cb74a1de60819b21b939f7209aa53e91c1",
+    "engine_git": "4f3229a684bb37d8e3199dda6edb552123de33da720477d13dad545b56852e1c",
+    "report": {
+      "after": {
+        "archive": "9068008a6b8204371bbf7eb5280f3c356b0541ff88133e183809405856ff9f68",
+        "content": "8c42ba32ccaebcabf1bc309a3ba5c03e000a54ca17234ce0d5f8173343959479",
+        "generation": "41ea6fe5-fbfe-4c63-9023-2a766c80580d",
+        "release": "6469dcc252788a191f7dda6f4a9dc1979c7151912074a96c6283eda5a7777baf",
+        "run": "948934f0-c649-47f6-b12b-ae325685c26e",
+        "snapshot": "02a96c93874f97c6177d02e9bd24eb0e98e67631b7e98f99ea2f39cec1b3a83a"
+      },
+      "artifact_bodies_verified": false,
+      "before": {
+        "archive": "3f785c8a85df8d8ae6f70804732d0ac3673a560ce6eb8d1d77e3f90c0f0b5d90",
+        "content": "06fc508a9c7bd6eb35a5bb99b02891570cc01405bfc4a0e3f18e36e6457484fa",
+        "generation": "4a859447-af94-426e-95d2-f9534833b388",
+        "release": "f4df4a6011d7b3bb43280d84e1f2a99900e551dc295066b47cba4ce0837594a1",
+        "run": "5b4fb190-81ca-48ee-a2ac-1581cde3f712",
+        "snapshot": "50f421b261066c6d3c885a980e6c4223014dd696f74348d8be5e3839574a36f8"
+      },
+      "pipeline_changed": true,
+      "pipeline_config_changed": true,
+      "project": "e073f901-2741-4bd6-90dc-35bda3582062",
+      "service_output": {
+        "changes": [
+          {
+            "after": {
+              "blob": "6f3e7bcd6d84523971e600ec1d361aa4bdf4c8d9b74754d390804b570cc03334",
+              "bytes": 18326,
+              "mode": 1,
+              "path": "added.h"
+            },
+            "before": null,
+            "changed": [
+              "added"
+            ],
+            "path": "added.h"
+          },
+          {
+            "after": {
+              "blob": "6f3e7bcd6d84523971e600ec1d361aa4bdf4c8d9b74754d390804b570cc03334",
+              "bytes": 18326,
+              "mode": 2,
+              "path": "header.h"
+            },
+            "before": {
+              "blob": "6f3e7bcd6d84523971e600ec1d361aa4bdf4c8d9b74754d390804b570cc03334",
+              "bytes": 18326,
+              "mode": 1,
+              "path": "header.h"
+            },
+            "changed": [
+              "mode"
+            ],
+            "path": "header.h"
+          },
+          {
+            "after": {
+              "blob": "d335c9c4d2ec204bcaa638860f11f0a2d7df748955ff915c978f522efbddf859",
+              "bytes": 9064,
+              "mode": 1,
+              "path": "index.html"
+            },
+            "before": {
+              "blob": "1861ecea59e4291b4f2eda6d781d88dd520968da3f4e419fb57dd9c6e1604d82",
+              "bytes": 9042,
+              "mode": 1,
+              "path": "index.html"
+            },
+            "changed": [
+              "content",
+              "size"
+            ],
+            "path": "index.html"
+          },
+          {
+            "after": null,
+            "before": {
+              "blob": "6f3e7bcd6d84523971e600ec1d361aa4bdf4c8d9b74754d390804b570cc03334",
+              "bytes": 18326,
+              "mode": 1,
+              "path": "removed.h"
+            },
+            "changed": [
+              "removed"
+            ],
+            "path": "removed.h"
+          }
+        ],
+        "service": "site"
+      },
+      "services": [
+        {
+          "affected_after": [
+            "site"
+          ],
+          "affected_before": [
+            "site"
+          ],
+          "affected_by": [
+            "site"
+          ],
+          "after_artifact": "3e2df7736c5856095f018b63e832a45ffbf00c6d9c222a63cfce4e9ae574ac95",
+          "before_artifact": "3e2df7736c5856095f018b63e832a45ffbf00c6d9c222a63cfce4e9ae574ac95",
+          "changed": [],
+          "name": "reference",
+          "status": "unchanged"
+        },
+        {
+          "affected_after": [],
+          "affected_before": [],
+          "affected_by": [],
+          "after_artifact": "5ae6aea382c24df986c227735b7d40fc05fa630d8f862e205e4af2318026a4e6",
+          "before_artifact": "a19e8e40f3ff51d4c3d28bbe88672cf69d784a44b93031947973d2a3f6d9da96",
+          "changed": [
+            "artifact"
+          ],
+          "name": "site",
+          "status": "changed"
+        }
+      ],
+      "source_content_changed": true,
+      "source_verified": false
+    },
+    "rustfs_metadata_only": null,
+    "sender_and_output_or_source_bodies_unavailable": true
+  },
+  "notes": "The separate releases came from Ravel and QOI. A metadata-only loopback gate forwarded only the provider marker and two independently pinned release descriptors. This comparison verified neither artifact bodies nor source capsules and did not activate a rollout.",
+  "platform": "native Linux x86-64; RustFS 1.1.0 loopback",
+  "prior_art": "Git diff-tree distinguishes stored content changes from file mode changes: https://git-scm.com/docs/git-diff-tree",
+  "remote": {
+    "both_archive_identities_independently_pinned": true,
+    "capsule_bytes_omitted": 13902178,
+    "codec_git": "ffb2d2cb74a1de60819b21b939f7209aa53e91c1",
+    "engine_git": "4f3229a684bb37d8e3199dda6edb552123de33da720477d13dad545b56852e1c",
+    "report": {
+      "after": {
+        "archive": "06ddce80b7a1a6e6892935fa60d8dab08ff4fc571a2662ec6647bf4486a94a22",
+        "content": "8c42ba32ccaebcabf1bc309a3ba5c03e000a54ca17234ce0d5f8173343959479",
+        "generation": "e846e943-1f65-404b-a754-8732222358e0",
+        "release": "0fe7478483839c0d35e08b89b32b9e19f67fe4db8d0fca3ba5cff39eedca5aa7",
+        "run": "f65cbe18-b2d3-4027-99e3-85924f6f123f",
+        "snapshot": "36f3e6d387deed10e9ddb08db4f3752ba3b44d6e2c19b4f2bbce330ab51aefc8"
+      },
+      "artifact_bodies_verified": false,
+      "before": {
+        "archive": "3efe9b1c7e7a7d4df65f7233bc08747d9f4255667967a92903334bfe25420a96",
+        "content": "06fc508a9c7bd6eb35a5bb99b02891570cc01405bfc4a0e3f18e36e6457484fa",
+        "generation": "b9a40acb-0983-4778-b449-dcf7fb61fb34",
+        "release": "21743a4a39c57d8e711e109f3b64ab1eb44f808ef8524264b18faafc7e008a0b",
+        "run": "0801bc42-7061-45b5-a702-c76d9050cdb5",
+        "snapshot": "8f513fb155f93eb089b9b77781ac8d5efbb00cff5dbed0765608243c61e33967"
+      },
+      "pipeline_changed": true,
+      "pipeline_config_changed": true,
+      "project": "853b9f00-961b-44da-a2fc-d0f254ce2b28",
+      "service_output": {
+        "changes": [
+          {
+            "after": {
+              "blob": "6f3e7bcd6d84523971e600ec1d361aa4bdf4c8d9b74754d390804b570cc03334",
+              "bytes": 18326,
+              "mode": 1,
+              "path": "added.h"
+            },
+            "before": null,
+            "changed": [
+              "added"
+            ],
+            "path": "added.h"
+          },
+          {
+            "after": {
+              "blob": "6f3e7bcd6d84523971e600ec1d361aa4bdf4c8d9b74754d390804b570cc03334",
+              "bytes": 18326,
+              "mode": 2,
+              "path": "header.h"
+            },
+            "before": {
+              "blob": "6f3e7bcd6d84523971e600ec1d361aa4bdf4c8d9b74754d390804b570cc03334",
+              "bytes": 18326,
+              "mode": 1,
+              "path": "header.h"
+            },
+            "changed": [
+              "mode"
+            ],
+            "path": "header.h"
+          },
+          {
+            "after": {
+              "blob": "d335c9c4d2ec204bcaa638860f11f0a2d7df748955ff915c978f522efbddf859",
+              "bytes": 9064,
+              "mode": 1,
+              "path": "index.html"
+            },
+            "before": {
+              "blob": "1861ecea59e4291b4f2eda6d781d88dd520968da3f4e419fb57dd9c6e1604d82",
+              "bytes": 9042,
+              "mode": 1,
+              "path": "index.html"
+            },
+            "changed": [
+              "content",
+              "size"
+            ],
+            "path": "index.html"
+          },
+          {
+            "after": null,
+            "before": {
+              "blob": "6f3e7bcd6d84523971e600ec1d361aa4bdf4c8d9b74754d390804b570cc03334",
+              "bytes": 18326,
+              "mode": 1,
+              "path": "removed.h"
+            },
+            "changed": [
+              "removed"
+            ],
+            "path": "removed.h"
+          }
+        ],
+        "service": "site"
+      },
+      "services": [
+        {
+          "affected_after": [
+            "site"
+          ],
+          "affected_before": [
+            "site"
+          ],
+          "affected_by": [
+            "site"
+          ],
+          "after_artifact": "3e2df7736c5856095f018b63e832a45ffbf00c6d9c222a63cfce4e9ae574ac95",
+          "before_artifact": "3e2df7736c5856095f018b63e832a45ffbf00c6d9c222a63cfce4e9ae574ac95",
+          "changed": [],
+          "name": "reference",
+          "status": "unchanged"
+        },
+        {
+          "affected_after": [],
+          "affected_before": [],
+          "affected_by": [],
+          "after_artifact": "5ae6aea382c24df986c227735b7d40fc05fa630d8f862e205e4af2318026a4e6",
+          "before_artifact": "a19e8e40f3ff51d4c3d28bbe88672cf69d784a44b93031947973d2a3f6d9da96",
+          "changed": [
+            "artifact"
+          ],
+          "name": "site",
+          "status": "changed"
+        }
+      ],
+      "source_content_changed": true,
+      "source_verified": false
+    },
+    "rustfs_metadata_only": {
+      "descriptor_bytes": [
+        3195,
+        2918
+      ],
+      "metadata_get_requests": 3,
+      "payload_bytes": 0,
+      "release_descriptor_get_requests": 2
+    },
+    "sender_and_output_or_source_bodies_unavailable": true
+  },
+  "reproduce": "python3 scripts/offline-release-archive-compare-holdout.py RAVEL RAVEL_GIT RAVEL_COMMIT QOI_GIT QOI_COMMIT [--rustfs]"
+}

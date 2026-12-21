@@ -189,7 +189,7 @@ fn compare_components(
         .collect()
 }
 
-fn compare_plans(before: &ReleasePlan, after: &ReleasePlan) -> ReleaseComparison {
+pub(crate) fn compare_plans(before: &ReleasePlan, after: &ReleasePlan) -> ReleaseComparison {
     let old: BTreeMap<_, _> = before
         .evidence
         .services
@@ -543,7 +543,6 @@ impl Project {
 }
 
 impl ReleaseEvidence {
-    #[cfg(feature = "signing")]
     pub(crate) fn reconstruct_spec(&self) -> io::Result<ReleaseSpec> {
         if self.schema != 1 || !(1..=64).contains(&self.services.len()) {
             return invalid("invalid retained release specification");
@@ -567,6 +566,21 @@ impl ReleaseEvidence {
             migration: self.migration,
             services,
         })
+    }
+
+    pub(crate) fn verify_service_order(&self) -> io::Result<()> {
+        let spec = self.reconstruct_spec()?;
+        let canonical = spec.ordered()?.into_iter().map(|row| row.name.as_str());
+        if !canonical.eq(self.services.iter().map(|row| row.name.as_str()))
+            || self.services.iter().any(|row| {
+                row.attempt == 0 || !row.requires.windows(2).all(|pair| pair[0] < pair[1])
+            })
+        {
+            return invalid(
+                "recorded release services differ from their canonical startup order or attempt",
+            );
+        }
+        Ok(())
     }
 
     pub(crate) fn identity(&self) -> io::Result<String> {

@@ -159,6 +159,29 @@ impl S3Remote {
         })
     }
 
+    /// Compare exact sealed release metadata. Only two descriptor objects
+    /// are read; part lists are not followed or treated as verified payload.
+    pub fn compare_static_releases(
+        &self,
+        before: ObjectId,
+        after: ObjectId,
+        service: Option<&str>,
+    ) -> io::Result<(crate::release_archive::ReleaseArchiveComparison, [usize; 2])> {
+        let (old, old_bytes) = self.read_release_descriptor_with_size(before)?;
+        let (new, new_bytes) = self.read_release_descriptor_with_size(after)?;
+        if old.schema != 1 || new.schema != 1 {
+            return Err(invalid(
+                "remote release descriptor has an unsupported schema",
+            ));
+        }
+        let comparison = crate::release_archive::compare_wire_release_archives(
+            (&old.manifest, before),
+            (&new.manifest, after),
+            service,
+        )?;
+        Ok((comparison, [old_bytes, new_bytes]))
+    }
+
     /// Fetch only selected exact release outputs, without retrieving the source
     /// capsule or registering its Run, release, or any deployment authority.
     pub fn fetch_release_outputs(
