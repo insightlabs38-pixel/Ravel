@@ -17,6 +17,8 @@ on:
       - 'tests/checked_link_restore.rs'
       - 'tests/project_scoped_links.rs'
       - 'src/project_workspace.rs'
+      - 'src/project_writable_workspace.rs'
+      - 'src/local_remote.rs'
       - 'src/index.rs'
       - 'crates/windows-anchored-move/**'
       - 'tests/windows_git_modes.rs'
@@ -40,3 +42,4 @@ jobs:
       - run: cargo +1.85.1 test --locked -p ravel-windows-anchored-move
       - run: cargo +1.85.1 test --locked --test windows_git_modes windows_reads_and_records_checked_worktree_links_without_following_them
       - run: cargo +1.85.1 test --locked --test checked_link_restore --test project_scoped_links
+      - run: cargo +1.85.1 test --locked --lib project_writable_workspace::tests::interrupted_linked_workspace_preserves_exact_typed_member_offline

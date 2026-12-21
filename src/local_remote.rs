@@ -928,14 +928,25 @@ pub(crate) fn publish_complete_clone(
     }
 }
 
-pub(crate) fn materialize_verified_clone(
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn materialize_verified_clone(repo: Repository, tip: ObjectId, into: &Path) -> io::Result<()> {
+    // A clone is discoverable only after verified bytes have been written
+    // to a new destination and the already-ready metadata is moved in.
+    repo.materialize(&Revision::Commit(tip), into)?;
+    move_clone_metadata(repo, into)
+}
+
+/// Populate an independent Project workspace member from its exact verified
+/// native pin. Its private checkout accepts checked relative links, just as
+/// a full detached Project source does. Ordinary standalone clones retain
+/// their existing plain-materialization profile.
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub(crate) fn materialize_verified_workspace_member(
     repo: Repository,
     tip: ObjectId,
     into: &Path,
 ) -> io::Result<()> {
-    // A clone is discoverable only after verified bytes have been written
-    // to a new destination and the already-ready metadata is moved in.
-    repo.materialize(&Revision::Commit(tip), into)?;
+    repo.materialize_run_source(&Revision::Commit(tip), into)?;
     move_clone_metadata(repo, into)
 }
 

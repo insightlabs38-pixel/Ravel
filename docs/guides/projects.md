@@ -222,7 +222,11 @@ recovered a real directory link and matched Git's bytes with the other owner off
 
 A writable workspace instead provisions independent component repositories
 from the Snapshot. Each checkout is named separately under the selected
-destination, which differs from the composed mount layout:
+destination, which differs from the composed mount layout. On hosts
+with native link permission, each new member can retain checked file and
+directory links confined to its own pinned tree: The [ripgrep writable holdout](../internal/development/planning/research/project/WORKSPACE_WRITABLE_LINKS_RIPGREP.json)
+qualified a real directory link and a new independent Commit without
+changing either the owner branch or the published Snapshot.
 
 ```sh
 ravel --at review project workspace provision edit-app --from SNAPSHOT \

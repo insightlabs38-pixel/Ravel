@@ -329,7 +329,7 @@ mod provision {
     use super::*;
     use crate::{
         bundle,
-        local_remote::materialize_verified_clone,
+        local_remote::materialize_verified_workspace_member,
         object::ObjectId,
         project::bindings,
         refs::BranchName,
@@ -1198,7 +1198,7 @@ mod provision {
             bundle::publish(repo, &main, None, pin.commit)
         })?;
         let root = scratch.path().join("checkout");
-        materialize_verified_clone(staged, pin.commit, &root)?;
+        materialize_verified_workspace_member(staged, pin.commit, &root)?;
         crate::io::move_directory_new(&root, target)?;
         flush(stage)
     }
@@ -1602,6 +1602,131 @@ mod tests {
             })
             .unwrap();
         panic!("workspace provisioning cut did not occur");
+    }
+
+    #[test]
+    fn interrupted_linked_workspace_preserves_exact_typed_member_offline() {
+        let f = Fixture::new();
+        let original = &f.app.info().root;
+        fs::create_dir(original.join("notes")).unwrap();
+        fs::write(
+            original.join("notes/pinned"),
+            b"exact linked Project contents",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("notes/pinned", original.join("file-link")).unwrap();
+            std::os::unix::fs::symlink("notes", original.join("folder-link")).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::{symlink_dir, symlink_file};
+            if let Err(error) = symlink_file("notes\\pinned", original.join("file-link"))
+                .and_then(|()| symlink_dir("notes", original.join("folder-link")))
+            {
+                if error.raw_os_error() == Some(1314)
+                    && std::env::var_os("RAVEL_REQUIRE_WINDOWS_LINKS").is_none()
+                {
+                    return;
+                }
+                panic!("native linked writable workspace fixture needs link permission: {error}");
+            }
+        }
+        let main: BranchName = "main".parse().unwrap();
+        f.app
+            .stage_files_and_links(
+                ["file-link", "folder-link", "notes/pinned"]
+                    .map(|path| path.parse().unwrap())
+                    .to_vec(),
+            )
+            .unwrap();
+        let tip = f
+            .app
+            .commit_staged(
+                &main,
+                Identity {
+                    name: b"Fixture".to_vec(),
+                    email: b"fixture@example.test".to_vec(),
+                    seconds: 2000,
+                    offset_minutes: 0,
+                },
+                b"exact linked member".to_vec(),
+            )
+            .unwrap();
+        let pending = f
+            .project
+            .prepare_snapshot(
+                &main,
+                Some(f.snapshot.id),
+                &BTreeMap::from([("app".into(), crate::selector::Revision::Commit(tip))]),
+            )
+            .unwrap();
+        let snapshot = f.project.resume_snapshot(pending.operation).unwrap();
+        let selected = BTreeSet::from([snapshot
+            .pins
+            .iter()
+            .find(|p| p.repository == f.app.info().id)
+            .unwrap()
+            .component]);
+        let into = f.temp.path().join("linked-worktree");
+        f.project
+            .reserve_workspace_selected("cut", snapshot.id, &into, Some(selected))
+            .unwrap();
+        fs::write(original.join("notes/pinned"), b"dirty owner content").unwrap();
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "project_writable_workspace::tests::local_writable_workspace_cut_child",
+            ])
+            .env("RAVEL_WORKSPACE_CUT_PROJECT", &f.project.info().root)
+            .env("RAVEL_WORKSPACE_CUT_PHASE", "after-member")
+            .output()
+            .unwrap();
+        assert_eq!(child.status.code(), Some(91), "{child:?}");
+        assert!(!into.exists() && f.project.workspace(Some("cut")).is_err());
+        let stage = fs::read_dir(f.temp.path())
+            .unwrap()
+            .map(Result::unwrap)
+            .find(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".ravel-workspace-")
+            })
+            .unwrap()
+            .path();
+        let pool = Repository::open(&stage.join("app")).unwrap().info().pool_id;
+        let original = original.clone();
+        let library = f.lib.info().root.clone();
+        drop(f.app);
+        drop(f.lib);
+        fs::rename(original, f.temp.path().join("app-offline")).unwrap();
+        fs::rename(library, f.temp.path().join("lib-offline")).unwrap();
+
+        let resumed = f.project.resume_workspace("cut").unwrap();
+        assert_eq!(resumed.snapshot, snapshot.id.to_string());
+        assert_eq!(resumed.components.len(), 1);
+        let checked = &resumed.components["app"];
+        let repo = Repository::open(checked).unwrap();
+        assert_eq!(repo.info().pool_id, pool);
+        for name in ["file-link", "folder-link"] {
+            assert!(checked.join(name).symlink_metadata().unwrap().is_symlink());
+        }
+        assert_eq!(
+            fs::read(checked.join("file-link")).unwrap(),
+            b"exact linked Project contents"
+        );
+        assert_eq!(
+            fs::read(checked.join("folder-link/pinned")).unwrap(),
+            b"exact linked Project contents"
+        );
+        assert_eq!(repo.read_branch(&main).unwrap(), Some(tip));
+        assert!(repo.status(&main, true).unwrap().is_empty());
+        assert_eq!(f.project.resume_workspace("cut").unwrap().id, resumed.id);
+        assert_eq!(
+            fs::read(f.temp.path().join("app-offline/notes/pinned")).unwrap(),
+            b"dirty owner content"
+        );
     }
 
     #[test]

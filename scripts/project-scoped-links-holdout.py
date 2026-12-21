@@ -13,6 +13,7 @@ p.add_argument("ripgrep_git", type=Path)
 p.add_argument("ripgrep_commit")
 p.add_argument("qoi_git", type=Path)
 p.add_argument("qoi_commit")
+p.add_argument("--provision", action="store_true")
 a = p.parse_args()
 bin_path, ripgrep, qoi = (x.resolve(strict=True) for x in (a.ravel, a.ripgrep_git, a.qoi_git))
 
@@ -74,9 +75,40 @@ with tempfile.TemporaryDirectory(prefix="ravel-workspace-scoped-links-") as tmp:
             for f in (owner / target).rglob("*") if f.is_file()} == expected
     assert all(sha256((physical / Path(file).relative_to(target)).read_bytes()).hexdigest() == digest
                for file, digest in expected.items())
+    writable = None
+    if a.provision:
+        owner_source = root / "search"
+        owner_before = call(owner_source, "show", "@")["id"]
+        result = call(project, "project", "workspace", "provision", "working",
+                      "--from", pin, "--component", "search", "--into", root / "working")["workspace"]
+        assert result["snapshot"] == pin and set(result["components"]) == {"search"}
+        checkout = Path(result["components"]["search"])
+        assert (checkout / link).is_symlink()
+        path, digest = next(iter(expected.items()))
+        target_file = checkout / path
+        relative = Path(path).relative_to(target)
+        assert sha256((checkout / link / relative).read_bytes()).hexdigest() == digest
+        body = target_file.read_bytes() + b"\n# checked independent Workspace edit\n"
+        target_file.write_bytes(body)
+        assert (checkout / link / relative).read_bytes() == body
+        call(checkout, "add", path)
+        contributor = call(checkout, "commit", "-m", "Edit from checked working tree",
+                           "--author-name", "Fixture", "--author-email", "fixture@example.test")["commit"]
+        plan = call(project, "project", "workspace", "propose", "working", "--plan", "--paths",
+                    "--expect", pin)["workspace_proposal_plan"]
+        carried = [row for row in plan["components"] if row["disposition"] == "carry"]
+        assert len(carried) == 1 and carried[0]["checkout_commit"] == contributor
+        assert carried[0]["changed_paths"] == [f"owners/search/{path}"]
+        assert call(owner_source, "show", "@")["id"] == owner_before
+        assert call(project, "project", "snapshot", "show")["snapshot"]["id"] == pin
+        assert sha256((owner / path).read_bytes()).hexdigest() == digest
+        writable = {"independent_commit": contributor, "owner_head_untouched": owner_before,
+                    "published_snapshot_unchanged": True, "linked_read_sees_local_write": True,
+                    "changed_mounted_path": carried[0]["changed_paths"][0]}
     print(json.dumps({
         "ripgrep_git": a.ripgrep_commit, "qoi_git": a.qoi_commit, "snapshot": pin,
         "target": target, "git_expected_files": expected, "physical_link": True,
         "omitted_owner_offline": True, "unselected_target_refused_before_publication": True,
         "scope": proof["manifest_selection"], "checked_links": 1,
+        **({"writable_provision": writable} if writable is not None else {}),
     }, sort_keys=True))
