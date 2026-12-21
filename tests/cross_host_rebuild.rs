@@ -40,11 +40,15 @@ fn trusted_host_rebuilds_selected_service_of_a_verified_linux_release_with_nativ
             )
         })
         .collect();
-    let program = if cfg!(windows) { "cmd" } else { "/bin/sh" };
+    let program = if cfg!(windows) {
+        "powershell"
+    } else {
+        "/bin/sh"
+    };
     assert_eq!(phases, [("prepare", program), ("page", program)]);
     let proof = invoke("--trusted-host");
     let proof = &proof["archive_rebuild"];
-    assert_eq!(proof["matches"], true);
+    assert_eq!(proof["matches"], true, "inexact release rebuild: {proof:#}");
     assert_eq!(proof["selected_services"], serde_json::json!(["page"]));
     assert_eq!(proof["publication_eligible"], false);
     assert_eq!(proof["rebuilt"]["full_coverage"], false);
@@ -108,7 +112,10 @@ fn source_only_rebuild_compares_exact_output_without_reading_the_original_bodies
     assert!(out.status.success(), "{out:?}");
     let rebuilt: Value = serde_json::from_slice(&out.stdout).unwrap();
     let rebuilt = &rebuilt["archive_rebuild"];
-    assert_eq!(rebuilt["matches"], true);
+    assert_eq!(
+        rebuilt["matches"], true,
+        "inexact source-only rebuild: {rebuilt:#}"
+    );
     assert_eq!(rebuilt["archived_outputs"], "manifest_only");
     assert_eq!(rebuilt["publication_eligible"], false);
     assert_eq!(rebuilt["rebuilt"]["full_coverage"], false);

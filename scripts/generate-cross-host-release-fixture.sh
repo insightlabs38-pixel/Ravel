@@ -19,18 +19,18 @@ isolated_jobs=2
 [[tasks]]
 name='prepare'
 argv=['/bin/sh','-ec','cp deps/data/page.txt prepared.txt']
-argv_by_platform.windows=['cmd','/d','/c','copy /b deps\data\page.txt prepared.txt >nul']
+argv_by_platform.windows=['powershell','-NoLogo','-NoProfile','-NonInteractive','-Command',"[System.IO.File]::Copy((Join-Path (Get-Location) 'deps/data/page.txt'), (Join-Path (Get-Location) 'prepared.txt'))"]
 outputs=['prepared.txt']
 [[tasks]]
 name='page'
 needs=['prepare']
 argv=['/bin/sh','-ec','cp prepared.txt index.html']
-argv_by_platform.windows=['cmd','/d','/c','copy /b prepared.txt index.html >nul']
+argv_by_platform.windows=['powershell','-NoLogo','-NoProfile','-NonInteractive','-Command',"[System.IO.File]::Copy((Join-Path (Get-Location) 'prepared.txt'), (Join-Path (Get-Location) 'index.html'))"]
 outputs=['index.html']
 [[tasks]]
 name='other'
 argv=['/bin/sh','-ec','cp deps/data/other.txt index.html']
-argv_by_platform.windows=['cmd','/d','/c','copy /b deps\data\other.txt index.html >nul']
+argv_by_platform.windows=['powershell','-NoLogo','-NoProfile','-NonInteractive','-Command',"[System.IO.File]::Copy((Join-Path (Get-Location) 'deps/data/other.txt'), (Join-Path (Get-Location) 'index.html'))"]
 outputs=['index.html']
 TOML
 printf 'same bytes from independent archives\r\n' >"$scratch/data/page.txt"
