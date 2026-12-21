@@ -7872,6 +7872,18 @@ fn sha256_self_contained_reference_delta_migrates_without_git() {
             .join(&reference[2..])
             .exists()
     );
+    let inspection = cli(home, &["git", "inspect", source.to_str().unwrap()]);
+    assert_eq!(inspection["inspection"]["result"], "metadata_checks_clear");
+    assert_eq!(inspection["inspection"]["native_import_verified"], false);
+    assert_eq!(inspection["inspection"]["large_blob_headers"]["count"], 2);
+    assert_eq!(
+        inspection["inspection"]["large_blob_headers"]["declared_bytes"],
+        2 * length
+    );
+    assert_eq!(
+        inspection["inspection"]["large_blob_headers"]["packed_deltas"],
+        1
+    );
     let native = home.join("native");
     let returned = home.join("returned.git");
     let invoke = |at: &Path, arguments: &[&str]| {

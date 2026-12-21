@@ -55,7 +55,8 @@ pub use bridge_push::{
 };
 pub use inspect::{
     GitBlockerCensus, GitBlockerCount, GitInspection, GitInspectionResult, GitSourceBlocker,
-    InspectedGitRef, inspect_migration_metadata, inspect_source, inspect_source_blockers,
+    InspectedGitRef, LargeBlobHeaders, inspect_migration_metadata, inspect_source,
+    inspect_source_blockers,
 };
 
 const MAX_OBJECT_BYTES: u64 = 64 << 20;

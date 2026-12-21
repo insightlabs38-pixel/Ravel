@@ -32,9 +32,25 @@ pub struct GitInspection {
     pub checked_metadata_bytes: u64,
     pub blob_headers: usize,
     pub declared_blob_bytes: u64,
+    #[serde(skip_serializing_if = "LargeBlobHeaders::is_empty")]
+    pub large_blob_headers: LargeBlobHeaders,
     pub blocker: Option<GitSourceBlocker>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub blockers: Option<GitBlockerCensus>,
+}
+
+/// Logical sizes from headers, never a physical pack or body proof.
+#[derive(Debug, Default, Serialize)]
+pub struct LargeBlobHeaders {
+    pub count: usize,
+    pub declared_bytes: u64,
+    pub packed_deltas: usize,
+}
+
+impl LargeBlobHeaders {
+    fn is_empty(&self) -> bool {
+        self.count == 0
+    }
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -141,6 +157,7 @@ fn inspect_limited(
         checked_metadata_bytes: 0,
         blob_headers: 0,
         declared_blob_bytes: 0,
+        large_blob_headers: LargeBlobHeaders::default(),
         blocker: None,
         blockers: census.then(GitBlockerCensus::default),
     };
@@ -165,7 +182,6 @@ fn inspect_limited(
 
     pending.reverse();
     let mut seen = HashMap::<GitId, GitKind>::new();
-    let mut streamed_bytes = 0u64;
     while let Some((id, expected)) = pending.pop() {
         if let Some(previous) = seen.get(&id) {
             if *previous != expected {
@@ -186,30 +202,21 @@ fn inspect_limited(
                 "Git object has the wrong kind or exceeds the decoded size bound",
             ));
         }
-        if preserve_metadata
-            && expected == GitKind::Blob
-            && header.size() > MAX_OBJECT_BYTES
-            && header.num_deltas().is_some_and(|depth| depth > 0)
-        {
-            // The advisory walk does not prove a packed delta's physical
-            // base chain. An exact migration check can resolve it.
-            report.result = GitInspectionResult::InspectionBudgetReached;
-            break;
-        }
         if header.size() > MAX_OBJECT_BYTES {
-            if preserve_metadata
-                && expected == GitKind::Blob
-                && (matches!(header, gix::odb::find::Header::Loose { .. })
-                    || header.num_deltas() == Some(0))
-            {
-                let Some(bytes) = streamed_bytes
+            if preserve_metadata && expected == GitKind::Blob {
+                let large = &mut report.large_blob_headers;
+                let Some(bytes) = large
+                    .declared_bytes
                     .checked_add(header.size())
                     .filter(|&n| n <= DEFAULT_STREAMED_GIT_BLOBS)
                 else {
                     report.result = GitInspectionResult::InspectionBudgetReached;
                     break;
                 };
-                streamed_bytes = bytes;
+                large.count += 1;
+                large.declared_bytes = bytes;
+                large.packed_deltas +=
+                    usize::from(header.num_deltas().is_some_and(|depth| depth > 0));
             } else {
                 return Err(invalid(
                     "Git object has the wrong kind or exceeds the decoded size bound",

@@ -2808,6 +2808,15 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
                     report.checked_objects
                 )
             } else {
+                if report.large_blob_headers.count != 0 {
+                    writeln!(
+                        out,
+                        "Found {} large Blob headers ({} declared bytes, {} packed deltas); their bodies and storage chains are not verified.",
+                        report.large_blob_headers.count,
+                        report.large_blob_headers.declared_bytes,
+                        report.large_blob_headers.packed_deltas,
+                    )?;
+                }
                 writeln!(
                     out,
                     "Git metadata checks passed for {} objects; run git check for a verified round trip.",
