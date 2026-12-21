@@ -507,6 +507,26 @@ pub(super) enum PipelineCommand {
         #[arg(long)]
         requests: Option<usize>,
     },
+    /// Plan or retire one exact successful Run's private capture; retain artifacts and logs.
+    #[cfg(target_os = "linux")]
+    RetireCapture {
+        id: Uuid,
+        /// Independently identify the Run's exact native Commit or Project Snapshot.
+        #[arg(long)]
+        expect_history: ravel::object::ObjectId,
+        /// Independently identify the Run's immutable pipeline.
+        #[arg(long)]
+        expect_pipeline: ravel::object::ObjectId,
+        /// Verify retained artifacts and apply the retirement; otherwise inspect only.
+        #[arg(long)]
+        apply: bool,
+        /// Use the Project's Runtime.
+        #[arg(long)]
+        project: bool,
+        /// Admit this many logical bytes per retained artifact when applying the plan.
+        #[arg(long, requires = "apply")]
+        artifact_budget: Option<u64>,
+    },
     /// Mark a stopped runner interrupted; does not replay commands.
     Recover {
         id: Uuid,
@@ -1985,6 +2005,32 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
                 out.flush()?;
             }
             site.serve(listener, *requests)
+        }
+        #[cfg(target_os = "linux")]
+        PipelineCommand::RetireCapture {
+            id,
+            expect_history,
+            expect_pipeline,
+            apply,
+            project,
+            artifact_budget,
+        } => {
+            let source = Source::context(cli, *project)?;
+            let store = RunStore::open(&source.metadata(), false)?
+                .with_artifact_byte_budget(*artifact_budget);
+            let report = store.retire_capture(*id, *expect_history, *expect_pipeline, *apply)?;
+            let mut out = io::stdout().lock();
+            if cli.json {
+                writeln!(out, "{}", json!({"schema":1,"capture_retirement":report}))
+            } else {
+                writeln!(
+                    out,
+                    "Run {} private capture: {}; {} retained artifacts. Run and logs unchanged.",
+                    report.run,
+                    report.status,
+                    report.retained_artifacts.len()
+                )
+            }
         }
         PipelineCommand::Recover { id, project } => {
             #[cfg(any(unix, all(windows, feature = "windows-host")))]

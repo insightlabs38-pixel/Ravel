@@ -64,6 +64,34 @@ relationships without reclaiming anything. The Runtime does not promise
 a general-purpose background collector. Do not treat removing an
 ordinary name as a safe signal to delete content files manually.
 
+## Remove a successful Run's private checkout, not its evidence
+
+On Linux with mount-identity support, `pipeline retire-capture`
+can retire the private source checkout of one exact fresh successful
+full Run. Start with an inspection; apply only when that checkout's
+unrecorded intermediate files are no longer needed:
+
+```sh
+ravel pipeline retire-capture RUN_ID --expect-history SOURCE_ID --expect-pipeline PIPELINE_ID
+ravel pipeline retire-capture RUN_ID --expect-history SOURCE_ID --expect-pipeline PIPELINE_ID --apply
+```
+
+Use `--project` for a Project Runtime, where the history ID is a
+Snapshot. The applying command must obtain the Run's owner lock and
+prove all declared output artifacts before detaching the capture.
+A retry identifies the exact durable retirement operation. It
+does not delete Run or task records, logs, artifacts, rollout data,
+or any of the original repositories. Failed, focused, and reused
+attempts are not eligible through this path, and interrupted cleanup
+does not grant wider reclamation rights.
+
+In a [real Ravel and QOI build](../internal/development/planning/research/ci/VERIFIED_RUN_CAPTURE_RETIREMENT.json),
+the command removed the 14.98 MB allocated private source capture.
+Both recorded outputs exported exactly, the Run and logs were
+unchanged, and the same exact Run still attested the prepared protected
+Snapshot. This is explicit checkout retirement, not general artifact
+garbage collection.
+
 ## Separate the budgets
 
 The normal logical admission for many artifact operations is 512 MiB.

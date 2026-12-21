@@ -38,6 +38,7 @@ Commands:
   artifact-file               Extract exact bytes into an ordinary file, without applying the recorded mode
   preview                     Serve a verified static artifact on a loopback listener
   preview-composed            Preview disjoint verified artifacts on loopback with one private disk spool
+  retire-capture              Plan or retire one exact successful Run's private capture; retain artifacts and logs
   recover                     Mark a stopped runner interrupted; does not replay commands
   help                        Print this message or the help of the given subcommand(s)
 
@@ -723,6 +724,36 @@ Options:
       --project                      Select the enclosing Project's Runtime instead of the repository
       --requests <REQUESTS>          Stop serving after this many requests
   -h, --help                         Print help
+```
+
+
+## `ravel pipeline retire-capture`
+
+```text
+Plan or retire one exact successful Run's private capture; retain artifacts and logs
+
+Usage: ravel pipeline retire-capture [OPTIONS] --expect-history <EXPECT_HISTORY> --expect-pipeline <EXPECT_PIPELINE> <ID>
+
+Arguments:
+  <ID>  
+
+Options:
+      --at <AT>
+          Directory from which to resolve repository and project context
+      --expect-history <EXPECT_HISTORY>
+          Independently identify the Run's exact native Commit or Project Snapshot
+      --expect-pipeline <EXPECT_PIPELINE>
+          Independently identify the Run's immutable pipeline
+      --json
+          Emit versioned JSON instead of human-readable output
+      --apply
+          Verify retained artifacts and apply the retirement; otherwise inspect only
+      --project
+          Use the Project's Runtime
+      --artifact-budget <ARTIFACT_BUDGET>
+          Admit this many logical bytes per retained artifact when applying the plan
+  -h, --help
+          Print help
 ```
 
 

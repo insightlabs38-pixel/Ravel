@@ -1,4 +1,8 @@
 //! Local Run and Attempt records. A receipt identifies inputs; it grants no authority.
+#[cfg(target_os = "linux")]
+mod capture_retirement;
+#[cfg(target_os = "linux")]
+pub use capture_retirement::CaptureRetirement;
 mod compare;
 pub use compare::{AttemptChange, RecordedAttempt, RunComparison};
 
