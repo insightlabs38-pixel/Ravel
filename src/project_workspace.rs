@@ -444,25 +444,8 @@ impl Project {
         path_byte_budget: u64,
         into: &Path,
     ) -> io::Result<crate::project_exchange::WorkspaceExport> {
-        let mut input = crate::io::open_regular_nofollow(manifest)?;
-        let before = input.metadata()?;
-        if before.len() > path_byte_budget {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "path manifest exceeds --paths-byte-budget",
-            ));
-        }
-        let paths = crate::path::read_literal_path_manifest(
-            std::io::BufReader::new(&mut input),
-            path_byte_budget,
-        )?;
-        let after = input.metadata()?;
-        if (before.len(), before.modified()?) != (after.len(), after.modified()?) {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "path manifest changed while it was read",
-            ));
-        }
+        let paths =
+            crate::project_exchange::read_workspace_path_manifest(manifest, path_byte_budget)?;
         self.materialize_paths_with_policy(source, &paths, into, true)
     }
 

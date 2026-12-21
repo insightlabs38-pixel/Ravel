@@ -759,6 +759,24 @@ impl LocalRemote {
         )
     }
 
+    /// Export a bounded pre-read file manifest of exact mounted paths.
+    pub fn export_project_workspace_manifest(
+        &self,
+        project: uuid::Uuid,
+        branch: &BranchName,
+        paths: &[crate::path::RepoPath],
+        expected: Option<ObjectId>,
+        into: &Path,
+    ) -> io::Result<crate::project_exchange::RemoteWorkspaceExport> {
+        LocalProjectStore::open(&self.root).export_workspace(
+            project,
+            branch,
+            crate::project_exchange::BankWorkspaceScope::PathManifest(paths),
+            expected,
+            into,
+        )
+    }
+
     pub fn clone_project(
         &self,
         project: uuid::Uuid,

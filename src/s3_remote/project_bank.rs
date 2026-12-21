@@ -7,7 +7,7 @@ use super::{
 use crate::project_exchange::{
     BankWorkspaceScope, ComponentPathExport, ComponentProjection, PackedArchiveRepository,
     PackedComponentRecords, ProjectObjectTransfer, RemoteWorkspaceExport, RemoteWorkspaceSelection,
-    SelectedComponent, export_banked_component, export_banked_workspace,
+    SelectedComponent, export_banked_component_profile, export_banked_workspace,
     restore_component_projection, restore_packed_project_bank, restore_remote_project_bank,
     restore_streamed_packed_component, select_banked_component, select_banked_workspace,
     verify_project_bank_header,
@@ -76,6 +76,11 @@ pub struct S3ComponentCloneOptions<'a> {
     pub pack_target_bytes: Option<u64>,
     /// Exact externally retained bank; must be paired with an exact Snapshot.
     pub bank: Option<ObjectId>,
+}
+
+struct ComponentPaths<'a> {
+    paths: Option<&'a [crate::path::RepoPath]>,
+    path_manifest: bool,
 }
 
 #[derive(Default)]
@@ -1522,7 +1527,10 @@ impl S3Remote {
             |id, kind| catalog.row(id, kind),
             &budget,
             selected,
-            Some(paths),
+            ComponentPaths {
+                paths: Some(paths),
+                path_manifest: false,
+            },
             into,
             None,
         )?;
@@ -1564,6 +1572,24 @@ impl S3Remote {
         )
     }
 
+    /// Export only exact paths from an explicitly read mounted-path manifest.
+    pub fn export_project_workspace_manifest(
+        &self,
+        project: Uuid,
+        reference: &BranchName,
+        paths: &[crate::path::RepoPath],
+        expected: Option<ObjectId>,
+        into: &Path,
+    ) -> io::Result<(RemoteWorkspaceExport, u64, usize)> {
+        self.export_workspace(
+            project,
+            reference,
+            BankWorkspaceScope::PathManifest(paths),
+            expected,
+            into,
+        )
+    }
+
     fn export_workspace(
         &self,
         project: Uuid,
@@ -1574,7 +1600,10 @@ impl S3Remote {
     ) -> io::Result<(RemoteWorkspaceExport, u64, usize)> {
         let (snapshot, bank) =
             self.selected_bank_head(project, reference, expected, "workspace export")?;
-        let catalog = if matches!(&scope, BankWorkspaceScope::Paths(_)) {
+        let catalog = if matches!(
+            &scope,
+            BankWorkspaceScope::Paths(_) | BankWorkspaceScope::PathManifest(_)
+        ) {
             self.load_path_export_catalog(bank, project, snapshot)?
         } else {
             let (descriptor, bytes) = self.load_bank_descriptor(bank, project, snapshot)?;
@@ -1587,12 +1616,16 @@ impl S3Remote {
         let mut donors = (cfg!(target_os = "linux") && selected.can_share_full_outputs())
             .then(WorkspaceDonors::default);
         let path_catalog = &catalog;
+        let path_manifest = selected.uses_path_manifest();
         let export = export_banked_workspace(selected, into, move |component, paths, stage| {
             self.export_project_component(
                 |id, kind| path_catalog.row(id, kind),
                 counters,
                 component,
-                paths,
+                ComponentPaths {
+                    paths,
+                    path_manifest,
+                },
                 stage,
                 donors.as_mut(),
             )
@@ -1605,7 +1638,7 @@ impl S3Remote {
         lookup: impl Fn(ObjectId, Kind) -> io::Result<std::borrow::Cow<'a, BankRecord>>,
         budget: &SparseBudget,
         selected: SelectedComponent,
-        paths: Option<&[crate::path::RepoPath]>,
+        selection: ComponentPaths<'_>,
         into: &Path,
         mut donors: Option<&mut WorkspaceDonors>,
     ) -> io::Result<ComponentPathExport> {
@@ -1625,11 +1658,12 @@ impl S3Remote {
             }
             Ok(data.bytes)
         };
-        export_banked_component(
+        export_banked_component_profile(
             selected,
-            paths,
+            selection.paths,
             into,
             donors.is_some(),
+            selection.path_manifest,
             |id, kind| {
                 let row = lookup(id, kind)?;
                 if row.bytes > bundle::MAX_METADATA {
@@ -3534,6 +3568,21 @@ mod tests {
             assert!(body_bytes < 2048);
             assert_eq!(fs::read(workspace.join("app/doc/readme")).unwrap(), wanted);
             assert!(!workspace.join("app/omitted").exists());
+            let bulk = temp.path().join("exact-manifest");
+            let (bulk_receipt, bulk_body, bulk_catalog) = remote
+                .export_project_workspace_manifest(
+                    identity,
+                    &branch,
+                    &selected,
+                    Some(snapshot.id),
+                    &bulk,
+                )
+                .unwrap();
+            assert_eq!((bulk_body, bulk_catalog), (body_bytes, catalog_bytes));
+            assert_eq!(bulk_receipt.manifest_selection.unwrap().paths, 1);
+            assert!(bulk_receipt.selected_paths.is_empty());
+            assert_eq!(fs::read(bulk.join("app/doc/readme")).unwrap(), wanted);
+            assert!(!bulk.join("app/omitted").exists());
         }
 
         let key = remote

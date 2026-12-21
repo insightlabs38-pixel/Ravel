@@ -1,0 +1,34 @@
+{
+  "codec_git": "ffb2d2cb74a1de60819b21b939f7209aa53e91c1",
+  "engine_git": "4f3229a684bb37d8e3199dda6edb552123de33da720477d13dad545b56852e1c",
+  "fixture": "Two independent real pinned histories, 1,100 new selected files per owner, one unselected >20 MiB committed file per owner, with the original Project and its owners offline during both recoveries.",
+  "manifest_bytes": 80298,
+  "one_byte_short_refused_without_output": true,
+  "original_Project_and_owners_offline": true,
+  "paths_in_each_independent_owner": 1100,
+  "provider": "RustFS 1.1.0, isolated loopback with paged Project bank; independent native filesystem control",
+  "read_files": 2200,
+  "receivers": {
+    "filesystem": {
+      "downloaded_object_bytes": null,
+      "file_sha256": "518d434bc2a567a6dbfb95c79a4fe1eb14b78bbaf65aa68f973599c1c0461619",
+      "read_descriptor_bytes": null,
+      "selection": {
+        "paths": 2200,
+        "selection": "ad2b9434451982d911c99ff0e54fae4a200298cee0f13e0b6a7809e9edabe4ca"
+      }
+    },
+    "rustfs": {
+      "downloaded_object_bytes": 185389,
+      "file_sha256": "518d434bc2a567a6dbfb95c79a4fe1eb14b78bbaf65aa68f973599c1c0461619",
+      "read_descriptor_bytes": 2444038,
+      "selection": {
+        "paths": 2200,
+        "selection": "ad2b9434451982d911c99ff0e54fae4a200298cee0f13e0b6a7809e9edabe4ca"
+      }
+    }
+  },
+  "reproduce": "With a disposable RustFS endpoint and bucket in RAVEL_S3_TEST_ENDPOINT and RAVEL_S3_TEST_BUCKET, run python3 scripts/remote-path-manifest-rustfs-holdout.py RAVEL RAVEL_GIT RAVEL_COMMIT QOI_GIT QOI_COMMIT.",
+  "scope": "Both remote receivers verify the same frozen Snapshot and mounted file bytes. S3 uses existing paged selected lookup and existing object and decoded budgets, not a full tree restore. descriptor bytes include touched catalog pages; object bytes exclude unselected bodies.",
+  "snapshot": "6f23ac97c8367e433ddad955de7d600bae0c75919cc696927f61880e6bededee"
+}

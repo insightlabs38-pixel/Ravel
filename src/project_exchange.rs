@@ -1239,6 +1239,34 @@ pub struct ComponentPathExport {
     pub materialized: crate::materialize::Materialized,
 }
 
+/// Read a bounded literal mounted-path manifest without following a link.
+/// Ordering and duplicates are preserved for the exact selection planner.
+pub fn read_workspace_path_manifest(
+    manifest: &Path,
+    path_byte_budget: u64,
+) -> io::Result<Vec<RepoPath>> {
+    let mut input = crate::io::open_regular_nofollow(manifest)?;
+    let before = input.metadata()?;
+    if before.len() > path_byte_budget {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path manifest exceeds --paths-byte-budget",
+        ));
+    }
+    let paths = crate::path::read_literal_path_manifest(
+        std::io::BufReader::new(&mut input),
+        path_byte_budget,
+    )?;
+    let after = input.metadata()?;
+    if (before.len(), before.modified()?) != (after.len(), after.modified()?) {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "path manifest changed while it was read",
+        ));
+    }
+    Ok(paths)
+}
+
 /// Explicit selected composition for a fresh working export, not a live Project.
 pub struct RemoteWorkspaceSelection<'a> {
     pub components: &'a [String],
@@ -1268,6 +1296,10 @@ struct BankWorkspaceMount {
 }
 
 impl SelectedBankWorkspace {
+    pub(crate) fn uses_path_manifest(&self) -> bool {
+        self.manifest_selection.is_some()
+    }
+
     pub(crate) fn owners(&self) -> impl Iterator<Item = (Uuid, Uuid)> + '_ {
         self.components
             .iter()

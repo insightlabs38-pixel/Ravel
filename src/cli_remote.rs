@@ -181,24 +181,60 @@ fn named_head(branch: &BranchName, head: Option<ObjectId>) -> serde_json::Value 
     json!({"schema":1,"branch":branch.as_str(),"head":head.map(|id| id.to_string())})
 }
 
-fn check_workspace_scope(
-    components: &[String],
-    paths: &[ravel::path::RepoPath],
+#[derive(clap::Args)]
+pub(super) struct ProjectWorkspaceScopeArgs {
+    #[arg(long = "component", required_unless_present_any = ["paths", "paths_from"])]
+    components: Vec<String>,
+    /// Exact mount or path under a mount; repeat to select several paths.
+    #[arg(long = "select", conflicts_with_all = ["components", "paths_from"])]
+    paths: Vec<ravel::path::RepoPath>,
+    /// Read a bounded UTF-8 file of literal mounted selectors, one per line.
+    #[arg(long, conflicts_with_all = ["components", "paths", "include_dependencies"])]
+    paths_from: Option<PathBuf>,
+    /// Maximum input manifest bytes, default 1 MiB.
+    #[arg(long, requires = "paths_from")]
+    paths_byte_budget: Option<u64>,
+    #[arg(long, requires = "components", conflicts_with_all = ["paths", "paths_from"])]
     include_dependencies: bool,
-) -> io::Result<()> {
-    if components.is_empty() && paths.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "specify --component or --select for Project workspace export",
-        ));
+}
+
+impl ProjectWorkspaceScopeArgs {
+    fn read_manifest(&self) -> io::Result<Option<Vec<ravel::path::RepoPath>>> {
+        if self.components.is_empty() && self.paths.is_empty() && self.paths_from.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "specify --component, --select, or --paths-from for Project workspace export",
+            ));
+        }
+        if (!self.paths.is_empty() || self.paths_from.is_some())
+            && (!self.components.is_empty() || self.include_dependencies)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "exact paths cannot be combined with components or dependencies",
+            ));
+        }
+        self.paths_from
+            .as_ref()
+            .map(|input| {
+                ravel::project_exchange::read_workspace_path_manifest(
+                    input,
+                    self.paths_byte_budget.unwrap_or(1 << 20),
+                )
+            })
+            .transpose()
     }
-    if !paths.is_empty() && (!components.is_empty() || include_dependencies) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "--select cannot be combined with --component or --include-dependencies",
-        ));
+
+    fn selection(
+        &self,
+        expect_snapshot: Option<ObjectId>,
+    ) -> ravel::project_exchange::RemoteWorkspaceSelection<'_> {
+        ravel::project_exchange::RemoteWorkspaceSelection {
+            components: &self.components,
+            include_dependencies: self.include_dependencies,
+            expect_snapshot,
+        }
     }
-    Ok(())
 }
 
 #[derive(Subcommand)]
@@ -311,13 +347,8 @@ pub(super) enum FileProjectCommand {
         project: uuid::Uuid,
         #[arg(long, default_value = "main")]
         branch: BranchName,
-        #[arg(long = "component", required_unless_present = "paths")]
-        components: Vec<String>,
-        /// Exact mount or path under a mount; repeat to select several paths.
-        #[arg(long = "select", conflicts_with = "components")]
-        paths: Vec<ravel::path::RepoPath>,
-        #[arg(long, requires = "components", conflicts_with = "paths")]
-        include_dependencies: bool,
+        #[command(flatten)]
+        scope: ProjectWorkspaceScopeArgs,
         #[arg(long)]
         expect_snapshot: Option<ObjectId>,
         #[arg(long)]
@@ -452,26 +483,32 @@ pub(super) fn run(cli: &crate::Cli, c: &RemoteCommand) -> io::Result<()> {
             path,
             project,
             branch,
-            components,
-            paths,
-            include_dependencies,
+            scope,
             expect_snapshot,
             into,
         }) => {
-            check_workspace_scope(components, paths, *include_dependencies)?;
+            let manifest = scope.read_manifest()?;
             let remote = LocalRemote::open(path)?;
-            let export = if paths.is_empty() {
-                let selection = ravel::project_exchange::RemoteWorkspaceSelection {
-                    components,
-                    include_dependencies: *include_dependencies,
-                    expect_snapshot: *expect_snapshot,
-                };
-                remote.export_project_workspace(*project, branch, &selection, into)?
+            let export = if let Some(paths) = manifest {
+                remote.export_project_workspace_manifest(
+                    *project,
+                    branch,
+                    &paths,
+                    *expect_snapshot,
+                    into,
+                )?
+            } else if scope.paths.is_empty() {
+                remote.export_project_workspace(
+                    *project,
+                    branch,
+                    &scope.selection(*expect_snapshot),
+                    into,
+                )?
             } else {
                 remote.export_project_workspace_paths(
                     *project,
                     branch,
-                    paths,
+                    &scope.paths,
                     *expect_snapshot,
                     into,
                 )?
@@ -1430,13 +1467,8 @@ enum S3ProjectCommand {
         project: uuid::Uuid,
         #[arg(long, default_value = "main")]
         branch: BranchName,
-        #[arg(long = "component", required_unless_present = "paths")]
-        components: Vec<String>,
-        /// Exact mount or path under a mount; repeat to select several paths.
-        #[arg(long = "select", conflicts_with = "components")]
-        paths: Vec<ravel::path::RepoPath>,
-        #[arg(long, requires = "components", conflicts_with = "paths")]
-        include_dependencies: bool,
+        #[command(flatten)]
+        scope: ProjectWorkspaceScopeArgs,
         #[arg(long)]
         expect_snapshot: Option<ObjectId>,
         #[arg(long)]
@@ -1582,15 +1614,15 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
             Ok(json!({"schema":1, "s3_remote": S3Remote::initialize(&config)?.id()}))
         };
     }
-    if let S3Command::Project(S3ProjectCommand::ExportWorkspace {
-        components,
-        paths,
-        include_dependencies,
+    let workspace_manifest = if let S3Command::Project(S3ProjectCommand::ExportWorkspace {
+        scope,
         ..
     }) = &args.command
     {
-        check_workspace_scope(components, paths, *include_dependencies)?;
-    }
+        scope.read_manifest()?
+    } else {
+        None
+    };
     let transfer_budget = match &args.command {
         S3Command::Push(S3RepositoryPushArgs { byte_budget, .. })
         | S3Command::Fetch(S3RepositoryFetchArgs { byte_budget, .. })
@@ -2050,24 +2082,30 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
         S3Command::Project(S3ProjectCommand::ExportWorkspace {
             project,
             branch,
-            components,
-            paths,
-            include_dependencies,
+            scope,
             expect_snapshot,
             into,
         }) => {
-            let (export, object_bytes, descriptor_bytes) = if paths.is_empty() {
-                let selection = ravel::project_exchange::RemoteWorkspaceSelection {
-                    components,
-                    include_dependencies: *include_dependencies,
-                    expect_snapshot: *expect_snapshot,
-                };
-                remote.export_project_workspace(*project, branch, &selection, into)?
+            let (export, object_bytes, descriptor_bytes) = if let Some(paths) = workspace_manifest {
+                remote.export_project_workspace_manifest(
+                    *project,
+                    branch,
+                    &paths,
+                    *expect_snapshot,
+                    into,
+                )?
+            } else if scope.paths.is_empty() {
+                remote.export_project_workspace(
+                    *project,
+                    branch,
+                    &scope.selection(*expect_snapshot),
+                    into,
+                )?
             } else {
                 remote.export_project_workspace_paths(
                     *project,
                     branch,
-                    paths,
+                    &scope.paths,
                     *expect_snapshot,
                     into,
                 )?

@@ -376,15 +376,17 @@ impl LocalProjectStore {
             objects.set(count + 1);
             Ok(())
         };
+        let path_manifest = selected.uses_path_manifest();
         crate::project_exchange::export_banked_workspace(
             selected,
             into,
             |component, paths, stage| {
-                crate::project_exchange::export_banked_component(
+                crate::project_exchange::export_banked_component_profile(
                     component,
                     paths,
                     stage,
                     false,
+                    path_manifest,
                     |id, kind| {
                         charge_object()?;
                         bank.get_metadata(id, kind)
