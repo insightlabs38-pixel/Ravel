@@ -3,14 +3,14 @@ use super::*;
 
 #[derive(Default)]
 pub(super) struct LinkCopies {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pending: BTreeMap<String, String>,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     retained: usize,
 }
 
 impl LinkCopies {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub(super) fn collect(
         &mut self,
         source: &Dir,
@@ -19,10 +19,15 @@ impl LinkCopies {
         limit: &mut Limits,
     ) -> io::Result<()> {
         const RETAINED_BYTES: usize = 16 << 20;
-        let path = parent.join(name);
-        let path = path
-            .to_str()
-            .ok_or_else(|| invalid("non-UTF-8 source link path"))?;
+        let path = parent
+            .iter()
+            .map(|part| {
+                part.to_str()
+                    .ok_or_else(|| invalid("non-UTF-8 source link path"))
+            })
+            .chain([Ok(name)])
+            .collect::<io::Result<Vec<_>>>()?
+            .join("/");
         let _: RepoPath = path.parse().map_err(io::Error::other)?;
         let leaf = Path::new(name);
         let before = source.symlink_metadata(leaf)?;
@@ -51,12 +56,12 @@ impl LinkCopies {
         Ok(())
     }
 
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     pub(super) fn collect(&mut self, _: &Dir, _: &Path, _: &str, _: &mut Limits) -> io::Result<()> {
         Err(invalid("isolated task checkout refuses links on this host"))
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub(super) fn publish(
         self,
         into: &Dir,
@@ -64,6 +69,10 @@ impl LinkCopies {
     ) -> io::Result<()> {
         // Validate against the copied ordinary tree before installing any links
         // or dependency overlays. A Task never runs from a partial view.
+        #[cfg(windows)]
+        let mut typed_targets = BTreeMap::new();
+        #[cfg(windows)]
+        let mut exact_targets = BTreeSet::new();
         for (path, text) in &self.pending {
             check()?;
             let target = validate(into, path, text).map_err(|e| {
@@ -72,8 +81,13 @@ impl LinkCopies {
                     format!("cannot copy isolated source link {path}: {e}"),
                 )
             })?;
-            if let Some(dir) = target {
-                let prefix = format!("{dir}/");
+            #[cfg(windows)]
+            {
+                exact_targets.insert(target.path.parse::<RepoPath>().map_err(io::Error::other)?);
+                typed_targets.insert(path.clone(), target.mode);
+            }
+            if target.mode == Mode::Directory {
+                let prefix = format!("{}/", target.path);
                 if self
                     .pending
                     .range(prefix.clone()..)
@@ -86,6 +100,8 @@ impl LinkCopies {
                 }
             }
         }
+        #[cfg(windows)]
+        crate::checkout::verify_windows_projection_spelling(into, &exact_targets)?;
         for (path, text) in self.pending {
             check()?;
             let (parent, leaf) = path.rsplit_once('/').unwrap_or(("", path.as_str()));
@@ -93,21 +109,36 @@ impl LinkCopies {
             for name in parent.split('/').filter(|part| !part.is_empty()) {
                 dir = open_directory(dir, name)?;
             }
+            #[cfg(unix)]
             rustix::fs::symlinkat(text.as_str(), &dir, leaf)?;
+            #[cfg(windows)]
+            crate::materialize::create_windows_link(
+                &dir,
+                leaf,
+                &text,
+                *typed_targets
+                    .get(&path)
+                    .ok_or_else(|| invalid("isolated link lost its checked target kind"))?,
+            )?;
         }
         Ok(())
     }
 
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     pub(super) fn publish(self, _: &Dir, _: &mut impl FnMut() -> io::Result<()>) -> io::Result<()> {
         Ok(())
     }
 }
 
-/// Return an exact directory target, or None for an ordinary file. The
-/// directory stack models actual path traversal without following a link.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn validate(root: &Dir, path: &str, text: &str) -> io::Result<Option<String>> {
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+struct Resolved {
+    path: String,
+    mode: Mode,
+}
+
+/// The directory stack models actual path traversal without following a link.
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn validate(root: &Dir, path: &str, text: &str) -> io::Result<Resolved> {
     let parent = path.rsplit_once('/').map_or("", |(parent, _)| parent);
     let mut at: Vec<&str> = parent.split('/').filter(|part| !part.is_empty()).collect();
     let open_path = |parts: &[&str]| -> io::Result<Dir> {
@@ -133,7 +164,11 @@ fn validate(root: &Dir, path: &str, text: &str) -> io::Result<Option<String>> {
                 let _: RepoPath = name.parse().map_err(io::Error::other)?;
                 let meta = current.symlink_metadata(name)?;
                 if meta.is_file() && pieces.peek().is_none() {
-                    return Ok(None);
+                    at.push(name);
+                    return Ok(Resolved {
+                        path: at.join("/"),
+                        mode: Mode::File,
+                    });
                 }
                 if !meta.is_dir() {
                     return Err(invalid(
@@ -150,7 +185,10 @@ fn validate(root: &Dir, path: &str, text: &str) -> io::Result<Option<String>> {
             "link target resolves to the root of its private task view",
         ));
     }
-    Ok(Some(at.join("/")))
+    Ok(Resolved {
+        path: at.join("/"),
+        mode: Mode::Directory,
+    })
 }
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]

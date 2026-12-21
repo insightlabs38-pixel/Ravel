@@ -127,7 +127,12 @@ pub(super) fn publish_links(private: &Path, verified: &[CheckedLink]) -> io::Res
 }
 
 #[cfg(windows)]
-fn create_windows_link(directory: &Dir, name: &str, target: &str, mode: Mode) -> io::Result<()> {
+pub(crate) fn create_windows_link(
+    directory: &Dir,
+    name: &str,
+    target: &str,
+    mode: Mode,
+) -> io::Result<()> {
     // Windows differentiates directory and file link reparse records.
     // The exact typed destination is already checked from the manifest.
     let native_target = target.replace('/', "\\");

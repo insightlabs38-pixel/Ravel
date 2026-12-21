@@ -1609,3 +1609,216 @@ fn windows_launches_the_exact_declared_native_task_program() {
         b"candidate\r\n"
     );
 }
+
+#[test]
+fn native_windows_trusted_sources_keep_checked_links_without_broadening_declared_views() {
+    use ravel::{
+        project::{ComponentSpec, Project},
+        run_store::RunStore,
+    };
+    use std::{
+        collections::BTreeMap,
+        os::windows::fs::{symlink_dir, symlink_file},
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let exe = fixture(home);
+    let app = home.join("app");
+    fs::create_dir_all(app.join("assets")).unwrap();
+    fs::create_dir_all(app.join("view/deep")).unwrap();
+    fs::write(app.join("assets/item.txt"), b"pinned app\r\n").unwrap();
+    let can_create = symlink_file("assets\\item.txt", app.join("direct"))
+        .and_then(|()| symlink_dir("assets", app.join("relative-dir")))
+        .and_then(|()| symlink_file("..\\..\\assets\\item.txt", app.join("view/deep/nested")));
+    if let Err(error) = can_create {
+        if error.raw_os_error() == Some(1314)
+            && std::env::var_os("RAVEL_REQUIRE_WINDOWS_LINKS").is_none()
+        {
+            return;
+        }
+        panic!("Windows link qualification could not create both link kinds: {error}");
+    }
+    let owner = Repository::initialize(&app).unwrap();
+    let main = "main".parse().unwrap();
+    let author = Identity {
+        name: b"Windows Link Fixture".to_vec(),
+        email: b"fixture@example.test".to_vec(),
+        seconds: 1,
+        offset_minutes: 0,
+    };
+    let plan = |path: &str, variant: &str, prefix: &str, options: &str| {
+        fs::write(app.join(path), format!(
+            "schema=1\nname='checked-link-source'\n{variant}[[tasks]]\nname='consume'\nargv=[{exe},'checked-relative-links','{prefix}'{options}\noutputs=['result.txt']\n"
+        )).unwrap();
+    };
+    plan("native.toml", "", ".", "]");
+    plan("project-serial.toml", "", "app", "]");
+    plan("project-full.toml", "isolated_jobs=2\n", "app", "]");
+    plan(
+        "project-projected.toml",
+        "isolated_jobs=2\n",
+        "app",
+        ",'ordinary-only']\ninputs=['app/assets/item.txt','lib/pin.txt']\ninputs_only=true",
+    );
+    plan(
+        "project-unadmitted.toml",
+        "isolated_jobs=2\n",
+        "app",
+        ",'ordinary-only']\ninputs=['app/direct','lib/pin.txt']\ninputs_only=true",
+    );
+    owner
+        .stage_files_and_links(
+            [
+                "assets/item.txt",
+                "direct",
+                "relative-dir",
+                "view/deep/nested",
+                "native.toml",
+                "project-serial.toml",
+                "project-full.toml",
+                "project-projected.toml",
+                "project-unadmitted.toml",
+            ]
+            .map(|p| p.parse().unwrap())
+            .to_vec(),
+        )
+        .unwrap();
+    let app_pin = owner
+        .commit_staged(
+            &main,
+            author.clone(),
+            b"checked pinned app and pipelines".to_vec(),
+        )
+        .unwrap();
+
+    let lib = home.join("lib");
+    fs::create_dir(&lib).unwrap();
+    let companion = Repository::initialize(&lib).unwrap();
+    fs::write(lib.join("pin.txt"), b"independent lib\r\n").unwrap();
+    companion
+        .stage_files(vec!["pin.txt".parse().unwrap()])
+        .unwrap();
+    let lib_pin = companion
+        .commit_staged(&main, author, b"checked companion pin".to_vec())
+        .unwrap();
+    let location = home.join("project");
+    fs::create_dir(&location).unwrap();
+    let project = Project::initialize(&location, "checked-windows-sources").unwrap();
+    for (name, repo) in [("app", &owner), ("lib", &companion)] {
+        project
+            .add_component(
+                repo,
+                ComponentSpec {
+                    name: name.to_owned(),
+                    mount: name.to_owned(),
+                    role: "source".to_owned(),
+                    requires: vec![],
+                },
+            )
+            .unwrap();
+    }
+    let tip = project
+        .prepare_snapshot(&main, None, &BTreeMap::new())
+        .and_then(|intent| project.resume_snapshot(intent.operation))
+        .unwrap()
+        .id;
+    fs::write(app.join("assets/item.txt"), b"uncommitted app\r\n").unwrap();
+    fs::remove_file(app.join("direct")).unwrap();
+    fs::write(lib.join("pin.txt"), b"uncommitted lib\r\n").unwrap();
+    let command = |at: &Path, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .arg("--at")
+            .arg(at)
+            .arg("--json")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let native = command(&app, &["pipeline", "run", "native.toml", "--trusted-host"]);
+    assert!(native.status.success(), "{native:?}");
+    let native: Value = serde_json::from_slice(&native.stdout).unwrap();
+    assert_eq!(native["run"]["history"], app_pin.to_string());
+
+    let id = tip.to_string();
+    let mut accepted_artifact = None;
+    for (i, file) in [
+        "project-serial.toml",
+        "project-full.toml",
+        "project-projected.toml",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let out = command(
+            &location,
+            &[
+                "pipeline",
+                "run",
+                file,
+                "--trusted-host",
+                "--snapshot",
+                &id,
+                "--component",
+                "app",
+            ],
+        );
+        assert!(out.status.success(), "{file}: {out:?}");
+        let value: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let run = &value["run"];
+        assert_eq!(run["history"], id);
+        assert_eq!(run["full_coverage"], false);
+        let store = RunStore::open_read_only(&location.join(".ravel-project")).unwrap();
+        let outputs = store
+            .run_artifacts(run["id"].as_str().unwrap().parse().unwrap())
+            .unwrap();
+        assert_eq!(outputs.len(), 1);
+        let artifact = &outputs[0].1.id;
+        assert_eq!(
+            accepted_artifact.get_or_insert_with(|| artifact.clone()),
+            artifact
+        );
+        let read = home.join(format!("verified-result-{i}"));
+        store
+            .materialize_artifact(artifact.parse().unwrap(), &read)
+            .unwrap();
+        assert_eq!(
+            fs::read(read.join("result.txt")).unwrap(),
+            b"pinned app\r\nindependent lib\r\n"
+        );
+    }
+    let store = RunStore::open_read_only(&location.join(".ravel-project")).unwrap();
+    let previous = store
+        .recent(10)
+        .unwrap()
+        .into_iter()
+        .map(|run| run.id)
+        .collect::<std::collections::BTreeSet<_>>();
+    let refused = command(
+        &location,
+        &[
+            "pipeline",
+            "run",
+            "project-unadmitted.toml",
+            "--trusted-host",
+            "--snapshot",
+            &id,
+            "--component",
+            "app",
+        ],
+    );
+    assert!(!refused.status.success(), "{refused:?}");
+    let store = RunStore::open_read_only(&location.join(".ravel-project")).unwrap();
+    let rejected: Vec<_> = store
+        .recent(10)
+        .unwrap()
+        .into_iter()
+        .filter(|run| !previous.contains(&run.id))
+        .collect();
+    assert_eq!(rejected.len(), 1);
+    let rejected = &rejected[0];
+    assert_eq!(rejected.state, "failed");
+    assert!(store.run_artifacts(rejected.id).unwrap().is_empty());
+    assert_eq!(owner.read_branch(&main).unwrap(), Some(app_pin));
+    assert_eq!(companion.read_branch(&main).unwrap(), Some(lib_pin));
+    assert_eq!(project.snapshot_ref(&main).unwrap(), Some(tip));
+}

@@ -25,6 +25,10 @@ on:
       - 'src/deployment_events.rs'
       - 'src/run_store.rs'
       - 'src/io.rs'
+      - 'src/materialize.rs'
+      - 'src/materialize/linked_export.rs'
+      - 'src/isolated_tasks.rs'
+      - 'src/isolated_tasks/checked_links.rs'
       - 'src/lib.rs'
       - 'src/main.rs'
       - 'tests/build_info.rs'
@@ -52,4 +56,6 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install 1.85.1 --profile minimal
       - name: Check exact tasks, artifacts, logs and owner recovery
+        env:
+          RAVEL_REQUIRE_WINDOWS_LINKS: '1'
         run: python scripts/qualify-windows.py --lane pipeline

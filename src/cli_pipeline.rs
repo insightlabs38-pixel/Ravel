@@ -1410,7 +1410,7 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
                         .with_artifact_byte_budget(*output_budget)
                         .run_windows_focused(&plan, &impact, |at| match &context {
                             Source::Native(repo) => repo
-                                .materialize(&Revision::Commit(plan.history), at)
+                                .materialize_run_source(&Revision::Commit(plan.history), at)
                                 .map(|_| ()),
                             Source::Project(project) => project
                                 .materialize_snapshot(&SnapshotSelector::Id(plan.history), at)
@@ -1426,7 +1426,7 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
                             RunStore::open(&context.metadata(), true)?
                                 .with_artifact_byte_budget(*output_budget)
                                 .run_windows_trusted(&plan, *retry_of, |at| {
-                                    repo.materialize(&Revision::Commit(plan.history), at)
+                                    repo.materialize_run_source(&Revision::Commit(plan.history), at)
                                         .map(|_| ())
                                 })?
                         }

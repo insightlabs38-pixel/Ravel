@@ -51,6 +51,32 @@ fn main() -> io::Result<()> {
             fs::write("index.html", b"native Windows spooled site")?;
             fs::File::create("wide.bin")?.set_len(34 << 20)
         }
+        Some("checked-relative-links") => {
+            let root = env::args().nth(2).ok_or_else(|| io::Error::other("missing source mount"))?;
+            let root = std::path::Path::new(&root);
+            let pinned = fs::read(root.join("assets/item.txt"))?;
+            let file = root.join("direct");
+            let folder = root.join("relative-dir");
+            let nested = root.join("view/deep/nested");
+            if env::args().nth(3).as_deref() == Some("ordinary-only") {
+                if fs::exists(&file)? || fs::exists(&folder)? || fs::exists(&nested)? {
+                    return Err(io::Error::other("declared-only task received omitted links"));
+                }
+            } else if !fs::symlink_metadata(&file)?.file_type().is_symlink()
+                || !fs::symlink_metadata(&folder)?.file_type().is_symlink()
+                || fs::read(file)? != pinned
+                || fs::read(folder.join("item.txt"))? != pinned
+                || !fs::symlink_metadata(&nested)?.file_type().is_symlink()
+                || fs::read(nested)? != pinned
+            {
+                return Err(io::Error::other("checked source link identity or target was not preserved"));
+            }
+            let mut result = pinned;
+            if root != std::path::Path::new(".") {
+                result.extend(fs::read("lib/pin.txt")?);
+            }
+            fs::write("result.txt", result)
+        }
         Some("compose" | "compose-projected") => {
             if env::args().nth(1).as_deref() == Some("compose-projected")
                 && ["app/pipeline.toml", "app/omitted.bin", "lib/omitted.bin"]

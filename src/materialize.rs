@@ -25,6 +25,8 @@ use uuid::Uuid;
 mod linked_export;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub use linked_export::MaterializedWithLinks;
+#[cfg(windows)]
+pub(crate) use linked_export::create_windows_link;
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod bound_gitlinks;
@@ -106,7 +108,7 @@ impl Repository {
         revision: &Revision,
         into: &Path,
     ) -> io::Result<Materialized> {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         {
             let found = self.inspect_revision(revision)?;
             let mut manifest = Manifest::collect_with_links(
@@ -128,7 +130,7 @@ impl Repository {
             let result = linked_export::write_checked(self, found.id, manifest, into, &links)?;
             Ok(result.tree)
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         self.materialize(revision, into)
     }
 
@@ -436,7 +438,7 @@ impl Repository {
         // Every component is checked as a separate manifest. A link cannot
         // resolve in a neighboring mount just because both are in this Project.
         // The caller publishes the whole Project from its private stage.
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         {
             let mut manifest = Manifest::collect_with_links(
                 verified.tree,
@@ -454,7 +456,7 @@ impl Repository {
             }
             Ok(receipt)
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         {
             let manifest = Manifest::collect(self, verified.tree, None)?;
             self.write_materialized(found.id, manifest, into, true)
