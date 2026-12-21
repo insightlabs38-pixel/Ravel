@@ -157,6 +157,20 @@ ravel materialize tag:baseline --into ../baseline-files
 ravel verify --deep --revision tag:baseline
 ```
 
+To inspect a wide branch inventory, request one sorted page at a time:
+
+```sh
+ravel --json branch --limit 64
+ravel --json branch --limit 64 --after=review
+```
+
+Pass the previous page's `next_after` as the next cursor and stop when
+it is null. The cursor is an exclusive branch name, so reading can continue
+even if that name has since been deleted. Each page includes the active
+branch and its tip as observed together, even when that name is outside
+the page. Separate pages observe live state: they are not a frozen ref set.
+Use a verified archive for exact ref-set preservation.
+
 Creating a branch does not switch to it. Materializing into a fresh
 directory neither moves a branch nor changes the current index. Use
 `--path` to export selected paths when the recipient does not need an

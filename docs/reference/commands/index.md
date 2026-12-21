@@ -50,7 +50,7 @@ Commands:
   patch             Export or stage a portable exact file delta without rewriting the worktree
   remote            Exchange native histories through an explicit filesystem location
   bundle            Exchange a native commit and its complete closure
-  git               Import/export complete local Git repositories without executing Git
+  git               Inspect and exchange native history with local Git repositories
   op                Inspect or reverse a recorded repository operation
   reflog            Show audited changes to one branch tip
   merge             Merge a commit or recover a pending merge

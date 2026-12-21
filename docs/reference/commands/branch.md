@@ -17,6 +17,8 @@ Options:
       --from <FROM>                    An existing branch, tag:NAME, commit:FULL_ID, or @ for the current tip
       --json                           Emit versioned JSON instead of human-readable output
       --object-budget <OBJECT_BUDGET>  Logical object limit for the complete deep proof
+      --limit <LIMIT>                  Return one live page of 1–1000 committed branches
+      --after <AFTER>                  Start strictly after this exact name, even if it no longer exists
   -h, --help                           Print help
 ```
 

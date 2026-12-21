@@ -58,11 +58,52 @@ pub enum RefUpdate {
 }
 
 #[derive(Debug)]
+pub struct BranchPage {
+    pub current: BranchName,
+    pub current_tip: Option<ObjectId>,
+    pub branches: Vec<(BranchName, ObjectId)>,
+    pub next_after: Option<BranchName>,
+}
+
+#[derive(Debug)]
 pub struct BranchRename {
     pub operation: uuid::Uuid,
     pub commit: ObjectId,
     pub active_renamed: bool,
     pub default_renamed: bool,
+}
+
+fn read_branch_rows(
+    c: &rusqlite::Connection,
+    after: Option<&BranchName>,
+    max_rows: usize,
+) -> io::Result<Vec<(BranchName, ObjectId)>> {
+    let sql = if after.is_some() {
+        "SELECT name,object_id FROM refs WHERE namespace='branch' AND name>?1 ORDER BY name LIMIT ?2"
+    } else {
+        "SELECT name,object_id FROM refs WHERE namespace='branch' ORDER BY name LIMIT ?1"
+    };
+    let mut query = c.prepare(sql).map_err(sql_error)?;
+    let mut rows = if let Some(after) = after {
+        query.query(params![after.as_str(), max_rows])
+    } else {
+        query.query(params![max_rows])
+    }
+    .map_err(sql_error)?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next().map_err(sql_error)? {
+        let name: String = row.get(0).map_err(sql_error)?;
+        let raw: Vec<u8> = row.get(1).map_err(sql_error)?;
+        let name = name.parse().map_err(io::Error::other)?;
+        let id = raw.try_into().map(ObjectId).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid stored branch object ID",
+            )
+        })?;
+        out.push((name, id));
+    }
+    Ok(out)
 }
 
 impl Repository {
@@ -72,31 +113,43 @@ impl Repository {
     }
 
     pub fn branches(&self) -> io::Result<Vec<(BranchName, ObjectId)>> {
+        const MAX_BRANCHES: usize = 100_000;
+        // Keep the established full listing limit. The SQL admission is
+        // a row budget, not a repository-size ceiling.
+        let cap = MAX_BRANCHES;
         let c = database(&self.info().root.join(".ravel"), false)?;
-        let mut query = c
-            .prepare("SELECT name,object_id FROM refs WHERE namespace='branch' ORDER BY name")
-            .map_err(sql_error)?;
-        let rows = query
-            .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
-            })
-            .map_err(sql_error)?;
-        let mut out = Vec::new();
-        for row in rows {
-            let (name, raw) = row.map_err(sql_error)?;
-            let name = name.parse().map_err(io::Error::other)?;
-            let id = raw.try_into().map(ObjectId).map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "invalid stored branch object ID",
-                )
-            })?;
-            out.push((name, id));
-            if out.len() > 100_000 {
-                return invalid("branch listing exceeds the current output limit");
-            }
+        let out = read_branch_rows(&c, None, cap + 1)?;
+        if out.len() > cap {
+            return invalid("branch listing exceeds the current output limit; use branch --limit");
         }
         Ok(out)
+    }
+
+    /// Observe a bounded live branch page and active branch in one
+    /// catalog read. The lexical cursor is not a frozen ref-set identity.
+    pub fn branch_page(&self, after: Option<&BranchName>, limit: u16) -> io::Result<BranchPage> {
+        if !(1..=1000).contains(&limit) {
+            return invalid("branch page limit must be between 1 and 1000");
+        }
+        let mut c = database(&self.info().root.join(".ravel"), false)?;
+        let tx = c.transaction().map_err(sql_error)?;
+        let current = crate::workspace::active_branch(&tx)?;
+        let current_tip = read_branch(&tx, &current)?;
+        let cap = usize::from(limit);
+        let mut branches = read_branch_rows(&tx, after, cap + 1)?;
+        let next_after = if branches.len() > cap {
+            branches.pop();
+            branches.last().map(|(name, _)| name.clone())
+        } else {
+            None
+        };
+        tx.commit().map_err(sql_error)?;
+        Ok(BranchPage {
+            current,
+            current_tip,
+            branches,
+            next_after,
+        })
     }
 
     pub fn compare_and_set_branch(

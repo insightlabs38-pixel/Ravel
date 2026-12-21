@@ -17,7 +17,7 @@ Options:
       --into <INTO>    New directory to create; an existing path is never overwritten
       --json           Emit versioned JSON instead of human-readable output
       --path <PATHS>   Select exact root-relative files or directories; repeat as needed
-      --safe-links     Preserve bounded in-export symbolic links in a fresh Linux or macOS directory
+      --safe-links     Preserve checked relative symbolic links within a fresh export
       --literal-links  Export stored link target bytes as ordinary files; never create or follow links
       --exact-case     Preserve case-distinct ordinary files in a fresh directory when the receiver can represent them
   -h, --help           Print help

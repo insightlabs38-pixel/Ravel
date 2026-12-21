@@ -259,6 +259,12 @@ enum LocalCommand {
         /// Logical object limit for the complete deep proof.
         #[arg(long, requires = "name")]
         object_budget: Option<usize>,
+        /// Return one live page of 1–1000 committed branches.
+        #[arg(long, conflicts_with_all = ["name", "from"], value_parser = clap::value_parser!(u16).range(1..=1000))]
+        limit: Option<u16>,
+        /// Start strictly after this exact name, even if it no longer exists.
+        #[arg(long, requires = "limit")]
+        after: Option<ravel::refs::BranchName>,
     },
     /// Rename a committed branch under an exact-tip guard, without moving working files.
     BranchRename {
@@ -332,7 +338,7 @@ enum LocalCommand {
         /// Select exact root-relative files or directories; repeat as needed.
         #[arg(long = "path")]
         paths: Vec<ravel::path::RepoPath>,
-        /// Preserve bounded in-export symbolic links in a fresh Linux or macOS directory.
+        /// Preserve checked relative symbolic links within a fresh export.
         #[arg(long)]
         safe_links: bool,
         /// Export stored link target bytes as ordinary files; never create or follow links.
@@ -416,7 +422,7 @@ enum ExchangeCommand {
         #[command(subcommand)]
         command: cli_bundle::BundleCommand,
     },
-    /// Import/export complete local Git repositories without executing Git.
+    /// Inspect and exchange native history with local Git repositories.
     Git {
         #[command(subcommand)]
         command: GitCommand,
@@ -1391,7 +1397,16 @@ fn main() -> ExitCode {
             name,
             from,
             object_budget,
-        }) => branch(&cli, name.as_ref(), from.as_ref(), *object_budget),
+            limit,
+            after,
+        }) => branch(
+            &cli,
+            name.as_ref(),
+            from.as_ref(),
+            *object_budget,
+            *limit,
+            after.as_ref(),
+        ),
         Command::Local(LocalCommand::BranchRename { old, new, expect }) => {
             rename_branch(&cli, old, new, *expect)
         }
@@ -4437,13 +4452,15 @@ fn branch(
     name: Option<&ravel::refs::BranchName>,
     from: Option<&ravel::selector::Revision>,
     object_budget: Option<usize>,
+    limit: Option<u16>,
+    after: Option<&ravel::refs::BranchName>,
 ) -> io::Result<()> {
     use ravel::refs::RefUpdate;
     let repo = repository_at(cli)?;
-    let default = repo.current_branch()?;
     let mut out = io::stdout().lock();
     if let Some(name) = name {
         use ravel::selector::Revision;
+        let default = repo.current_branch()?;
         let branch_tip = |source| {
             repo.read_branch(source)?.ok_or_else(|| {
                 io::Error::new(io::ErrorKind::NotFound, "source branch has no commits")
@@ -4478,27 +4495,50 @@ fn branch(
                 "--from requires a new branch name",
             ));
         }
-        let rows = repo.branches()?;
+        let (current, unborn, rows, current_tip, next_after) = if let Some(limit) = limit {
+            let page = repo.branch_page(after, limit)?;
+            (
+                page.current,
+                page.current_tip.is_none(),
+                page.branches,
+                page.current_tip,
+                page.next_after,
+            )
+        } else {
+            let current = repo.current_branch()?;
+            let branches = repo.branches()?;
+            let unborn = !branches.iter().any(|(name, _)| name == &current);
+            (current, unborn, branches, None, None)
+        };
         if cli.json {
             let rows: Vec<_> = rows
                 .iter()
                 .map(|(name, id)| json!({"name":name.as_str(),"tip":id.to_string()}))
                 .collect();
-            writeln!(
-                out,
-                "{}",
-                json!({"schema":1,"current":default.as_str(),"branches":rows})
-            )
+            let mut report = json!({"schema":1,"current":current.as_str(),"branches":rows});
+            if limit.is_some() {
+                report["next_after"] =
+                    json!(next_after.as_ref().map(ravel::refs::BranchName::as_str));
+                report["current_tip"] = json!(current_tip.map(|id| id.to_string()));
+            }
+            writeln!(out, "{report}")
         } else {
-            if !rows.iter().any(|(name, _)| name == &default) {
-                writeln!(out, "* {} (unborn)", default.as_str())?;
+            if unborn {
+                writeln!(out, "* {} (unborn)", current.as_str())?;
             }
             for (name, id) in rows {
                 writeln!(
                     out,
                     "{} {} {id}",
-                    if name == default { '*' } else { ' ' },
+                    if name == current { '*' } else { ' ' },
                     name.as_str()
+                )?;
+            }
+            if let (Some(limit), Some(next)) = (limit, next_after) {
+                writeln!(
+                    out,
+                    "Next page: branch --limit {limit} --after={}",
+                    next.as_str()
                 )?;
             }
             Ok(())
