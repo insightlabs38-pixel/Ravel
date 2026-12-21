@@ -90,6 +90,9 @@ pub(super) enum WorkspaceCommand {
         reference: ravel::refs::BranchName,
         #[arg(long)]
         expect: ObjectId,
+        /// Carry independent committed edits from this exact older workspace base.
+        #[arg(long)]
+        reconcile_from: Option<ObjectId>,
     },
     /// Project selected Git LFS payloads from one pinned view and approved offline store.
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -162,10 +165,11 @@ pub(super) fn run(
             name,
             reference,
             expect,
+            reconcile_from,
         } => crate::cli_snapshot::output_intent(
             cli,
             out,
-            &p.propose_workspace(name, reference, *expect)?,
+            &p.propose_workspace_from(name, reference, *expect, reconcile_from.unwrap_or(*expect))?,
         ),
         WorkspaceCommand::Create { name, from } => one(cli, out, &p.create_workspace(name, from)?),
         WorkspaceCommand::Open { name } => one(cli, out, &p.select_workspace(name)?),

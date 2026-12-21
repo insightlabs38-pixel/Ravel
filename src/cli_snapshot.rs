@@ -697,6 +697,12 @@ pub(super) fn output_intent(
         if let Some(workspace) = intent.workspace_origin {
             writeln!(out, "Captured from independent workspace {workspace}")?;
         }
+        if let Some(base) = intent.workspace_base {
+            writeln!(
+                out,
+                "Reconciled committed workspace edits from Snapshot {base}"
+            )?;
+        }
         Ok(())
     }
 }
@@ -707,6 +713,9 @@ fn intent_json(intent: &SnapshotIntent) -> Value {
        "snapshot":snapshot_json(&intent.snapshot)});
     if let Some(workspace) = intent.workspace_origin {
         result["workspace_origin"] = json!(workspace);
+    }
+    if let Some(base) = intent.workspace_base {
+        result["workspace_base"] = json!(base.to_string());
     }
     result
 }

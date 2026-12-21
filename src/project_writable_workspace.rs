@@ -367,15 +367,43 @@ mod provision {
             reference: &BranchName,
             expected: ObjectId,
         ) -> io::Result<crate::snapshots::SnapshotIntent> {
+            self.propose_workspace_from(name, reference, expected, expected)
+        }
+
+        /// Carry committed changes from an independently named, exact older
+        /// view onto a descendant Project tip. Never infer same-owner merges.
+        pub fn propose_workspace_from(
+            &self,
+            name: &str,
+            reference: &BranchName,
+            expected: ObjectId,
+            workspace_base: ObjectId,
+        ) -> io::Result<crate::snapshots::SnapshotIntent> {
             let view = self.workspace(Some(name))?;
-            if view.snapshot != expected || self.snapshot_ref(reference)? != Some(expected) {
+            if view.snapshot != workspace_base {
                 return Err(conflict(
-                    "Project ref does not match the exact workspace base",
+                    "writable workspace is not at the exact selected base",
                 ));
             }
-            let base = self.resolve_snapshot(&SnapshotSelector::Id(expected))?;
+            if self.snapshot_ref(reference)? != Some(expected) {
+                return Err(conflict(
+                    "Project ref does not match the exact expected tip",
+                ));
+            }
+            let base = self.resolve_snapshot(&SnapshotSelector::Id(workspace_base))?;
+            let published = if workspace_base == expected {
+                base.clone()
+            } else {
+                let tip = self.resolve_snapshot(&SnapshotSelector::Id(expected))?;
+                if !self.prove_snapshot_ancestor(&tip, workspace_base, 4096)? {
+                    return Err(conflict(
+                        "expected Project tip is not a verified descendant of the workspace base",
+                    ));
+                }
+                tip
+            };
             let manifest = self.manifest()?;
-            if manifest.id != base.manifest {
+            if manifest.id != base.manifest || manifest.id != published.manifest {
                 return Err(conflict(
                     "Project composition changed since workspace provisioning",
                 ));
@@ -397,7 +425,13 @@ mod provision {
                 .iter()
                 .map(|component| (component.id, component))
                 .collect();
-            let mut overrides = BTreeMap::new();
+            let published_pins: BTreeMap<_, _> = published
+                .pins
+                .iter()
+                .map(|pin| (pin.component, pin))
+                .collect();
+            let mut edits = Vec::new();
+            let mut conflicts = Vec::new();
             for pin in &base.pins {
                 let component = by_id
                     .get(&pin.component)
@@ -407,20 +441,40 @@ mod provision {
                 }
                 let checkout = physical.repository(&component.name, pin.repository)?;
                 let revision = checkout.inspect_revision(&crate::selector::Revision::Current)?;
-                if revision.id == pin.commit {
+                let incoming = published_pins.get(&pin.component).ok_or_else(|| {
+                    invalid("published Snapshot is missing a workspace component")
+                })?;
+                if revision.id == pin.commit || revision.id == incoming.commit {
                     continue;
                 }
-                let owner = bound_repository(&local, pin.component, pin.repository)?;
-                bundle::copy_local_objects(&checkout, &owner, revision.id, Some(pin.commit))?;
-                overrides.insert(
-                    component.name.clone(),
-                    crate::selector::Revision::Commit(revision.id),
-                );
+                if workspace_base != expected && incoming.commit != pin.commit {
+                    conflicts.push(format!(
+                        "{} (workspace {}, published {}, base {})",
+                        component.name, revision.id, incoming.commit, pin.commit
+                    ));
+                } else {
+                    edits.push((component.name.clone(), checkout, *pin, revision.id));
+                }
             }
-            if overrides.is_empty() {
+            if !conflicts.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    format!(
+                        "workspace and published Snapshot changed the same component: {}; reconcile those component histories explicitly",
+                        conflicts.join("; ")
+                    ),
+                ));
+            }
+            if edits.is_empty() {
                 return Err(conflict(
                     "workspace has no committed component changes to propose",
                 ));
+            }
+            let mut overrides = BTreeMap::new();
+            for (name, checkout, pin, commit) in edits {
+                let owner = bound_repository(&local, pin.component, pin.repository)?;
+                bundle::copy_local_objects(&checkout, &owner, commit, Some(pin.commit))?;
+                overrides.insert(name, crate::selector::Revision::Commit(commit));
             }
             self.prepare_snapshot_from_writable_workspace(
                 reference,
@@ -428,6 +482,7 @@ mod provision {
                 &overrides,
                 view.id,
                 manifest.id,
+                workspace_base,
             )
         }
 

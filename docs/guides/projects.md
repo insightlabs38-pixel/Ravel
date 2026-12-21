@@ -143,3 +143,33 @@ runs these standalone and two-owner examples in disposable storage and
 checks independent file bytes. See [Changes and Change Sets](changes.md)
 for preserving draft authorship or rehearsing several coordinated
 proposals together.
+
+### Carry committed workspace edits onto a newer Project Snapshot
+
+If a coworker already published an independent component change,
+the ordinary workspace proposal refuses a stale base. After reviewing
+the new composition, explicitly select both the old workspace Snapshot
+and the current published tip:
+
+```sh
+ravel --at review project workspace propose edit-app --ref main \
+  --expect NEW_SNAPSHOT --reconcile-from ORIGINAL_WORKSPACE_SNAPSHOT
+```
+
+The current ref must be an exact verified descendant of the older
+workspace's pin under the same Project manifest. The intent carries
+committed local edits from the selected writable checkouts and
+preserves independent changes already included in the newer Project
+tip. If both sources changed the same owner's pin to different commits,
+the command refuses before preparing anything and reports both inputs.
+Reconcile that component's histories explicitly rather than using this
+command to choose a winner. Owners omitted from the workspace are
+retained at the target Snapshot's pins.
+
+The result is still only an exact proposal. It records source workspace
+and old Snapshot provenance, does not advance either checkout or the
+Project ref, and leaves dirty working files alone. Use the normal
+qualification and publication workflow on the exact reconciled
+candidate. A [Ravel and QOI rehearsal](../internal/development/planning/research/vcs/WORKSPACE_RECONCILE_RAVEL_QOI.json)
+recovered both intended committed edits and excluded uncommitted
+bytes while preserving the original checkout.
