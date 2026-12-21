@@ -1316,10 +1316,10 @@ impl SelectedBankWorkspace {
     }
 
     #[cfg(feature = "s3")]
-    pub(crate) fn can_share_full_outputs(&self) -> bool {
-        self.manifest_selection.is_none()
-            && self.selected_paths.is_empty()
-            && self.components.len() > 1
+    pub(crate) fn can_reuse_outputs(&self) -> bool {
+        self.manifest_selection.is_some()
+            || !self.selected_paths.is_empty()
+            || self.components.len() > 1
     }
 }
 
@@ -1722,23 +1722,24 @@ pub(crate) fn export_banked_component_profile(
                 ));
             }
             if let Some(paths) = paths {
-                if path_manifest {
-                    return crate::materialize::private_path_manifest_plan(
+                let read_tree = |id| metadata(id, Kind::Tree);
+                let plan = if path_manifest {
+                    crate::materialize::private_path_manifest_plan(
                         selected.commit,
                         selected.tree,
                         paths,
-                        |id| metadata(id, Kind::Tree),
-                    )?
-                    .materialize(stage, blob);
-                }
-                crate::materialize::materialize_private_paths(
-                    selected.commit,
-                    selected.tree,
-                    paths,
-                    stage,
-                    |id| metadata(id, Kind::Tree),
-                    blob,
-                )
+                        read_tree,
+                    )
+                } else {
+                    crate::materialize::private_path_plan(
+                        selected.commit,
+                        selected.tree,
+                        paths,
+                        read_tree,
+                    )
+                }?;
+                plan.with_readable_files(readable_tree)
+                    .materialize(stage, blob)
             } else {
                 crate::materialize::materialize_private_tree(
                     selected.commit,

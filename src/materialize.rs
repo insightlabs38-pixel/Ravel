@@ -614,6 +614,13 @@ pub(crate) fn private_path_manifest_plan(
 }
 
 impl PrivatePathPlan {
+    pub(crate) fn with_readable_files(mut self, readable: bool) -> Self {
+        if readable {
+            self.root = MaterializeRoot::PrivateTree { readable: true };
+        }
+        self
+    }
+
     pub(crate) fn blobs(&self) -> impl Iterator<Item = ObjectId> + '_ {
         self.manifest
             .entries

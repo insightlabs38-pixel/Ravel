@@ -1,0 +1,55 @@
+{
+  "analysis": "Both literal-path and path-manifest routes save exactly 14,122,347 transferred object bytes for three selected files. Two distinct files transfer exactly the same bytes before and after. Loopback wall readings vary; they do not establish a general speedup.",
+  "distinct_only_bytes": [
+    28245605,
+    28245605
+  ],
+  "each_store_and_project_offline": true,
+  "equal_source_proof": true,
+  "input_package_bytes": 14122347,
+  "input_package_sha256": "4ce21c0aa1c61c19736056801caccaf02c47f62e57995aeba997d7f4e85538d4",
+  "paired": [
+    {
+      "arm": "before",
+      "elapsed_ms": 179,
+      "transferred_descriptor_bytes": 66473,
+      "transferred_object_bytes": 42368194
+    },
+    {
+      "arm": "paths",
+      "elapsed_ms": 140,
+      "transferred_descriptor_bytes": 66473,
+      "transferred_object_bytes": 28245847
+    },
+    {
+      "arm": "manifest",
+      "elapsed_ms": 388,
+      "transferred_descriptor_bytes": 66473,
+      "transferred_object_bytes": 28245847
+    },
+    {
+      "arm": "before",
+      "elapsed_ms": 146,
+      "transferred_descriptor_bytes": 66473,
+      "transferred_object_bytes": 42368194
+    },
+    {
+      "arm": "manifest",
+      "elapsed_ms": 149,
+      "transferred_descriptor_bytes": 66473,
+      "transferred_object_bytes": 28245847
+    },
+    {
+      "arm": "paths",
+      "elapsed_ms": 116,
+      "transferred_descriptor_bytes": 66473,
+      "transferred_object_bytes": 28245847
+    }
+  ],
+  "platform": "native Linux x86-64, isolated real RustFS 1.1.0 paged project bank",
+  "qoi_git": "ffb2d2cb74a1de60819b21b939f7209aa53e91c1",
+  "receivers_have_independent_inodes": true,
+  "reproduce": "With a disposable loopback RAVEL_S3_TEST_ENDPOINT and RAVEL_S3_TEST_BUCKET, run python3 scripts/s3-selected-workspace-shared-body-holdout.py BEFORE CANDIDATE QOI_GIT QOI_COMMIT RAVEL_LINUX_PACKAGE.",
+  "scope": "The selected output copies are distinct files. An existing exact verified large Blob can be read from a private output descriptor instead of fetched again. Final write bytes, logical admission, exact selection and catalog bytes are unchanged. No Windows or macOS default change.",
+  "snapshot": "b8dcdb3a4273c9a87c007294e915064e65a62d6cd84b6f615e2381696f97c42c"
+}

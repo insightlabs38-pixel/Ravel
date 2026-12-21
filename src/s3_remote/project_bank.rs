@@ -1613,7 +1613,7 @@ impl S3Remote {
             select_banked_workspace(catalog.header().as_bytes(), project, snapshot, scope)?;
         let budget = SparseBudget::default();
         let counters = &budget;
-        let mut donors = (cfg!(target_os = "linux") && selected.can_share_full_outputs())
+        let mut donors = (cfg!(target_os = "linux") && selected.can_reuse_outputs())
             .then(WorkspaceDonors::default);
         let path_catalog = &catalog;
         let path_manifest = selected.uses_path_manifest();
@@ -2893,6 +2893,43 @@ mod tests {
         let mixed = materialize("mixed", &["alpha", "gamma"]);
         assert_eq!(one + equivalent - both, size as u64);
         assert_eq!(one + distinct, mixed);
+
+        let selected = ["alpha/large", "beta/large", "gamma/large"].map(|p| p.parse().unwrap());
+        let sparse = root.path().join("sparse-shared");
+        let (_, sparse_bytes, _) = remote
+            .export_project_workspace_paths(
+                project.info().id,
+                &branch,
+                &selected,
+                Some(snapshot.id),
+                &sparse,
+            )
+            .unwrap();
+        let manifest = root.path().join("manifest-shared");
+        let (proof, manifest_bytes, _) = remote
+            .export_project_workspace_manifest(
+                project.info().id,
+                &branch,
+                &selected,
+                Some(snapshot.id),
+                &manifest,
+            )
+            .unwrap();
+        assert_eq!(proof.manifest_selection.unwrap().paths, 3);
+        assert_eq!(sparse_bytes, one + distinct + equivalent - size as u64);
+        assert_eq!(manifest_bytes, sparse_bytes);
+        for export in [&sparse, &manifest] {
+            for (name, expected) in [("alpha", &bytes), ("beta", &bytes), ("gamma", &different)] {
+                assert_eq!(
+                    &std::fs::read(export.join(name).join("large")).unwrap(),
+                    expected
+                );
+            }
+            let a = std::fs::metadata(export.join("alpha/large")).unwrap();
+            let b = std::fs::metadata(export.join("beta/large")).unwrap();
+            use std::os::unix::fs::MetadataExt;
+            assert_ne!((a.dev(), a.ino()), (b.dev(), b.ino()));
+        }
 
         let project_id = project.info().id;
         let (_, bank) = remote
