@@ -209,3 +209,100 @@ fn cut_before_atomic_metadata_leaves_no_visible_artifact_or_pin_and_resumes() {
         assert_eq!(store.verify_artifact(f.ids[0]).unwrap().entries.len(), 2);
     }
 }
+
+#[test]
+fn local_artifact_projection_admits_only_requested_exact_files() {
+    let f = Fixture::new();
+    let store = RunStore::open(&f.metadata, true).unwrap();
+    let selected = "assets/repeat".parse().unwrap();
+    let name = "projectable".parse().unwrap();
+    store
+        .import_pinned_artifact(f.select(0, None).unwrap(), &name)
+        .unwrap();
+    store
+        .import_pinned_artifact(f.select(1, None).unwrap(), &"other".parse().unwrap())
+        .unwrap();
+    let mut entries = store.artifact(f.ids[0]).unwrap().entries;
+    let mut sibling = store.artifact(f.ids[1]).unwrap().entries.remove(0);
+    sibling.path = "omitted-sibling".into();
+    entries.push(sibling);
+    let original = identity(&entries).unwrap();
+    let mut db = store.connection().unwrap();
+    let tx = db.transaction().unwrap();
+    store_manifest(
+        &tx,
+        original,
+        &Artifact {
+            id: original.to_string(),
+            entries,
+        },
+    )
+    .unwrap();
+    tx.commit().unwrap();
+    let pool = store.output_artifact_pool().unwrap();
+    let parked = f.blobs[1].to_string();
+    fs::rename(
+        pool.root()
+            .join("objects")
+            .join(&parked[..2])
+            .join(&parked[2..]),
+        f.tree.path().join("not-present"),
+    )
+    .unwrap();
+    let check_all = f.tree.path().join("whole-unavailable");
+    assert!(store.materialize_artifact(original, &check_all).is_err());
+    assert!(!check_all.exists());
+    let root = f.tree.path();
+    let bytes = f.bodies[0].len() as u64;
+    let occupied = root.join("occupied");
+    fs::create_dir(&occupied).unwrap();
+    assert!(
+        store
+            .materialize_artifact_paths(original, &occupied, std::slice::from_ref(&selected))
+            .is_err()
+    );
+    let refused = root.join("refused");
+    for picks in [
+        vec![selected.clone(), selected.clone()],
+        vec!["assets".parse().unwrap()],
+        vec!["unavailable.txt".parse().unwrap()],
+    ] {
+        assert!(
+            store
+                .materialize_artifact_paths(original, &refused, &picks)
+                .is_err()
+        );
+    }
+    let into = root.join("narrow");
+    let store = store.with_artifact_byte_budget(Some(bytes));
+    assert!(store.materialize_artifact(original, &refused).is_err());
+    assert!(!refused.exists());
+    let result = store
+        .materialize_artifact_paths(original, &into, &[selected])
+        .unwrap();
+    assert_eq!(result.original_id, original.to_string());
+    assert_ne!(result.artifact.id, result.original_id);
+    assert_eq!(result.selected_logical_bytes, bytes);
+    assert_eq!(result.selected_unique_blob_bytes, bytes);
+    assert_eq!(result.artifact.entries.len(), 1);
+    assert_eq!(fs::read(into.join("assets/repeat")).unwrap(), f.bodies[0]);
+    assert!(!into.join("assets/main").exists());
+    let offline = root.join("projected-from-backup");
+    let projected = recover_pin_artifact_paths_expected(
+        &f.backup,
+        &"first".parse().unwrap(),
+        f.ids[0],
+        Some(f.witness),
+        &offline,
+        Some(bytes),
+        &["assets/repeat".parse().unwrap()],
+    )
+    .unwrap();
+    assert_eq!(projected.original_id, f.ids[0].to_string());
+    assert_eq!(projected.artifact, result.artifact);
+    assert_eq!(
+        fs::read(offline.join("assets/repeat")).unwrap(),
+        f.bodies[0]
+    );
+    assert!(!offline.join("assets/main").exists());
+}

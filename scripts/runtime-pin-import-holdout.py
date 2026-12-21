@@ -1,17 +1,23 @@
 #!/usr/bin/env python3
 """Restore an exact real Ravel executable as content, without its original Run."""
 import hashlib
+import ipaddress
+import os
 import json
 from pathlib import Path
 import select
 import subprocess
 import sys
 import tempfile
+import uuid
+from urllib.parse import urlsplit
 from urllib.request import ProxyHandler, build_opener
 
 binary, sample = (Path(p).resolve(strict=True) for p in sys.argv[1:3])
-assert sys.argv[3:] in ([], ["--project"])
-project = bool(sys.argv[3:])
+options = set(sys.argv[3:])
+assert options <= {"--project", "--rustfs"}
+project = "--project" in options
+rustfs = "--rustfs" in options
 scope = ("--project",) if project else ()
 runtime = ".ravel-project/runtime" if project else ".ravel/runtime"
 
@@ -61,6 +67,17 @@ with tempfile.TemporaryDirectory(prefix="ravel-pin-import-") as tmp:
     backup = cli(sender, "pipeline", "backup-artifact-pins", "--pin", "historical-build",
                  "--into", archive)["artifact_pin_backup"]
     sender.rename(root / "source-offline")
+    if rustfs:
+        address = os.environ["RAVEL_S3_TEST_ENDPOINT"]
+        endpoint = urlsplit(address)
+        assert endpoint.scheme == "http" and ipaddress.ip_address(endpoint.hostname).is_loopback
+        assert not endpoint.username and not endpoint.password and not endpoint.query
+        remote = ("remote", "s3", "--endpoint", address, "--bucket",
+                  os.environ["RAVEL_S3_TEST_BUCKET"], "--prefix", "content-pin-" + uuid.uuid4().hex)
+        cli(root, *remote, "init")
+        cli(root, *remote, "pin-backup-push", archive, "--expect", backup["backup"])
+        archive.rename(root / "original-backup-offline")
+        cli(root, *remote, "pin-backup-fetch", backup["backup"], "--into", archive)
     total = sum(e["bytes"] for e in artifact["entries"])
     args = ("pipeline", "import-artifact-pin", archive, "--pin", "historical-build",
             "--expect-artifact", artifact["id"], "--expect-backup", backup["backup"],
@@ -72,7 +89,23 @@ with tempfile.TemporaryDirectory(prefix="ravel-pin-import-") as tmp:
     retry = cli(restored, *args)["imported_artifact_pin"]
     assert not retry["created"] and retry["artifact"] == result["artifact"]
     assert result["distinct_payload_bytes"] == total - sample.stat().st_size
+    index_size = next(e["bytes"] for e in artifact["entries"] if e["path"] == "index.html")
+    from_archive = root / "archived-index"
+    from_runtime = root / "runtime-index"
+    projected = cli(restored, "pipeline", "recover-artifact-pin", archive, "--pin",
+                    "historical-build", "--expect-artifact", artifact["id"], "--expect-backup",
+                    backup["backup"], "--into", from_archive, "--select", "index.html",
+                    "--artifact-budget", str(index_size))["artifact_projection"]
+    assert projected["original_id"] == artifact["id"]
+    assert projected["artifact"]["id"] != artifact["id"]
+    assert projected["selected_logical_bytes"] == index_size
+    assert {x.name for x in from_archive.iterdir()} == {"index.html"}
     archive.rename(root / "archive-offline")
+    direct = cli(restored, "pipeline", "export-artifact", artifact["id"], "--select",
+                 "index.html", "--into", from_runtime, "--artifact-budget",
+                 str(index_size), *scope)["artifact_projection"]
+    assert projected == direct
+    assert (from_runtime / "index.html").read_bytes() == (from_archive / "index.html").read_bytes()
     recovered = root / "exact"
     cli(restored, "pipeline", "export-artifact", artifact["id"], "--into", recovered, *scope)
     for name in ("bin", "bin.copy"):
@@ -99,9 +132,10 @@ with tempfile.TemporaryDirectory(prefix="ravel-pin-import-") as tmp:
             if server.poll() is None:
                 server.kill()
     print(json.dumps(dict(
+        projected_bytes=index_size, exact_archive_and_runtime_projection=True,
         artifact=artifact["id"], backup=backup["backup"], bytes=total,
         payload_bytes=result["distinct_payload_bytes"], native_sha256=read_id(sample),
         matches_both_occurrences=True, sender_and_archive_offline=True,
         exact_budget_and_retry=True, independently_previewable=True,
-        original_run_refused=True, project_receiver=project,
+        original_run_refused=True, project_receiver=project, rustfs_archive=rustfs,
     ), sort_keys=True))

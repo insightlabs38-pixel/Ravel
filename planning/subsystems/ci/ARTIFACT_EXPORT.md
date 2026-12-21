@@ -268,6 +268,31 @@ Run ID for a Run-qualified preview. Reproduce with
 `python3 scripts/runtime-pin-import-holdout.py RAVEL BUILT_RAVEL`;
 add `--project` for the independent Project Runtime.
 
+### Export only selected local output files
+
+`ravel pipeline export-artifact ARTIFACT --select PATH --into NEW_DIR`
+verifies the original manifest, admits and verifies only the exact named
+files, and publishes a new directory containing them. Repeat `--select`
+for multiple literal paths. Paths are not globs or directory names.
+The projection has its own content identity, and its receipt names the
+original artifact separately. Unselected bodies are not verified.
+Add `--project` to read from a Project Runtime. Without `--select`,
+the existing whole-artifact command and receipt are unchanged.
+
+The same `--select PATH` works on `pipeline recover-artifact-pin DIR`.
+Keep `--expect-artifact` set to the original artifact and use
+`--expect-backup` to bind the exact archive receipt. This route
+neither reads unselected bodies nor opens a Runtime. The projected
+identity and byte counts match a local export of the same paths.
+
+The [real projection](../../research/ci/ARTIFACT_PROJECTION_RAVEL.json)
+admitted the 12-byte landing file from a 148.59 MB artifact at exactly
+12 logical bytes. Direct local and portable backup receipts were equal
+in both native receiver scopes. A third run fetched the backup from real
+RustFS with its original source and archive offline before recovering
+the same exact file. That transport fetched the whole pack; file
+projection itself did not read the unselected bodies.
+
 ### Capture a static build directory as one declared output
 
 A literal trailing slash explicitly selects an output directory. This is

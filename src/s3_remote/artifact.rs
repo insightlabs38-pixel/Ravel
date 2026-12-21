@@ -7,8 +7,8 @@ use super::{
 };
 use crate::{
     artifacts::{
-        Artifact, DEFAULT_ARTIFACT_BYTES, identity, materialize_from_exact_bodies,
-        require_output_modes,
+        Artifact, ArtifactProjection, DEFAULT_ARTIFACT_BYTES, exact_path_set,
+        materialize_from_exact_bodies, require_output_modes,
     },
     path::RepoPath,
     run_store::RunStore,
@@ -47,16 +47,6 @@ pub struct ArtifactTransfer {
     pub unique_body_bytes: u64,
     pub uploaded_body_bytes: u64,
     pub descriptor_new: bool,
-}
-
-/// A plain verified projection of content, never a Run or a full restoration
-/// receipt. The projected content has its own identity.
-#[derive(Debug, Serialize)]
-pub struct ArtifactProjection {
-    pub original_id: String,
-    pub artifact: Artifact,
-    pub selected_logical_bytes: u64,
-    pub selected_unique_blob_bytes: u64,
 }
 
 fn inventory(artifact: &Artifact, expected: ObjectId) -> io::Result<BTreeMap<ObjectId, u64>> {
@@ -230,7 +220,7 @@ impl S3Remote {
         paths: &[RepoPath],
         budget: Option<u64>,
     ) -> io::Result<ArtifactProjection> {
-        let selected = selected_paths(paths)?;
+        let selected = exact_path_set(paths)?;
         self.fetch_artifact_parts(id, into, Some(&selected), budget)
     }
 
@@ -245,7 +235,7 @@ impl S3Remote {
         let selected = if paths.is_empty() {
             None
         } else {
-            Some(selected_paths(paths)?)
+            Some(exact_path_set(paths)?)
         };
         let (artifact, stats) =
             self.fetch_artifact_checked(id, into, selected.as_ref(), budget, Some(resume))?;
@@ -321,21 +311,7 @@ impl S3Remote {
             })
             .collect::<io::Result<Vec<_>>>()?;
         let value = if let Some(selected) = selected {
-            let entries: Vec<_> = descriptor
-                .artifact
-                .entries
-                .into_iter()
-                .filter(|file| selected.contains(file.path.as_str()))
-                .collect();
-            if entries.len() != selected.len() {
-                return Err(missing(
-                    "one or more selected artifact paths are unavailable",
-                ));
-            }
-            Artifact {
-                id: identity(&entries)?.to_string(),
-                entries,
-            }
+            descriptor.artifact.select_files(selected)?
         } else {
             descriptor.artifact
         };
@@ -384,17 +360,6 @@ impl S3Remote {
             cache.as_ref().map(PartStage::stats),
         ))
     }
-}
-
-fn selected_paths(paths: &[RepoPath]) -> io::Result<std::collections::BTreeSet<&str>> {
-    let selected: std::collections::BTreeSet<_> = paths.iter().map(RepoPath::as_str).collect();
-    if selected.is_empty() || selected.len() != paths.len() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "artifact selection requires distinct paths",
-        ));
-    }
-    Ok(selected)
 }
 
 #[cfg(all(test, unix))]

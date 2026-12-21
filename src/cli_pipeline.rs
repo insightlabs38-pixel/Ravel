@@ -16,6 +16,42 @@ use std::{
 use uuid::Uuid;
 
 // Keep the portable archive arguments on separate derived builder frames.
+fn print_artifact_projection(
+    projection: ravel::artifacts::ArtifactProjection,
+    json: bool,
+) -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    if json {
+        writeln!(
+            out,
+            "{}",
+            json!({"schema":1,"artifact_projection":projection})
+        )
+    } else {
+        writeln!(
+            out,
+            "Materialized {} selected files from {}.",
+            projection.artifact.entries.len(),
+            projection.original_id
+        )
+    }
+}
+
+#[derive(Args)]
+pub(super) struct ExportArtifactArgs {
+    id: ravel::object::ObjectId,
+    #[arg(long)]
+    into: PathBuf,
+    #[arg(long)]
+    project: bool,
+    /// Maximum logical bytes to write. Defaults to 512 MiB.
+    #[arg(long)]
+    artifact_budget: Option<u64>,
+    /// Export one exact relative file instead of the whole artifact (repeatable).
+    #[arg(long = "select")]
+    files: Vec<RepoPath>,
+}
+
 #[derive(Args)]
 pub(super) struct BackupArtifactPinsArgs {
     #[arg(long, required = true)]
@@ -54,6 +90,9 @@ pub(super) struct RecoverArtifactPinArgs {
     /// Maximum logical bytes admitted for this selected output.
     #[arg(long)]
     artifact_budget: Option<u64>,
+    /// Recover one exact relative file instead of the whole pinned artifact (repeatable).
+    #[arg(long = "select")]
+    files: Vec<RepoPath>,
 }
 
 #[derive(Args)]
@@ -385,16 +424,7 @@ pub(super) enum PipelineCommand {
     /// Import one backed-up artifact as retained content, not a Run or deployment.
     ImportArtifactPin(ImportArtifactPinArgs),
     /// Export exact verified artifact files without replacing an existing destination.
-    ExportArtifact {
-        id: ravel::object::ObjectId,
-        #[arg(long)]
-        into: PathBuf,
-        #[arg(long)]
-        project: bool,
-        /// Maximum logical bytes to write. Defaults to 512 MiB.
-        #[arg(long)]
-        artifact_budget: Option<u64>,
-    },
+    ExportArtifact(ExportArtifactArgs),
     /// Serve a verified static artifact on a loopback listener.
     Preview {
         id: ravel::object::ObjectId,
@@ -1542,7 +1572,20 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
             expect_backup,
             into,
             artifact_budget,
+            files,
         }) => {
+            if !files.is_empty() {
+                let projection = ravel::artifacts::recover_pin_artifact_paths_expected(
+                    backup,
+                    pin,
+                    *expect_artifact,
+                    *expect_backup,
+                    into,
+                    *artifact_budget,
+                    files,
+                )?;
+                return print_artifact_projection(projection, cli.json);
+            }
             let recovered = ravel::artifacts::recover_pin_artifact_expected(
                 backup,
                 pin,
@@ -1717,13 +1760,20 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
                 Ok(())
             }
         }
-        PipelineCommand::ExportArtifact {
+        PipelineCommand::ExportArtifact(ExportArtifactArgs {
             id,
             into,
             project,
             artifact_budget,
-        } => {
+            files,
+        }) => {
             let context = Source::context(cli, *project)?;
+            if !files.is_empty() {
+                let projection = RunStore::open_read_only(&context.metadata())?
+                    .with_artifact_byte_budget(*artifact_budget)
+                    .materialize_artifact_paths(*id, into, files)?;
+                return print_artifact_projection(projection, cli.json);
+            }
             let artifact = RunStore::open(&context.metadata(), false)?
                 .with_artifact_byte_budget(*artifact_budget)
                 .materialize_artifact(*id, into)?;

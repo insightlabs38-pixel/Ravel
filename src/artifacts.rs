@@ -24,8 +24,8 @@ pub use census::{ArtifactCensus, ArtifactCensusIssue, ArtifactFootprint, Artifac
 pub use pin_archive::{
     ImportedArtifactPin, PinBackupReceipt, RolloutArtifactOrigin, RolloutArtifactPreview,
     RolloutArtifactPreviewProof, SelectedPinBackup, preview_rollout_artifact_backup,
-    recover_pin_artifact, recover_pin_artifact_expected, verify_pin_backup,
-    verify_pin_backup_expected,
+    recover_pin_artifact, recover_pin_artifact_expected, recover_pin_artifact_paths_expected,
+    verify_pin_backup, verify_pin_backup_expected,
 };
 #[cfg(feature = "s3")]
 pub(crate) use pin_archive::{
@@ -79,6 +79,26 @@ pub struct RunArtifactReport {
     pub usage: ArtifactUsage,
 }
 
+/// Verified selected file content, not a complete artifact or Run receipt.
+#[derive(Debug, Serialize)]
+pub struct ArtifactProjection {
+    pub original_id: String,
+    pub artifact: Artifact,
+    pub selected_logical_bytes: u64,
+    pub selected_unique_blob_bytes: u64,
+}
+
+pub(crate) fn exact_path_set(paths: &[RepoPath]) -> io::Result<std::collections::BTreeSet<&str>> {
+    let selected: std::collections::BTreeSet<_> = paths.iter().map(RepoPath::as_str).collect();
+    if selected.is_empty() || selected.len() != paths.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "artifact selection requires distinct paths",
+        ));
+    }
+    Ok(selected)
+}
+
 impl Artifact {
     /// Validate identity alone. Callers that consume bodies must separately
     /// admit logical work against the budget for that operation.
@@ -99,6 +119,27 @@ impl Artifact {
                 .ok_or_else(|| invalid("artifact payload exceeds this operation's byte budget"))
         })?;
         Ok(())
+    }
+
+    pub(crate) fn select_files(
+        self,
+        selected: &std::collections::BTreeSet<&str>,
+    ) -> io::Result<Self> {
+        let entries: Vec<_> = self
+            .entries
+            .into_iter()
+            .filter(|entry| selected.contains(entry.path.as_str()))
+            .collect();
+        if entries.len() != selected.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "one or more selected artifact paths are unavailable",
+            ));
+        }
+        Ok(Self {
+            id: identity(&entries)?.to_string(),
+            entries,
+        })
     }
 
     fn checked_identity(&self) -> io::Result<ObjectId> {
@@ -569,6 +610,51 @@ impl RunStore {
         value.require_byte_budget(self.artifact_byte_budget)?;
         let pool = LoosePool::open_existing(&self.root().join("artifact-pool"))?;
         materialize_from_pool(value, &pool, into, before_publish)
+    }
+
+    /// Project selected literal file paths from a checked immutable
+    /// manifest. Unselected payloads are neither read nor certified.
+    pub fn materialize_artifact_paths(
+        &self,
+        id: ObjectId,
+        into: &Path,
+        paths: &[RepoPath],
+    ) -> io::Result<ArtifactProjection> {
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        {
+            let selected = exact_path_set(paths)?;
+            let value = self.artifact(id)?.select_files(&selected)?;
+            value.require_byte_budget(self.artifact_byte_budget)?;
+            let mut seen = BTreeMap::new();
+            for entry in &value.entries {
+                if seen
+                    .insert(entry.blob.as_str(), entry.bytes)
+                    .is_some_and(|prior| prior != entry.bytes)
+                {
+                    return Err(invalid("selected artifact uses inconsistent Blob lengths"));
+                }
+            }
+            let selected_unique_blob_bytes = seen.values().sum();
+            let selected_logical_bytes = value.entries.iter().map(|entry| entry.bytes).sum();
+            let pool = self.output_artifact_pool()?;
+            let artifact = materialize_from_pool(value, &pool, into, || {
+                crate::bundle::restore_cut("before-artifact-projection")
+            })?;
+            Ok(ArtifactProjection {
+                original_id: id.to_string(),
+                artifact,
+                selected_unique_blob_bytes,
+                selected_logical_bytes,
+            })
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        {
+            let _ = (id, into, paths);
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "artifact projection needs atomic no-replace directory publication",
+            ))
+        }
     }
 
     /// Backend startup owns its output path and does not mount it until copy verification succeeds.

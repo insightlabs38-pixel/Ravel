@@ -523,8 +523,47 @@ pub fn recover_pin_artifact_expected(
     into: &Path,
     budget: Option<u64>,
 ) -> io::Result<Artifact> {
-    let mut selected =
-        SelectedPinBackup::open(backup, name, expect_artifact, expected_backup, budget)?;
+    let selected =
+        SelectedPinBackup::open(backup, name, expect_artifact, expected_backup, budget, None)?;
+    materialize_selected(selected, into)
+}
+
+/// Verify only the exact file closure of one identified pinned artifact.
+pub fn recover_pin_artifact_paths_expected(
+    backup: &Path,
+    name: &BranchName,
+    expect_artifact: ObjectId,
+    expected_backup: Option<ObjectId>,
+    into: &Path,
+    budget: Option<u64>,
+    files: &[RepoPath],
+) -> io::Result<ArtifactProjection> {
+    let paths = exact_path_set(files)?;
+    let picked = SelectedPinBackup::open(
+        backup,
+        name,
+        expect_artifact,
+        expected_backup,
+        budget,
+        Some(&paths),
+    )?;
+    let selected_unique_blob_bytes = picked.entries.values().sum();
+    let selected_logical_bytes = picked
+        .artifact
+        .entries
+        .iter()
+        .map(|entry| entry.bytes)
+        .sum();
+    let artifact = materialize_selected(picked, into)?;
+    Ok(ArtifactProjection {
+        original_id: expect_artifact.to_string(),
+        artifact,
+        selected_logical_bytes,
+        selected_unique_blob_bytes,
+    })
+}
+
+fn materialize_selected(mut selected: SelectedPinBackup, into: &Path) -> io::Result<Artifact> {
     materialize_from_exact_bodies(selected.artifact, into, |id, expected, out| {
         feed_selected(&mut selected.pack, id, expected, |input| {
             io::copy(input, out)?;
@@ -563,7 +602,14 @@ impl SelectedPinBackup {
         expect_backup: ObjectId,
         budget: Option<u64>,
     ) -> io::Result<Self> {
-        Self::open(backup, name, expect_artifact, Some(expect_backup), budget)
+        Self::open(
+            backup,
+            name,
+            expect_artifact,
+            Some(expect_backup),
+            budget,
+            None,
+        )
     }
 
     fn open(
@@ -572,6 +618,7 @@ impl SelectedPinBackup {
         expect_artifact: ObjectId,
         expect_backup: Option<ObjectId>,
         budget: Option<u64>,
+        paths: Option<&std::collections::BTreeSet<&str>>,
     ) -> io::Result<Self> {
         let (mut manifest, wire, directory) = open_archive(backup)?;
         require_backup_id(&wire, expect_backup)?;
@@ -591,6 +638,10 @@ impl SelectedPinBackup {
             .artifacts
             .remove(selected)
             .ok_or_else(|| invalid("selected artifact is absent from the backup"))?;
+        let artifact = match paths {
+            Some(selected) => artifact.select_files(selected)?,
+            None => artifact,
+        };
         artifact.require_byte_budget(budget.unwrap_or(DEFAULT_ARTIFACT_BYTES))?;
         let entries = artifact
             .entries
@@ -640,6 +691,11 @@ impl RunStore {
         mut selected: SelectedPinBackup,
         name: &BranchName,
     ) -> io::Result<ImportedArtifactPin> {
+        if selected.artifact.id != selected.id.to_string() {
+            return Err(invalid(
+                "a partial projection cannot replace its original artifact pin",
+            ));
+        }
         use rusqlite::TransactionBehavior;
         let mut connection = self.connection()?;
         if connection.is_readonly("main").map_err(sql_error)? {

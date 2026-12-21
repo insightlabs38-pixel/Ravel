@@ -23,7 +23,8 @@ use uuid::Uuid;
 
 mod artifact;
 mod release;
-pub use artifact::{ArtifactProjection, ArtifactTransfer};
+pub use crate::artifacts::ArtifactProjection;
+pub use artifact::ArtifactTransfer;
 pub use release::{ReleaseTransfer, RemoteReleaseAdmission};
 mod project_bank;
 pub use project_bank::{
