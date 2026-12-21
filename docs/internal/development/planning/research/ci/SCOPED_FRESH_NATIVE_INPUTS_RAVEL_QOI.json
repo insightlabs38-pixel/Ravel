@@ -18,6 +18,14 @@
     "source_bytes": 18355
   },
   "full_checkout_budget_control_refused": true,
+  "native_windows": {
+    "cases": [
+      "windows_fresh_project_run_projects_declared_inputs_only",
+      "windows_declared_native_input_does_not_substitute_a_case_alias"
+    ],
+    "commit": "3a65459b6867ff342c68aa043f47500aa3a3235eaba5bbf2dd4613a4097477c7",
+    "job": "https://github.com/insightlabs38-pixel/Ravel/actions/runs/50792935590/job/156747479242"
+  },
   "oversize_union_rejected_before_task_checkout_or_run_creation": true,
   "per_task_checkout_budget_bytes": 131072,
   "pinned_snapshot": "a17945dcb24b597b91d3fa200912e29022ab541ea40bf12450935c34b5c76d47",

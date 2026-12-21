@@ -24,7 +24,14 @@ literal or folded name, a junction source and a locked descendant.
 Earlier source and target binding and no-replace probe rows remain in the
 same directory.
 
-Next integration evidence is tracked separately from the primitive. Run
+The [exact native Windows integration job](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50794762550/job/156753690023)
+at `2ab4d7c0d60630f819aac7cc7ef0750452f63ff54da93e322e951f66c6d9687d`
+passed the two Rust primitive tests, all eight Windows checkout tests, and
+both portable CLI checkout tests. The checkout suite exercised four process
+cut positions in each direction and verified both frozen refs kept their
+identities. An open descendant prevented a mutation until it closed.
+
+To reproduce the checkout gate alone, run
 `cargo +1.85.1 test --locked --lib checkout::windows_tests::` in ordinary
 local Windows storage. The platform checks cover forward and reverse
 switches, process cuts before and after ref publication, cleanup after

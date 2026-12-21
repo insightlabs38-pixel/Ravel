@@ -22,6 +22,8 @@ jobs:
   windows:
     runs-on: windows-2022
     timeout-minutes: 12
+    env:
+      CARGO_PROFILE_TEST_DEBUG: '0'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -31,11 +33,11 @@ jobs:
         run: python scripts/windows-native-rename-binding-probe.py
       - name: Check protected cache creation and interruption on native NTFS
         run: python scripts/windows-private-resume-probe.py
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install 1.85.1 --profile minimal
       - name: Exercise the Rust primitive with real Ravel directory handles
-        env:
-          CARGO_PROFILE_TEST_DEBUG: '0'
-        run: |
-          rustup toolchain install 1.85.1 --profile minimal
-          cargo +1.85.1 test --locked --test windows_anchored_move
-          cargo +1.85.1 test --locked --lib checkout::windows_tests::
-          cargo +1.85.1 test --locked --test checkout_portable
+        run: cargo +1.85.1 test --locked --test windows_anchored_move
+      - name: Exercise native checkout journals and process recovery
+        run: cargo +1.85.1 test --locked --lib checkout::windows_tests::
+      - name: Exercise topology switch and fresh recovery through the CLI
+        run: cargo +1.85.1 test --locked --test checkout_portable
