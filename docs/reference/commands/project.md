@@ -43,6 +43,8 @@ Commands:
   release-preflight          Exercise exact trusted backend startup without activating a rollout
   release-preflight-recover  Remove interrupted preflight containers without touching serving routes
   rollout                    Manage a coherent generation of loopback static Project services
+  frame-bundle               Reframe an exact raw Project bundle for selective file recovery
+  unframe-bundle             Reconstruct and deep-check the exact canonical Project bundle
   bundle                     Export a published Snapshot and its complete portable ancestor closure
   bundle-refs                Export all or selected published refs and their exact ancestor closure
   verify-bundle-refs         Deep-check a multi-ref Project archive or thin increment in disposable scratch
@@ -64,4 +66,4 @@ Options:
 - [Part 1: `ravel project init` onward](project-1.md)
 - [Part 2: `ravel project change-set restack-plan` onward](project-2.md)
 - [Part 3: `ravel project preview-rollout-backup` onward](project-3.md)
-- [Part 4: `ravel project bundle-delta-live` onward](project-4.md)
+- [Part 4: `ravel project restore-refs` onward](project-4.md)

@@ -744,9 +744,9 @@ Options:
       --object-budget <OBJECT_BUDGET>
           Bound record headers scanned per pass across the selected repositories
       --decode-byte-budget <DECODE_BYTE_BUDGET>
-          Limit decoded input per compact pass (separate from selected output bytes)
+          Limit decoded input per compact pass or total framed read (separate from selected output)
       --metadata-budget <METADATA_BUDGET>
-          Limit retained compact planning metadata; not total resident memory
+          Limit compact planning metadata or framed directory and prefix admission
   -h, --help
           Print help
 ```

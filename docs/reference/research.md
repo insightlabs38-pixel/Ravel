@@ -33,9 +33,27 @@ pages for the selected paths. On the independent ripgrep and zlib-ng
 fixture it stored 15.30 MB versus 37.45 MB for the native compact backup.
 Four files needed 2.76 MB of encoded input; an independent reader also
 reconstructed the complete native archive byte-for-byte and passed the
-native full checker. This is a layout experiment, not a format supported
-by the CLI. The saved results count bytes, not duration, peak RAM or
+native full checker. The CLI does not accept the original research wire format. The saved results count bytes, not duration, peak RAM or
 unverified regions outside the selected paths.
+
+The [native opt-in formatter](../guides/recovery.md#reframe-an-archive-for-selective-retrieval)
+uses its own checked wire format rather than the prototype's. The
+[native run](../internal/development/planning/research/exchange/PROJECT_ARCHIVE_NATIVE_FAMILIES_RIPGREP_ZLIB_NG.json)
+stored 15.40 MB compared with 37.49 MB for the ordinary compact archive.
+It recovered the same four files from 2.80 MB of encoded data and
+31.62 MB of decoded work. Whole unframing reproduced all 376.98 MB of
+canonical bytes after the original archive and both imported repositories
+were unavailable. Both staged conversions survived an observed interruption and clean retry.
+The whole-archive checker and one-byte-short
+selection control passed. This is a source-heavy case, not a general
+compression ratio.
+
+The [mixed native trial](../internal/development/planning/research/exchange/PROJECT_ARCHIVE_NATIVE_FAMILIES_MIXED.json)
+included two actual Ravel executable revisions. The same backup stored
+51.26 MB versus 62.37 MB compact. Selecting a 91.99 MB executable as
+well as three source files read 25.08 MB encoded and decoded 120.65 MB.
+That is a smaller storage gain and considerably more decoded work. The
+native full archive still reconstructed byte-for-byte.
 
 The [evidence archive](../internal/development/planning/research/) includes
 reproducers and controls where they exist. Re-run the harness on the exact

@@ -23,6 +23,7 @@ use std::{
 use uuid::Uuid;
 
 pub mod delta;
+pub mod family_frames;
 mod fetch;
 mod offline_paths;
 #[cfg(feature = "s3")]

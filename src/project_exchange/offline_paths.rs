@@ -39,6 +39,8 @@ pub struct ProjectArchivePathExport {
     pub verified_payload_bytes: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub decoded_compact_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub family_frame_work: Option<family_frames::FamilyFrameWork>,
     pub full_archive_verified: bool,
 }
 
@@ -62,6 +64,8 @@ pub struct ArchiveWorkspacePathExport {
     pub verified_payload_bytes: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub decoded_compact_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub family_frame_work: Option<family_frames::FamilyFrameWork>,
     pub full_archive_verified: bool,
 }
 
@@ -197,7 +201,11 @@ impl IndexedArchive {
     }
 }
 
-fn decode_exact_metadata(id: ObjectId, kind: Kind, bytes: &[u8]) -> io::Result<MetadataObject> {
+pub(super) fn decode_exact_metadata(
+    id: ObjectId,
+    kind: Kind,
+    bytes: &[u8],
+) -> io::Result<MetadataObject> {
     let mut digest = object_hasher(kind as u8, bytes.len() as u64);
     digest.update(bytes);
     if digest.finalize().as_bytes() != &id.0 {
@@ -212,7 +220,7 @@ fn decode_exact_metadata(id: ObjectId, kind: Kind, bytes: &[u8]) -> io::Result<M
     Ok(value)
 }
 
-fn copy_exact_blob(
+pub(super) fn copy_exact_blob(
     body: &mut impl Read,
     out: &mut impl Write,
     id: ObjectId,
@@ -257,7 +265,10 @@ pub fn export_archive_paths(
     if request.paths.is_empty() {
         return Err(invalid("select at least one exact archive path"));
     }
-    let file = crate::io::open_regular_nofollow(input)?;
+    let mut file = crate::io::open_regular_nofollow(input)?;
+    if family_frames::is_family(&mut file)? {
+        return family_frames::recover(file, into, request);
+    }
     let count_budget = ProjectArchiveBudget {
         payload_bytes: None,
         objects: request.object_budget,
@@ -299,6 +310,7 @@ pub fn export_archive_paths(
         skipped_earlier_repository_bytes: indexed.skipped_earlier_repository_bytes,
         verified_payload_bytes: indexed.verified_payload_bytes,
         decoded_compact_bytes: None,
+        family_frame_work: None,
         full_archive_verified: false,
     })
 }
@@ -317,7 +329,10 @@ pub fn export_archive_workspace_paths(
             "archive workspace recovery requires atomic directory publication",
         ));
     }
-    let source = crate::io::open_regular_nofollow(input)?;
+    let mut source = crate::io::open_regular_nofollow(input)?;
+    if family_frames::is_family(&mut source)? {
+        return family_frames::recover_workspace(source, into, request);
+    }
     let count = ProjectArchiveBudget {
         payload_bytes: None,
         objects: request.object_budget,
@@ -367,11 +382,12 @@ pub fn export_archive_workspace_paths(
         skipped_unselected_owner_bytes: archive.skipped_earlier_repository_bytes,
         verified_payload_bytes: archive.verified_payload_bytes,
         decoded_compact_bytes: None,
+        family_frame_work: None,
         full_archive_verified: false,
     })
 }
 
-fn workspace_scope(
+pub(super) fn workspace_scope(
     input: &mut impl Read,
     request: &ArchiveWorkspaceSelection<'_>,
 ) -> io::Result<(SelectedBankWorkspace, Vec<Uuid>)> {
@@ -389,7 +405,7 @@ fn workspace_scope(
     Ok((workspace, selection.roots()?.into_keys().collect()))
 }
 
-fn path_scope(
+pub(super) fn path_scope(
     input: &mut impl Read,
     request: &ArchivePathSelection<'_>,
 ) -> io::Result<(SelectedComponent, Vec<Uuid>)> {

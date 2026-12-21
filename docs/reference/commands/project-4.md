@@ -2,6 +2,75 @@
 
 [All `project` reference sections](project.md)
 
+## `ravel project restore-refs`
+
+```text
+Restore every published ref from a multi-ref backup into a new directory
+
+Usage: ravel project restore-refs [OPTIONS] --into <INTO> <INPUT>
+
+Arguments:
+  <INPUT>  
+
+Options:
+      --at <AT>
+          Directory from which to resolve repository and project context
+      --base <BASE>
+          When INPUT is a thin increment, supply its exact base backup
+      --into <INTO>
+          
+      --json
+          Emit versioned JSON instead of human-readable output
+      --byte-budget <BYTE_BUDGET>
+          Independently admit this many decoded native object bytes
+      --object-budget <OBJECT_BUDGET>
+          Maximum typed objects across the full archive (default: one million)
+      --packed
+          Use independent verified Blob packs instead of loose restores
+      --base-byte-budget <BASE_BYTE_BUDGET>
+          Independently admit this many decoded object bytes from the base archive
+      --target-byte-budget <TARGET_BYTE_BUDGET>
+          Independently admit this many decoded object bytes from the exact target
+      --base-object-budget <BASE_OBJECT_BUDGET>
+          Independently bound typed objects in the exact input backup
+      --target-object-budget <TARGET_OBJECT_BUDGET>
+          Independently bound typed objects in the reconstructed target archive
+  -h, --help
+          Print help
+```
+
+
+## `ravel project bundle-delta`
+
+```text
+Write a compact increment from two exact multi-ref Project backup files
+
+Usage: ravel project bundle-delta [OPTIONS] --into <INTO> <BASE> <TARGET>
+
+Arguments:
+  <BASE>    
+  <TARGET>  
+
+Options:
+      --at <AT>
+          Directory from which to resolve repository and project context
+      --into <INTO>
+          
+      --base-byte-budget <BASE_BYTE_BUDGET>
+          Independently admit this many decoded object bytes from the base archive
+      --json
+          Emit versioned JSON instead of human-readable output
+      --target-byte-budget <TARGET_BYTE_BUDGET>
+          Independently admit this many decoded object bytes from the exact target
+      --base-object-budget <BASE_OBJECT_BUDGET>
+          Independently bound typed objects in the exact input backup
+      --target-object-budget <TARGET_OBJECT_BUDGET>
+          Independently bound typed objects in the reconstructed target archive
+  -h, --help
+          Print help
+```
+
+
 ## `ravel project bundle-delta-live`
 
 ```text

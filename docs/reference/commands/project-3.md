@@ -671,6 +671,68 @@ Options:
 ```
 
 
+## `ravel project frame-bundle`
+
+```text
+Reframe an exact raw Project bundle for selective file recovery
+
+Usage: ravel project frame-bundle [OPTIONS] --into <INTO> <INPUT>
+
+Arguments:
+  <INPUT>  Existing raw or family-framed Project archive, according to the command
+
+Options:
+      --at <AT>
+          Directory from which to resolve repository and project context
+      --into <INTO>
+          Write to a new archive path without replacing an existing file
+      --byte-budget <BYTE_BUDGET>
+          Admit this many exact decoded native object bytes
+      --json
+          Emit versioned JSON instead of human-readable output
+      --object-budget <OBJECT_BUDGET>
+          Bound the number of typed records in the complete archive
+      --directory-budget <DIRECTORY_BUDGET>
+          Limit the decoded frame directory independently of payload admission
+      --reconstruction-metadata <RECONSTRUCTION_METADATA>
+          Bound retained reconstruction index and verifier metadata
+      --placement-work <PLACEMENT_WORK>
+          Bound path-discovery work before writing the new representation
+  -h, --help
+          Print help
+```
+
+
+## `ravel project unframe-bundle`
+
+```text
+Reconstruct and deep-check the exact canonical Project bundle
+
+Usage: ravel project unframe-bundle [OPTIONS] --into <INTO> <INPUT>
+
+Arguments:
+  <INPUT>  Existing raw or family-framed Project archive, according to the command
+
+Options:
+      --at <AT>
+          Directory from which to resolve repository and project context
+      --into <INTO>
+          Write to a new archive path without replacing an existing file
+      --byte-budget <BYTE_BUDGET>
+          Admit this many exact decoded native object bytes
+      --json
+          Emit versioned JSON instead of human-readable output
+      --object-budget <OBJECT_BUDGET>
+          Bound the number of typed records in the complete archive
+      --directory-budget <DIRECTORY_BUDGET>
+          Limit the decoded frame directory independently of payload admission
+      --reconstruction-metadata <RECONSTRUCTION_METADATA>
+          Bound retained reconstruction index and verifier metadata
+  -h, --help
+          Print help
+```
+
+
 ## `ravel project bundle`
 
 ```text
@@ -739,75 +801,6 @@ Options:
           Use independent verified Blob packs instead of loose restores
       --base-byte-budget <BASE_BYTE_BUDGET>
           Independently admit this many decoded object bytes from the base archive
-      --target-byte-budget <TARGET_BYTE_BUDGET>
-          Independently admit this many decoded object bytes from the exact target
-      --base-object-budget <BASE_OBJECT_BUDGET>
-          Independently bound typed objects in the exact input backup
-      --target-object-budget <TARGET_OBJECT_BUDGET>
-          Independently bound typed objects in the reconstructed target archive
-  -h, --help
-          Print help
-```
-
-
-## `ravel project restore-refs`
-
-```text
-Restore every published ref from a multi-ref backup into a new directory
-
-Usage: ravel project restore-refs [OPTIONS] --into <INTO> <INPUT>
-
-Arguments:
-  <INPUT>  
-
-Options:
-      --at <AT>
-          Directory from which to resolve repository and project context
-      --base <BASE>
-          When INPUT is a thin increment, supply its exact base backup
-      --into <INTO>
-          
-      --json
-          Emit versioned JSON instead of human-readable output
-      --byte-budget <BYTE_BUDGET>
-          Independently admit this many decoded native object bytes
-      --object-budget <OBJECT_BUDGET>
-          Maximum typed objects across the full archive (default: one million)
-      --packed
-          Use independent verified Blob packs instead of loose restores
-      --base-byte-budget <BASE_BYTE_BUDGET>
-          Independently admit this many decoded object bytes from the base archive
-      --target-byte-budget <TARGET_BYTE_BUDGET>
-          Independently admit this many decoded object bytes from the exact target
-      --base-object-budget <BASE_OBJECT_BUDGET>
-          Independently bound typed objects in the exact input backup
-      --target-object-budget <TARGET_OBJECT_BUDGET>
-          Independently bound typed objects in the reconstructed target archive
-  -h, --help
-          Print help
-```
-
-
-## `ravel project bundle-delta`
-
-```text
-Write a compact increment from two exact multi-ref Project backup files
-
-Usage: ravel project bundle-delta [OPTIONS] --into <INTO> <BASE> <TARGET>
-
-Arguments:
-  <BASE>    
-  <TARGET>  
-
-Options:
-      --at <AT>
-          Directory from which to resolve repository and project context
-      --into <INTO>
-          
-      --base-byte-budget <BASE_BYTE_BUDGET>
-          Independently admit this many decoded object bytes from the base archive
-      --json
-          Emit versioned JSON instead of human-readable output
       --target-byte-budget <TARGET_BYTE_BUDGET>
           Independently admit this many decoded object bytes from the exact target
       --base-object-budget <BASE_OBJECT_BUDGET>

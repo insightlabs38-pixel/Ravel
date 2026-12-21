@@ -428,6 +428,7 @@ pub(super) fn recover(
         skipped_earlier_repository_bytes: 0,
         verified_payload_bytes: prepared.verified_payload_bytes,
         decoded_compact_bytes: Some(prepared.decoded_compact_bytes),
+        family_frame_work: None,
         full_archive_verified: false,
     })
 }
@@ -461,6 +462,7 @@ pub(super) fn recover_workspace(
         skipped_unselected_owner_bytes: 0,
         verified_payload_bytes: prepared.verified_payload_bytes,
         decoded_compact_bytes: Some(prepared.decoded_compact_bytes),
+        family_frame_work: None,
         full_archive_verified: false,
     })
 }

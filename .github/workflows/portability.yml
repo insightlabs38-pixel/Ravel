@@ -15,6 +15,7 @@ on:
       - 'src/bundle.rs'
       - 'src/io.rs'
       - 'src/project_exchange.rs'
+      - 'tests/project_family_frames.rs'
       - 'src/project_exchange/**'
       - 'src/bundle/**'
       - 'src/git_exchange.rs'

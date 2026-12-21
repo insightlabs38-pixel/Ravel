@@ -6,6 +6,13 @@ Keep storage representation research separate from logical identity. Compare imm
 
 ## Deferred engineering decisions
 
+- **Offsite family-framed archive projection.** The local explicit profile
+  reconstructs exact native bytes and verifies selected files by typed ID.
+  Preserve the ordinary compact format. A remote version must validate
+  ranged directory/frame reads with an independently pinned archive and
+  fail closed on short or replaced extents. Measure cold directory and
+  mixed binary working sets through real providers before adding it.
+
 - **Tree enumeration locality.** Decoded-tree caching within one merge correctly preserved independent mount depth and path checks. First-touch admission helped shared histories (36.1 to 28.3 ms) but retained 4.19 MB on the disjoint control and won only one of eight disjoint comparisons. Two-touch admission avoided retained decoded rows on disjoint input but still did not establish a non-regression. No default was enabled. Revisit with a cheap verified structural-overlap gate and real multi-repository ancestry traces.
 - **General shared-pool collection.** Guarded pools now compact exact duplicates, release backed-up explicit loose cohorts, and rewrite mixed packs with a caller-provided verified survivor subset. Neither an advisory census nor unguarded owners confer deletion authority. Future unified collection must fence every supported reader and writer, retain complete typed roots and recover through interrupted route changes; automatic selection and online in-place moves stay deferred.
 - **Further Git interoperability.** Complete local SHA-1/SHA-256 exchange is now qualified, including packed real histories. [Scope and exact receipts](../subsystems/exchange/GIT_EXCHANGE.md). Remote/lazy Git semantics, signed annotations and unsupported local layouts still have no implied compatibility. Treat each as a separate interoperability problem.

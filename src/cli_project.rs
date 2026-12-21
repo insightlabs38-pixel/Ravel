@@ -352,10 +352,10 @@ pub(super) struct ProjectRecoverBundlePathsArgs {
     /// Bound record headers scanned per pass across the selected repositories.
     #[arg(long)]
     object_budget: Option<usize>,
-    /// Limit decoded input per compact pass (separate from selected output bytes).
+    /// Limit decoded input per compact pass or total framed read (separate from selected output).
     #[arg(long)]
     decode_byte_budget: Option<u64>,
-    /// Limit retained compact planning metadata; not total resident memory.
+    /// Limit compact planning metadata or framed directory and prefix admission.
     #[arg(long)]
     metadata_budget: Option<u64>,
 }
@@ -627,8 +627,53 @@ impl From<DeltaBudgetArgs> for ravel::project_exchange::delta::DeltaBudgets {
     }
 }
 
+#[derive(clap::Args)]
+pub(super) struct FrameProjectArchiveArgs {
+    /// Existing raw or family-framed Project archive, according to the command.
+    input: PathBuf,
+    /// Write to a new archive path without replacing an existing file.
+    #[arg(long)]
+    into: PathBuf,
+    /// Admit this many exact decoded native object bytes.
+    #[arg(long)]
+    byte_budget: Option<u64>,
+    /// Bound the number of typed records in the complete archive.
+    #[arg(long)]
+    object_budget: Option<usize>,
+    /// Limit the decoded frame directory independently of payload admission.
+    #[arg(long)]
+    directory_budget: Option<u64>,
+    /// Bound retained reconstruction index and verifier metadata.
+    #[arg(long)]
+    reconstruction_metadata: Option<u64>,
+}
+
+impl FrameProjectArchiveArgs {
+    fn admission(
+        &self,
+        placement_work: Option<u64>,
+    ) -> ravel::project_exchange::family_frames::FamilyFrameBudget {
+        ravel::project_exchange::family_frames::FamilyFrameBudget {
+            archive: project_archive_admission(self.byte_budget, self.object_budget),
+            placement_work,
+            directory_bytes: self.directory_budget,
+            reassembly_metadata: self.reconstruction_metadata,
+        }
+    }
+}
+
 #[derive(Subcommand)]
 pub(super) enum ArchiveCommand {
+    /// Reframe an exact raw Project bundle for selective file recovery.
+    FrameBundle {
+        #[command(flatten)]
+        archive: FrameProjectArchiveArgs,
+        /// Bound path-discovery work before writing the new representation.
+        #[arg(long)]
+        placement_work: Option<u64>,
+    },
+    /// Reconstruct and deep-check the exact canonical Project bundle.
+    UnframeBundle(FrameProjectArchiveArgs),
     /// Export a published Snapshot and its complete portable ancestor closure.
     Bundle {
         #[arg(default_value = "main")]
@@ -1019,6 +1064,48 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
                 out,
                 "{}: streamed {} verified objects across {} repositories. No restore rehearsed.",
                 proof.archive.project, proof.archive.objects, proof.archive.repositories
+            )
+        };
+    }
+    use ravel::project_exchange::family_frames;
+    let frame_receipt = match command {
+        ProjectCommand::Archive(ArchiveCommand::FrameBundle {
+            archive,
+            placement_work,
+        }) => Some(family_frames::frame_bundle(
+            &archive.input,
+            &archive.into,
+            archive.admission(*placement_work),
+        )?),
+        ProjectCommand::Archive(ArchiveCommand::UnframeBundle(archive)) => Some(
+            family_frames::unframe_bundle(&archive.input, &archive.into, archive.admission(None))?,
+        ),
+        _ => None,
+    };
+    if let Some(receipt) = frame_receipt {
+        return if cli.json {
+            writeln!(
+                out,
+                "{}",
+                json!({"schema": 1, "project_archive_frame": receipt})
+            )
+        } else if let Some(framed) = receipt.compressed {
+            writeln!(
+                out,
+                "{}: deep-checked {} objects; framed {} native bytes into {} bytes across {} data frames.",
+                receipt.native.archive.project,
+                receipt.native.archive.objects,
+                receipt.native_bytes,
+                framed.stored_bytes,
+                framed.frames
+            )
+        } else {
+            writeln!(
+                out,
+                "{}: reconstructed and deep-checked {} native bytes covering {} objects.",
+                receipt.native.archive.project,
+                receipt.native_bytes,
+                receipt.native.archive.objects
             )
         };
     }
@@ -1664,6 +1751,8 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
         | ProjectCommand::Archive(ArchiveCommand::Restore { .. })
         | ProjectCommand::Archive(ArchiveCommand::BundleDelta { .. })
         | ProjectCommand::Archive(ArchiveCommand::ExpandBundle { .. })
+        | ProjectCommand::Archive(ArchiveCommand::FrameBundle { .. })
+        | ProjectCommand::Archive(ArchiveCommand::UnframeBundle(_))
         | ProjectCommand::Archive(ArchiveCommand::RestoreRefs { .. })
         | ProjectCommand::Archive(ArchiveCommand::VerifyBundleRefs { .. })
         | ProjectCommand::Archive(ArchiveCommand::VerifyBundle { .. })
