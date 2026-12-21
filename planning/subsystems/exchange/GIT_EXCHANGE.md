@@ -1393,3 +1393,8 @@ or reftable records, and returned 937 verified objects to an
 independent bare reftable repository. Ordinary files-ref worktrees
 remain covered. SHA-1 and SHA-256 tests also refuse a detached
 logical HEAD, even though the physical stub is the same.
+
+Native symbolic links can also be [authored directly on an inactive branch](../vcs/NATIVE_LINK_RECORD.md)
+without a Git sender. The original Git ancestry and the new link's exact
+target are preserved by fresh bare export. This is not in-place native
+checkout or staging of symbolic links.

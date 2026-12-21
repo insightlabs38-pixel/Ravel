@@ -41,6 +41,7 @@ pub use lfs::MaterializedLfs;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) use lfs::{LfsPlan, open_lfs_store};
 
+pub(crate) const MAX_LINK_TARGET: u64 = 4096;
 const MARKER: &str = ".ravel";
 const MAX_ENTRIES: usize = 1_000_000;
 const PATH_BUDGET: usize = 64 << 20;

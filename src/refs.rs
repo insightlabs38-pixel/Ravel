@@ -148,7 +148,24 @@ impl Repository {
         expected: ObjectId,
         proposed: ObjectId,
     ) -> io::Result<RefUpdate> {
-        self.compare_and_set_branch_checked(branch, Some(expected), proposed, None, true, None)
+        self.advance_inactive_branch_with_object_budget(branch, expected, proposed, None)
+    }
+
+    pub(crate) fn advance_inactive_branch_with_object_budget(
+        &self,
+        branch: &BranchName,
+        expected: ObjectId,
+        proposed: ObjectId,
+        object_budget: Option<usize>,
+    ) -> io::Result<RefUpdate> {
+        self.compare_and_set_branch_checked(
+            branch,
+            Some(expected),
+            proposed,
+            None,
+            true,
+            object_budget,
+        )
     }
 
     fn compare_and_set_branch_checked(

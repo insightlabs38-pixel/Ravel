@@ -273,6 +273,8 @@ enum LocalCommand {
         #[arg(long, conflicts_with = "all_parents")]
         scan_budget: Option<usize>,
     },
+    /// Commit an exact portable symbolic link on an inactive branch.
+    LinkRecord(LinkRecordArgs),
     /// Write verified immutable revision files into a new directory.
     Materialize {
         #[arg(default_value = "@")]
@@ -947,6 +949,37 @@ struct MergeArgs {
 }
 
 #[derive(Args)]
+struct LinkRecordArgs {
+    path: ravel::path::RepoPath,
+    /// Literal portable relative path to a committed ordinary file.
+    #[arg(long)]
+    target: String,
+    #[arg(long)]
+    branch: ravel::refs::BranchName,
+    #[arg(long)]
+    expect_native: ravel::object::ObjectId,
+    /// Require a fresh link path.
+    #[arg(
+        long,
+        conflicts_with = "expect_link",
+        required_unless_present = "expect_link"
+    )]
+    expect_absent: bool,
+    /// Replace only an existing Symlink carrying this exact native Blob.
+    #[arg(long)]
+    expect_link: Option<ravel::object::ObjectId>,
+    #[arg(short, long)]
+    message: String,
+    #[arg(long)]
+    author_name: Option<String>,
+    #[arg(long)]
+    author_email: Option<String>,
+    /// Bound the deep typed graph proof before inactive-branch publication.
+    #[arg(long)]
+    object_budget: Option<usize>,
+}
+
+#[derive(Args)]
 #[group(required = true, multiple = false)]
 struct SwitchArgs {
     /// Destination branch.
@@ -1100,6 +1133,7 @@ fn main() -> ExitCode {
             cli_deployment::run(&cli, *project, command)
         }
         Command::Product(ProductCommand::Change { command }) => cli_change::run(&cli, command),
+        Command::Local(LocalCommand::LinkRecord(args)) => record_link(&cli, args),
         Command::Local(LocalCommand::Materialize {
             revision,
             into,
@@ -1204,6 +1238,7 @@ fn main() -> ExitCode {
         Command::Product(ProductCommand::Deploy { .. }) => "DEPLOY",
         Command::Product(ProductCommand::Change { .. }) => "CHANGE",
         Command::Local(LocalCommand::Materialize { .. }) => "MATERIALIZE",
+        Command::Local(LocalCommand::LinkRecord(_)) => "LINK_RECORD",
         Command::Exchange(ExchangeCommand::Reflog { .. }) => "REFLOG",
         Command::Local(LocalCommand::Blame { .. }) => "BLAME",
         Command::Local(LocalCommand::Show { .. }) => "SHOW",
@@ -1454,6 +1489,34 @@ fn runtime_doctor(
         )?;
     }
     writeln!(out, "This is recorded state, not a live health probe.")
+}
+
+fn record_link(cli: &Cli, args: &LinkRecordArgs) -> io::Result<()> {
+    let proof =
+        repository_at(cli)?.record_inactive_link(ravel::native_link::LinkRecordRequest {
+            branch: &args.branch,
+            expect_native: args.expect_native,
+            expect_link: if args.expect_absent {
+                None
+            } else {
+                args.expect_link
+            },
+            path: &args.path,
+            target: &args.target,
+            author: identity(args.author_name.as_deref(), args.author_email.as_deref())?,
+            message: args.message.as_bytes().to_vec(),
+            object_budget: args.object_budget,
+        })?;
+    let mut out = io::stdout().lock();
+    if cli.json {
+        writeln!(out, "{}", json!({"schema":1,"link_record":proof}))
+    } else {
+        writeln!(
+            out,
+            "Recorded {} -> {} on {} at {}.",
+            proof.path, proof.target, proof.branch, proof.commit
+        )
+    }
 }
 
 fn verify_revision(

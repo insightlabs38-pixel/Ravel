@@ -52,6 +52,7 @@ pub mod materialize;
 pub mod merge;
 #[cfg(any(unix, windows))]
 pub mod merge_state;
+pub mod native_link;
 pub mod object;
 #[cfg(unix)]
 mod oci;

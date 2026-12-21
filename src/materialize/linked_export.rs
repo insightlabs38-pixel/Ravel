@@ -1,7 +1,6 @@
 //! Explicit fresh exports of link-bearing native trees. Not worktree switching.
 use super::*;
 
-const MAX_LINK_TARGET: u64 = 4096;
 const MAX_LINK_BYTES: usize = 16 << 20;
 
 #[derive(Debug, Serialize)]

@@ -25,6 +25,8 @@ on:
       - 'scripts/qualify-windows.py'
       - 'tests/windows_git_modes.rs'
       - 'tests/git_reftable_selection.rs'
+      - 'src/native_link.rs'
+      - 'tests/native_link_record.rs'
       - 'src/repository.rs'
       - 'src/repository_archive.rs'
       - 'tests/repository_archive.rs'

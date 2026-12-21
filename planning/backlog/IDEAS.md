@@ -68,13 +68,13 @@ Keep storage representation research separate from logical identity. Compare imm
   and attestation. A cached run using raw pointer files must not approve a
   hydrated build, and source exchange must never fetch implicitly.
 
-- **Native link authoring and checkout transitions.** Fresh Linux/macOS Git
-  import and native status can now preserve and observe checked links.
-  Staging new links requires a repository schema fence: the staged table
-  and existing worktree journal only admit ordinary file modes. Keep
-  link reads literal, reuse the checked tree policy, and qualify one
-  side of process-interrupted transitions at a time. Do not assume Windows
-  symlink privileges or treat a regular-file fallback as native link state.
+- **Staged link authoring and checkout transitions.** Native link recording
+  on an inactive branch is now available for portable committed file targets.
+  [Native link record](../subsystems/vcs/NATIVE_LINK_RECORD.md). Staging links
+  through the ordinary index still requires a schema fence; the staged table
+  and worktree journal admit only ordinary file modes. Qualify process cuts
+  before enabling in-place transitions. Windows literal export is not a
+  native symlink privilege claim.
 
 - **Duet merge follow-ups.** Recursive bases, pending status, long-text merging
   and uniquely exact ordinary-file moves now have focused native coverage.
