@@ -25,6 +25,7 @@ ulimit -s 1024
 "$binary" pipeline backup-artifact-pins --help >/dev/null
 "$binary" pipeline recover-artifact-pin --help >/dev/null
 "$binary" pipeline import-artifact-pin --help >/dev/null
+"$binary" pipeline import-artifact-pins --help >/dev/null
 "$binary" pipeline preview --help >/dev/null
 "$binary" pipeline artifact-file --help >/dev/null
 "$binary" project preview-proposal --help >/dev/null

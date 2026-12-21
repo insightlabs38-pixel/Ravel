@@ -12,9 +12,11 @@ use cap_std::fs::OpenOptionsExt;
 use rusqlite::Connection;
 use std::io::Write;
 
+mod batch_import;
 #[cfg(all(test, any(unix, windows)))]
 mod import_tests;
 mod preview;
+pub use batch_import::{AdmittedPinBackupBatch, ImportedArtifactPins};
 pub use preview::{
     RolloutArtifactPreview, RolloutArtifactPreviewProof, preview_rollout_artifact_backup,
 };

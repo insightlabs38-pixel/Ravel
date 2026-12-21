@@ -50,6 +50,16 @@ exact push-and-clone against real loopback RustFS, and native signing
 with explicit repository scope. It validated backend configuration
 and status without starting Docker. This is a private candidate.
 
+## Private static Linux candidate at fde2889
+
+Exact full source `fde2889`, 13,244,922 bytes, SHA-256
+`5f8f899a1fa5c94e5c9444cfe21ed297b50c112dc5179d041639bc8440f0a801`.
+The integrated Linux gate passed 825 tests including both reftable
+cases. An independent unpack verified the exact compiled revision, four
+optional features, no ELF interpreter or shared-library dependency,
+the 1 MiB gate, and offline two-repository recovery. The archive and
+checksum were sent privately to the owner.
+
 ## Private static Linux candidate at 7d249b4
 
 Exact full source `7d249b4`, 12,766,502 bytes, SHA-256

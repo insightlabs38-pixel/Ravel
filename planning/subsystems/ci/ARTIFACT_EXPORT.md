@@ -268,6 +268,29 @@ Run ID for a Run-qualified preview. Reproduce with
 `python3 scripts/runtime-pin-import-holdout.py RAVEL BUILT_RAVEL`;
 add `--project` for the independent Project Runtime.
 
+### Restore a whole pin set into an independent Runtime
+
+`ravel pipeline import-artifact-pins DIR --expect-backup BACKUP
+[--prefix NAMESPACE] [--project] [--distinct-byte-budget BYTES]` transfers
+all the selected backup's names at once. Use the independently saved
+backup ID. Before copying, Ravel admits the distinct payload bytes across
+the whole set and rejects already occupied names pointing to different
+artifacts. During one payload traversal it checks both decoded Blob
+identities and the exact encoded pack, then installs every manifest and
+name in one transaction. Aliases and shared files use a single stored
+body. An identical import creates no additional names.
+
+This operation imports content, not Runs, caches, deployments, or
+authority. Interrupted imports can leave checked immutable payloads,
+but never a partially visible pin set. Keep the single-pin command for
+selective recovery; the batch route verifies all pack bodies. Reproduce
+the installed offline workflow with
+`python3 scripts/runtime-pin-batch-holdout.py RAVEL BUILT_RAVEL`.
+The [real Ravel holdout](../../research/ci/RUNTIME_PIN_BATCH_RAVEL.json)
+restored three names and two artifacts with one shared executable after
+both source Runtime and backup went offline. A one-byte-short budget
+refused before creating a new Runtime.
+
 ### Recover exact file bytes across platforms
 
 `ravel pipeline artifact-file ARTIFACT PATH --into NEW_FILE` recovers

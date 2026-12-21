@@ -394,6 +394,23 @@ impl BlobPack {
     }
 
     pub(crate) fn checked_pack_identity(&mut self) -> io::Result<ObjectId> {
+        self.catalog_identity_with_install(None)
+    }
+
+    /// Verify the encoded pack and each decoded Blob while installing it
+    /// into an immutable destination pool. No metadata publication occurs.
+    pub(crate) fn install_verified_catalog(
+        &mut self,
+        expected: ObjectId,
+        pool: &LoosePool,
+    ) -> io::Result<()> {
+        if self.catalog_identity_with_install(Some(pool))? != expected {
+            return invalid("installed Blob pack differs from its exact physical identity");
+        }
+        Ok(())
+    }
+
+    fn catalog_identity_with_install(&mut self, pool: Option<&LoosePool>) -> io::Result<ObjectId> {
         self.file.seek(SeekFrom::Start(0))?;
         let mut input = DigestReader {
             input: &mut self.file,
@@ -408,13 +425,26 @@ impl BlobPack {
             let boundary = self.entries.get(n + 1).map_or(self.data_end, |e| e.offset);
             let frame = checked_frame(&mut input, encoding, entry, boundary)?;
             add_decoded(&mut decoded_total, frame.decoded)?;
-            copy_frame(
-                &mut input,
-                frame,
-                &mut io::sink(),
-                &mut self.payload,
-                &mut self.decoder,
-            )?;
+            if let Some(pool) = pool {
+                if frame.compressed {
+                    let decoded = self.decoder.bytes(&mut input, frame)?;
+                    pool.put_blob_expected(decoded, frame.decoded, frame.id)?;
+                } else {
+                    pool.put_blob_expected(
+                        (&mut input).take(frame.decoded),
+                        frame.decoded,
+                        frame.id,
+                    )?;
+                }
+            } else {
+                copy_frame(
+                    &mut input,
+                    frame,
+                    &mut io::sink(),
+                    &mut self.payload,
+                    &mut self.decoder,
+                )?;
+            }
         }
         // The index/footer were already verified on open. Include them
         // verbatim in the same physical digest, with an exact EOF check.

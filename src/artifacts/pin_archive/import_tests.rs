@@ -13,6 +13,10 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::new_with_alias(false)
+    }
+
+    fn new_with_alias(alias: bool) -> Self {
         let tree = tempfile::tempdir().unwrap();
         let sender = tree.path().join("sender");
         let metadata = tree.path().join("receiver");
@@ -47,9 +51,14 @@ impl Fixture {
         }
         let ids: [ObjectId; 2] = ids.try_into().unwrap();
         tx.commit().unwrap();
-        let pins = ["first".parse().unwrap(), "other".parse().unwrap()];
+        let mut pins = vec!["first".parse().unwrap(), "other".parse().unwrap()];
         for (pin, id) in pins.iter().zip(ids) {
             store.pin_artifact(pin, id).unwrap();
+        }
+        if alias {
+            let another: BranchName = "first-alias".parse().unwrap();
+            store.pin_artifact(&another, ids[0]).unwrap();
+            pins.push(another);
         }
         let witness = store
             .backup_artifact_pins(&pins, &backup, None)
@@ -312,4 +321,133 @@ fn local_artifact_projection_admits_only_requested_exact_files() {
         f.bodies[0]
     );
     assert!(!offline.join("assets/main").exists());
+}
+
+#[test]
+fn bulk_import_cut_child() {
+    let Some(root) = std::env::var_os("RAVEL_TEST_BULK_PIN_IMPORT") else {
+        return;
+    };
+    let root = PathBuf::from(root);
+    let expected = fs::read_to_string(root.join("bulk-id"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    let source =
+        AdmittedPinBackupBatch::open_exact(&root.join("backup"), expected, None, None).unwrap();
+    RunStore::open(&root.join("receiver"), true)
+        .unwrap()
+        .import_all_artifact_pins(source)
+        .unwrap();
+    panic!("bulk pin transaction cut did not fire");
+}
+
+#[test]
+fn bulk_import_is_exact_deduplicated_and_all_or_nothing() {
+    let f = Fixture::new_with_alias(true);
+    let budget: u64 = f.bodies.iter().map(|v| v.len() as u64).sum();
+    let open = |limit, prefix: Option<&BranchName>| {
+        AdmittedPinBackupBatch::open_exact(&f.backup, f.witness, prefix, limit)
+    };
+    assert!(open(Some(budget - 1), None).is_err());
+    assert!(!f.metadata.join("runtime").exists());
+
+    fs::write(f.tree.path().join("bulk-id"), f.witness.to_string()).unwrap();
+    let store = RunStore::open(&f.metadata, true).unwrap();
+    for cut in ["before-artifact-pins-import", "during-artifact-pins-import"] {
+        let process = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "artifacts::pin_archive::import_tests::bulk_import_cut_child",
+            ])
+            .env("RAVEL_TEST_BULK_PIN_IMPORT", f.tree.path())
+            .env("RAVEL_TEST_BUNDLE_CUT", cut)
+            .output()
+            .unwrap();
+        assert_eq!(process.status.code(), Some(81), "{process:?}");
+        assert!(
+            store
+                .artifact_retention_pins(None, 10)
+                .unwrap()
+                .pins
+                .is_empty()
+        );
+        assert!(store.verify_artifact(f.ids[0]).is_err());
+        assert!(store.verify_artifact(f.ids[1]).is_err());
+    }
+    let name = "recovered".parse().unwrap();
+    let accepted = store
+        .import_all_artifact_pins(open(Some(budget), Some(&name)).unwrap())
+        .unwrap();
+    assert_eq!(accepted.created, 3);
+    assert_eq!(accepted.manifests, 2);
+    assert_eq!(accepted.distinct_payloads, 2);
+    assert_eq!(accepted.distinct_payload_bytes, budget);
+    assert_eq!(accepted.pins[0].name, "recovered/first");
+    assert_eq!(accepted.pins[1].artifact, accepted.pins[0].artifact);
+    assert_eq!(accepted.pins[2].artifact, f.ids[1].to_string());
+    let repeat = store
+        .import_all_artifact_pins(open(None, Some(&name)).unwrap())
+        .unwrap();
+    assert_eq!(repeat.created, 0);
+    assert_eq!(
+        store.artifact_retention_pins(None, 10).unwrap().pins.len(),
+        3
+    );
+    for id in f.ids {
+        store.verify_artifact(id).unwrap();
+    }
+    let read = store.connection().unwrap();
+    for table in ["runs", "artifact_provenance"] {
+        let count: u64 = read
+            .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0, "{table}");
+    }
+
+    let conflicting = f.tree.path().join("conflicting");
+    fs::create_dir(&conflicting).unwrap();
+    let conflict = RunStore::open(&conflicting, true).unwrap();
+    conflict
+        .import_pinned_artifact(f.select(0, None).unwrap(), &"other".parse().unwrap())
+        .unwrap();
+    assert!(
+        conflict
+            .import_all_artifact_pins(open(None, None).unwrap())
+            .is_err()
+    );
+    assert_eq!(
+        conflict
+            .artifact_retention_pins(None, 10)
+            .unwrap()
+            .pins
+            .len(),
+        1
+    );
+    assert!(
+        conflict
+            .output_artifact_pool()
+            .unwrap()
+            .blob_length(f.blobs[1])
+            .is_err()
+    );
+
+    let alternate = f.tree.path().join("alternate");
+    fs::create_dir(&alternate).unwrap();
+    fs::copy(f.backup.join(MANIFEST), alternate.join(MANIFEST)).unwrap();
+    let pool = store.output_artifact_pool().unwrap();
+    BlobPack::write(&pool, f.blobs.to_vec(), &alternate.join(PAYLOAD)).unwrap();
+    let new = f.tree.path().join("reject-alternate-catalog");
+    fs::create_dir(&new).unwrap();
+    let refused = RunStore::open(&new, true).unwrap();
+    let known = AdmittedPinBackupBatch::open_exact(&alternate, f.witness, None, None).unwrap();
+    assert!(refused.import_all_artifact_pins(known).is_err());
+    assert!(
+        refused
+            .artifact_retention_pins(None, 10)
+            .unwrap()
+            .pins
+            .is_empty()
+    );
+    assert!(refused.verify_artifact(f.ids[0]).is_err());
 }

@@ -128,6 +128,22 @@ pub(super) struct ImportArtifactPinArgs {
     artifact_budget: Option<u64>,
 }
 
+#[derive(Args)]
+pub(super) struct ImportArtifactPinsArgs {
+    backup: PathBuf,
+    /// Exact complete backup ID from an independently retained receipt.
+    #[arg(long)]
+    expect_backup: ravel::object::ObjectId,
+    /// Prefix every local pin name to keep sets from different sources separate.
+    #[arg(long)]
+    prefix: Option<ravel::refs::BranchName>,
+    #[arg(long)]
+    project: bool,
+    /// Maximum distinct decoded payload bytes admitted for the entire backup.
+    #[arg(long)]
+    distinct_byte_budget: Option<u64>,
+}
+
 #[cfg(any(
     target_os = "linux",
     target_os = "macos",
@@ -436,6 +452,8 @@ pub(super) enum PipelineCommand {
     RecoverArtifactPin(RecoverArtifactPinArgs),
     /// Import one backed-up artifact as retained content, not a Run or deployment.
     ImportArtifactPin(ImportArtifactPinArgs),
+    /// Import every verified artifact pin in one transaction, without importing Runs.
+    ImportArtifactPins(ImportArtifactPinsArgs),
     /// Export exact verified artifact files without replacing an existing destination.
     ExportArtifact(ExportArtifactArgs),
     /// Extract exact bytes into an ordinary file, without applying the recorded mode.
@@ -1652,6 +1670,39 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
                     out,
                     "Retained artifact {} as {}. No Run was imported.",
                     receipt.artifact, receipt.pin
+                )
+            }
+        }
+        PipelineCommand::ImportArtifactPins(ImportArtifactPinsArgs {
+            backup,
+            expect_backup,
+            prefix,
+            project,
+            distinct_byte_budget,
+        }) => {
+            let admitted = ravel::artifacts::AdmittedPinBackupBatch::open_exact(
+                backup,
+                *expect_backup,
+                prefix.as_ref(),
+                *distinct_byte_budget,
+            )?;
+            let context = Source::context(cli, *project)?;
+            let receipt =
+                RunStore::open(&context.metadata(), true)?.import_all_artifact_pins(admitted)?;
+            let mut out = io::stdout().lock();
+            if cli.json {
+                writeln!(
+                    out,
+                    "{}",
+                    json!({"schema":1,"imported_artifact_pins":receipt})
+                )
+            } else {
+                writeln!(
+                    out,
+                    "Restored {} pins ({} new) from exact backup {}. No Run was imported.",
+                    receipt.pins.len(),
+                    receipt.created,
+                    receipt.backup
                 )
             }
         }

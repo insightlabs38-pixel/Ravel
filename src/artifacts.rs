@@ -22,10 +22,10 @@ mod tree_outputs;
 pub(crate) use census::CensusObservation;
 pub use census::{ArtifactCensus, ArtifactCensusIssue, ArtifactFootprint, ArtifactRoleCensus};
 pub use pin_archive::{
-    ImportedArtifactPin, PinBackupReceipt, RolloutArtifactOrigin, RolloutArtifactPreview,
-    RolloutArtifactPreviewProof, SelectedPinBackup, preview_rollout_artifact_backup,
-    recover_pin_artifact, recover_pin_artifact_expected, recover_pin_artifact_paths_expected,
-    verify_pin_backup, verify_pin_backup_expected,
+    AdmittedPinBackupBatch, ImportedArtifactPin, ImportedArtifactPins, PinBackupReceipt,
+    RolloutArtifactOrigin, RolloutArtifactPreview, RolloutArtifactPreviewProof, SelectedPinBackup,
+    preview_rollout_artifact_backup, recover_pin_artifact, recover_pin_artifact_expected,
+    recover_pin_artifact_paths_expected, verify_pin_backup, verify_pin_backup_expected,
 };
 #[cfg(feature = "s3")]
 pub(crate) use pin_archive::{
