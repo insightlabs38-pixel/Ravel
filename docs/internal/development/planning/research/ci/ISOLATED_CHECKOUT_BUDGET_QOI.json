@@ -1,0 +1,41 @@
+{
+    "additional_empty_paths": 100152,
+    "admitted_bytes": 1048576,
+    "admitted_entries": 110000,
+    "default_entries": 100000,
+    "fixture_directory_groups": 24,
+    "native_qoi_bytes_verified": 18326,
+    "qoi_header_sha256": "7de6fca1a285b1c20d38f2723dec8b774eb9f144edb9710800a95feeea09375a",
+    "qoi_tip": "ffb2d2cb74a1de60819b21b939f7209aa53e91c1",
+    "results": {
+        "admitted": {
+            "attempts": [
+                {
+                    "attempt": 1,
+                    "exit_code": 0,
+                    "reason": null,
+                    "state": "succeeded",
+                    "task": "copy"
+                }
+            ],
+            "id": "87426b22-43b1-4e02-a082-14f175494733",
+            "seconds": 62.093,
+            "state": "succeeded",
+            "verified_artifact": "36ac62ba54c2562367e354615b9bac620fc05aca51a9645c29cb599ab8135626"
+        },
+        "default": {
+            "attempts": [
+                {
+                    "attempt": 1,
+                    "exit_code": null,
+                    "reason": "isolated task exceeds checkout entry limit",
+                    "state": "failed",
+                    "task": "copy"
+                }
+            ],
+            "id": "5548f8e5-637a-4e57-a181-bab8aff67508",
+            "seconds": 48.571,
+            "state": "failed"
+        }
+    }
+}

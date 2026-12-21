@@ -120,6 +120,15 @@ fn combine(base: &Pipeline, ours: &Pipeline, theirs: &Pipeline) -> Combination {
             conflicts.push(conflict("pipeline.isolated_jobs", "overlapping_value"));
             base.isolated_jobs
         });
+    let isolated_checkout = choose(
+        base.isolated_checkout,
+        ours.isolated_checkout,
+        theirs.isolated_checkout,
+    )
+    .unwrap_or_else(|()| {
+        conflicts.push(conflict("pipeline.isolated_checkout", "overlapping_value"));
+        base.isolated_checkout
+    });
     let resource_capacity = choose(
         base.resource_capacity,
         ours.resource_capacity,
@@ -168,6 +177,7 @@ fn combine(base: &Pipeline, ours: &Pipeline, theirs: &Pipeline) -> Combination {
         schema: base.schema,
         name: name.to_owned(),
         isolated_jobs,
+        isolated_checkout,
         resource_capacity,
         tasks: selected,
     };

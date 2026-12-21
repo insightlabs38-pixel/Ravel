@@ -799,3 +799,84 @@ fn recorded_cache_basis_distinguishes_inputs_from_an_exact_executable_change() {
     assert!(!replay.full_coverage);
     assert_eq!(replay.task_replays[0].producer, third.id);
 }
+
+#[test]
+fn isolated_checkout_budget_covers_source_bytes_and_dependency_directories() {
+    let definition = |entries, bytes| {
+        format!(
+            r#"schema=1
+name="budgeted-dag"
+isolated_jobs=2
+[isolated_checkout]
+entries={entries}
+bytes={bytes}
+[[tasks]]
+name="producer"
+argv=["/bin/sh","-c","mkdir -p new/nested && cp source new/nested/body"]
+outputs=["new/nested/body"]
+[[tasks]]
+name="consumer"
+needs=["producer"]
+argv=["/bin/sh","-c","cmp source new/nested/body && cp new/nested/body actual"]
+outputs=["actual"]
+"#
+        )
+    };
+    let narrow = Fixture::new(&definition(4, 4096));
+    let admitted = Fixture::new(&definition(5, 4096));
+    let input_too_large = Fixture::new(&definition(5, 1));
+    assert_ne!(narrow.plan.pipeline, admitted.plan.pipeline);
+    let budget = admitted.plan.definition.isolated_checkout.unwrap();
+    assert_eq!(budget.entries, 5);
+    assert_eq!(budget.bytes, 4096);
+    let roundtrip = admitted.plan.definition.canonical().unwrap();
+    assert_eq!(
+        Pipeline::parse(&roundtrip).unwrap().identity().unwrap(),
+        admitted.plan.pipeline
+    );
+    let failure = narrow.run();
+    assert_eq!(failure.state, "failed");
+    let consumer = failure
+        .attempts
+        .iter()
+        .find(|a| a.task == "consumer")
+        .unwrap();
+    assert_eq!(consumer.state, "failed");
+    assert!(
+        consumer
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("checkout entry limit"))
+    );
+    assert_eq!(narrow.store.run_artifacts(failure.id).unwrap().len(), 1);
+    let failure = input_too_large.run();
+    assert_eq!(failure.state, "failed");
+    assert!(failure.attempts.iter().any(|a| {
+        a.task == "producer"
+            && a.reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("checkout byte limit"))
+    }));
+    assert!(
+        input_too_large
+            .store
+            .run_artifacts(failure.id)
+            .unwrap()
+            .is_empty()
+    );
+    let success = admitted.run();
+    assert_eq!(success.state, "succeeded", "{:?}", success.attempts);
+    let artifacts = admitted.store.run_artifacts(success.id).unwrap();
+    let artifact = artifacts
+        .iter()
+        .find(|(task, _)| task == "consumer")
+        .unwrap();
+    let output = admitted.repo.info().root.join("checked");
+    admitted
+        .store
+        .materialize_artifact(artifact.1.id.parse().unwrap(), &output)
+        .unwrap();
+    assert_eq!(fs::read(output.join("actual")).unwrap(), b"pinned source");
+    assert!(Pipeline::parse(&definition(0, 4096)).is_err());
+    assert!(Pipeline::parse(&definition(5, 4096).replace("isolated_jobs=2\n", "")).is_err());
+}

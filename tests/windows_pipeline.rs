@@ -928,7 +928,24 @@ fn windows_isolated_dag_overlaps_independent_tasks_and_hands_off_only_verified_o
     let definition = format!(
         "schema=1\nname='windows-isolated'\nisolated_jobs=2\n         [[tasks]]\nname='left'\nargv=[{exe},'isolated-fanout','left']\noutputs=['left.part']\n         [tasks.environment]\nRAVEL_FANOUT_READY={left}\nRAVEL_FANOUT_PEER={right}\n         [[tasks]]\nname='right'\nargv=[{exe},'isolated-fanout','right']\noutputs=['right.part']\n         [tasks.environment]\nRAVEL_FANOUT_READY={right}\nRAVEL_FANOUT_PEER={left}\n         [[tasks]]\nname='join'\nneeds=['left','right']\nargv=[{exe},'isolated-join']\noutputs=['result.txt']\n"
     );
-    write_plan(&repo, root.path(), &definition);
+    let tight = definition.replace(
+        "isolated_jobs=2",
+        "isolated_jobs=2\n[isolated_checkout]\nentries=32\nbytes=1",
+    );
+    write_plan(&repo, root.path(), &tight);
+    let refused = run(root.path(), false);
+    assert!(refused["attempts"].as_array().unwrap().iter().any(|task| {
+        task["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("checkout byte limit"))
+    }));
+    assert!(!root.path().join("left-started").exists());
+    assert!(!root.path().join("right-started").exists());
+    let admitted = definition.replace(
+        "isolated_jobs=2",
+        "isolated_jobs=2\n[isolated_checkout]\nentries=32\nbytes=32768",
+    );
+    write_plan(&repo, root.path(), &admitted);
     let receipt = run(root.path(), true);
     assert_eq!(receipt["state"], "succeeded");
     assert_eq!(receipt["attempts"].as_array().unwrap().len(), 3);

@@ -204,6 +204,7 @@ pub(super) fn schedule(
                                     run,
                                     &outputs,
                                     task,
+                                    plan.definition.isolated_checkout.unwrap_or_default(),
                                     &task_cancelled,
                                 )?;
                                 let source =

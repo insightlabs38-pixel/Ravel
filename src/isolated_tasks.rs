@@ -6,7 +6,7 @@ use crate::{
     format::Mode,
     object::ObjectId,
     path::{RepoPath, portable_spelling},
-    pipeline::Task,
+    pipeline::{CheckoutBudget, Task},
     pool::LoosePool,
     restore::{apply_mode, open_directory},
     run_store::RunStore,
@@ -31,9 +31,6 @@ use tempfile::TempDir;
 mod checked_links;
 use checked_links::LinkCopies;
 
-const WORK_ITEMS: usize = 100_000;
-const WORK_BYTES: u64 = 2 << 30;
-
 #[derive(Clone)]
 pub(crate) struct DependencyOutput {
     pub(crate) directory: Option<String>,
@@ -46,12 +43,13 @@ pub(crate) fn prepare(
     run: &Path,
     deps: &[DependencyOutput],
     task: &Task,
+    admission: CheckoutBudget,
     cancelled: &impl Fn() -> io::Result<bool>,
 ) -> io::Result<(TempDir, Option<ObjectId>)> {
     let local = tempfile::Builder::new().prefix(".task-").tempdir_in(run)?;
     let exact = Dir::open_ambient_dir(source, ambient_authority())?;
     let output = Dir::open_ambient_dir(local.path(), ambient_authority())?;
-    let mut bounds = Limits::default();
+    let mut bounds = Limits::from(admission);
     let mut buffer = [0; 64 * 1024];
     let mut last = None;
     let mut check = || {
@@ -90,9 +88,14 @@ struct Limits {
 }
 impl Default for Limits {
     fn default() -> Self {
+        CheckoutBudget::default().into()
+    }
+}
+impl From<CheckoutBudget> for Limits {
+    fn from(value: CheckoutBudget) -> Self {
         Self {
-            items: WORK_ITEMS,
-            bytes: WORK_BYTES,
+            items: value.entries as usize,
+            bytes: value.bytes,
         }
     }
 }
@@ -265,17 +268,12 @@ fn project_sources(
         let mut dst = into.try_clone()?;
         for part in parent.split('/').filter(|part| !part.is_empty()) {
             src = open_directory(src, part)?;
-            match dst.create_dir(part) {
-                Ok(()) => limit.item(0)?,
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
-                Err(error) => return Err(error),
-            }
-            dst = open_directory(dst, part)?;
+            dst = budgeted_directory(dst, part, limit)?;
         }
         let meta = src.symlink_metadata(leaf)?;
         if meta.is_dir() {
-            dst.create_dir(leaf)?;
             limit.item(0)?;
+            dst.create_dir(leaf)?;
             copy_sources(
                 &open_directory(src, leaf)?,
                 &open_directory(dst, leaf)?,
@@ -372,6 +370,20 @@ fn projection_identity(
     Ok(ObjectId(*hash.finalize().as_bytes()))
 }
 
+// The task scratch is private. Count only a directory we actually add;
+// an existing file or junction cannot satisfy a directory overlay.
+fn budgeted_directory(parent: Dir, name: &str, limit: &mut Limits) -> io::Result<Dir> {
+    match parent.symlink_metadata(name) {
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            limit.item(0)?;
+            parent.create_dir(name)?;
+        }
+        Err(error) => return Err(error),
+    }
+    open_directory(parent, name)
+}
+
 fn apply_dependencies(
     store: &RunStore,
     into: &Dir,
@@ -439,12 +451,7 @@ fn apply_dependencies(
             .unwrap_or(("", path.as_str()));
         let mut out = into.try_clone()?;
         for part in parent.split('/').filter(|part| !part.is_empty()) {
-            match out.create_dir(part) {
-                Ok(()) => (),
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
-                Err(error) => return Err(error),
-            }
-            out = open_directory(out, part)?;
+            out = budgeted_directory(out, part, limit)?;
         }
         match out.symlink_metadata(leaf) {
             Ok(old) if old.is_file() => out.remove_file(leaf)?,
@@ -509,6 +516,7 @@ fn invalid(message: &'static str) -> io::Error {
 pub(crate) fn replay_projection(
     source: &Path,
     task: &Task,
+    admission: CheckoutBudget,
     cancelled: &impl Fn() -> io::Result<bool>,
 ) -> io::Result<ObjectId> {
     #[derive(Default)]
@@ -678,7 +686,7 @@ pub(crate) fn replay_projection(
     let mut proof = Proof {
         hash: blake3::Hasher::new(),
         buffer: [0; 64 * 1024],
-        limits: Limits::default(),
+        limits: Limits::from(admission),
         cancelled,
         last: None,
     };
@@ -725,31 +733,55 @@ mod direct_projection_tests {
             vec!["a/nested/empty"],
         ] {
             let task = task(&inputs);
-            let expected = prepare(&store, &source, &run, &[], &task, &|| Ok(false))
-                .unwrap()
-                .1
-                .unwrap();
+            let expected = prepare(
+                &store,
+                &source,
+                &run,
+                &[],
+                &task,
+                CheckoutBudget::default(),
+                &|| Ok(false),
+            )
+            .unwrap()
+            .1
+            .unwrap();
             assert_eq!(
-                replay_projection(&source, &task, &|| Ok(false)).unwrap(),
+                replay_projection(&source, &task, CheckoutBudget::default(), &|| Ok(false))
+                    .unwrap(),
                 expected
             );
         }
         let selected = task(&["a", "a-nested"]);
-        let old = replay_projection(&source, &selected, &|| Ok(false)).unwrap();
+        let old = replay_projection(&source, &selected, CheckoutBudget::default(), &|| Ok(false))
+            .unwrap();
         fs::write(source.join("a/nested/code"), vec![16; 160_000]).unwrap();
         assert_ne!(
-            replay_projection(&source, &selected, &|| Ok(false)).unwrap(),
+            replay_projection(&source, &selected, CheckoutBudget::default(), &|| Ok(false))
+                .unwrap(),
             old
         );
         assert_eq!(
-            replay_projection(&source, &selected, &|| Ok(true))
+            replay_projection(&source, &selected, CheckoutBudget::default(), &|| Ok(true))
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::Interrupted
         );
         std::os::unix::fs::symlink(source.join("outside"), source.join("link")).unwrap();
         let linked = task(&["link"]);
-        assert!(replay_projection(&source, &linked, &|| Ok(false)).is_err());
-        assert!(prepare(&store, &source, &run, &[], &linked, &|| Ok(false)).is_err());
+        assert!(
+            replay_projection(&source, &linked, CheckoutBudget::default(), &|| Ok(false)).is_err()
+        );
+        assert!(
+            prepare(
+                &store,
+                &source,
+                &run,
+                &[],
+                &linked,
+                CheckoutBudget::default(),
+                &|| Ok(false)
+            )
+            .is_err()
+        );
     }
 }

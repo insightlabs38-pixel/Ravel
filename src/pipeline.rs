@@ -20,11 +20,29 @@ pub struct Pipeline {
     /// Explicit trusted-host parallel DAG with an independent checkout per task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub isolated_jobs: Option<u8>,
+    /// Admission for an isolated task's source copy and dependency overlays.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolated_checkout: Option<CheckoutBudget>,
     /// Optional shared weighted capacity, in operator-chosen reservation units.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resource_capacity: Option<u16>,
     pub tasks: Vec<Task>,
 }
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckoutBudget {
+    pub entries: u32,
+    pub bytes: u64,
+}
+impl Default for CheckoutBudget {
+    fn default() -> Self {
+        Self {
+            entries: 100_000,
+            bytes: 2 << 30,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Task {
@@ -186,6 +204,11 @@ impl Pipeline {
             h.update(b"RAVEL\0ISOLATED-HOST-DAG\0v1\0");
             h.update(&[jobs]);
         }
+        if let Some(checkout) = model.isolated_checkout {
+            h.update(b"RAVEL\0ISOLATED-CHECKOUT-BUDGET\0v1\0");
+            h.update(&checkout.entries.to_le_bytes());
+            h.update(&checkout.bytes.to_le_bytes());
+        }
         if let Some(capacity) = model.resource_capacity {
             h.update(b"RAVEL\0DAG-RESOURCE-CAPACITY\0v1\0");
             h.update(&capacity.to_le_bytes());
@@ -218,6 +241,13 @@ impl Pipeline {
                     "isolated_jobs requires 2–8 workers and cannot use the single-task OCI cache",
                 ));
             }
+        }
+        if self.isolated_checkout.is_some_and(|budget| {
+            self.isolated_jobs.is_none() || budget.entries == 0 || budget.bytes == 0
+        }) {
+            return Err(invalid(
+                "isolated_checkout requires isolated_jobs and positive entries and bytes",
+            ));
         }
         if let Some(capacity) = self.resource_capacity {
             if self.isolated_jobs.is_none()

@@ -253,6 +253,7 @@ pub(crate) fn schedule(
                                 id,
                                 abort,
                                 policy: plan.config,
+                                admission: plan.definition.isolated_checkout.unwrap_or_default(),
                                 cache: options.cache_scope,
                                 probe_replay,
                                 docker: options.docker,
@@ -350,6 +351,7 @@ pub(crate) fn schedule(
                                 id,
                                 abort: &abort,
                                 policy: plan.config,
+                                admission: plan.definition.isolated_checkout.unwrap_or_default(),
                                 cache: None,
                                 probe_replay: false,
                                 docker: options.docker,
@@ -357,9 +359,15 @@ pub(crate) fn schedule(
                             let fallback = if let Some(checkout) = checkout {
                                 Ok(checkout)
                             } else {
-                                isolated_tasks::prepare(store, captured, run, &[], task, &|| {
-                                    worker.cancelled()
-                                })
+                                isolated_tasks::prepare(
+                                    store,
+                                    captured,
+                                    run,
+                                    &[],
+                                    task,
+                                    worker.admission,
+                                    &|| worker.cancelled(),
+                                )
                                 .map(|(checkout, _)| checkout)
                             };
                             fallback
@@ -490,6 +498,7 @@ struct WorkerContext<'a> {
     id: Uuid,
     abort: &'a AtomicBool,
     policy: ObjectId,
+    admission: crate::pipeline::CheckoutBudget,
     cache: Option<&'a str>,
     probe_replay: bool,
     docker: Option<&'a Docker>,
@@ -513,7 +522,7 @@ impl WorkerContext<'_> {
             .cache
             .filter(|_| self.probe_replay && task.deterministic_host_cache && outputs.is_empty())
         {
-            match isolated_tasks::replay_projection(self.source, task, &cancelled) {
+            match isolated_tasks::replay_projection(self.source, task, self.admission, &cancelled) {
                 Ok(projection) => {
                     let key_for = || {
                         task_cache::action_key(task, projection, outputs, self.policy, scope).ok()
@@ -537,8 +546,15 @@ impl WorkerContext<'_> {
                 Err(_) => {} // Keep the ordinary preparation error and fallback semantics.
             }
         }
-        let (checkout, projection) =
-            isolated_tasks::prepare(self.store, self.source, self.run, outputs, task, &cancelled)?;
+        let (checkout, projection) = isolated_tasks::prepare(
+            self.store,
+            self.source,
+            self.run,
+            outputs,
+            task,
+            self.admission,
+            &cancelled,
+        )?;
         let evaluate = |observe| {
             self.cache.zip(projection).and_then(|(scope, input)| {
                 task_cache::evaluate_action(task, input, outputs, self.policy, scope, observe).ok()
