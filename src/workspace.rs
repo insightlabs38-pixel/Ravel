@@ -193,15 +193,15 @@ impl Repository {
             )?;
         }
         let root = Dir::open_ambient_dir(&self.info().root, ambient_authority())?;
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         let expansions = crate::checkout::topology::Groups::from_rows(changes)?;
         for (position, (path, step)) in changes.iter().enumerate() {
-            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
             let _ = position;
             match step {
                 Transition::Add { new } => {
                     self.pool().verify_blob(new.1)?;
-                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                     {
                         if let Some(group) = expansions.anchor(position) {
                             if group.collapses() {

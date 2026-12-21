@@ -7,6 +7,11 @@ on:
       - 'scripts/windows-private-resume-probe.py'
       - 'crates/windows-anchored-move/**'
       - 'tests/windows_anchored_move.rs'
+      - 'src/checkout.rs'
+      - 'src/checkout/topology.rs'
+      - 'src/workspace.rs'
+      - 'src/transition.rs'
+      - 'tests/checkout_portable.rs'
       - '.github/workflows/windows-native-rename-probe.yml'
   workflow_dispatch:
 permissions:
@@ -16,7 +21,7 @@ env:
 jobs:
   windows:
     runs-on: windows-2022
-    timeout-minutes: 10
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4
         with:
@@ -32,3 +37,5 @@ jobs:
         run: |
           rustup toolchain install 1.85.1 --profile minimal
           cargo +1.85.1 test --locked --test windows_anchored_move
+          cargo +1.85.1 test --locked --lib checkout::windows_tests::
+          cargo +1.85.1 test --locked --test checkout_portable

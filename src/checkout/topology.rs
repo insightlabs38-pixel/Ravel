@@ -6,6 +6,8 @@ use super::{
     present, same_file, sync_dir,
 };
 use crate::{path::RepoPath, repository::Repository};
+#[cfg(windows)]
+use cap_fs_ext::MetadataExt as _;
 use cap_std::fs::{Dir, MetadataExt};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -175,6 +177,12 @@ impl Group {
                     format!("{prefix}/{name}")
                 };
                 let meta = directory.symlink_metadata(&name)?;
+                #[cfg(windows)]
+                if meta.file_attributes() & 0x0400 != 0
+                    || (meta.is_file() && meta.permissions().readonly())
+                {
+                    return Ok(false);
+                }
                 if meta.is_dir() && self.directories.contains(&full) {
                     stack.push(full);
                 } else if meta.is_file() {
@@ -360,18 +368,11 @@ impl Group {
         i: usize,
         cut: &mut impl FnMut(&str, usize),
     ) -> io::Result<bool> {
-        use rustix::fs::{RenameFlags, renameat_with};
         for _ in 0..=2 {
             match self.observe(parent, leaf, scratch, i)? {
                 Forward::Verified => return Ok(true),
                 Forward::BackUpOld => {
-                    renameat_with(
-                        parent,
-                        leaf,
-                        scratch,
-                        self.backup_name(i),
-                        RenameFlags::NOREPLACE,
-                    )?;
+                    move_no_replace(parent, leaf, scratch, &self.backup_name(i))?;
                     sync_dir(scratch)?;
                     sync_dir(parent)?;
                     cut("directory-backup", i);
@@ -380,13 +381,7 @@ impl Group {
                     if self.collapses() {
                         scratch.hard_link(format!("tree-new-{i}"), parent, leaf)?;
                     } else {
-                        renameat_with(
-                            scratch,
-                            Self::stage_name(i),
-                            parent,
-                            leaf,
-                            RenameFlags::NOREPLACE,
-                        )?;
+                        move_no_replace(scratch, &Self::stage_name(i), parent, leaf)?;
                     }
                     sync_dir(parent)?;
                     sync_dir(scratch)?;
@@ -473,6 +468,33 @@ impl Group {
         scratch.remove_dir(name)?;
         sync_dir(scratch)
     }
+}
+
+#[cfg(not(windows))]
+fn move_no_replace(from: &Dir, leaf: &str, to: &Dir, target: &str) -> io::Result<()> {
+    use rustix::fs::{RenameFlags, renameat_with};
+    renameat_with(from, leaf, to, target, RenameFlags::NOREPLACE).map_err(Into::into)
+}
+
+#[cfg(windows)]
+fn move_no_replace(from: &Dir, leaf: &str, to: &Dir, target: &str) -> io::Result<()> {
+    use winx::file::get_file_path;
+
+    let observed = from.symlink_metadata(leaf)?;
+    let source_parent = from.try_clone()?.into_std_file();
+    let target_parent = to.try_clone()?.into_std_file();
+    let source = ravel_windows_anchored_move::MoveSource::open(&source_parent, leaf)?;
+    let opened = cap_std::fs::File::from_std(source.file().try_clone()?).metadata()?;
+    let actual = get_file_path(source.file())?;
+    if actual.file_name() != Some(std::ffi::OsStr::new(leaf))
+        || (observed.dev(), observed.ino()) != (opened.dev(), opened.ino())
+        || opened.dev() != to.dir_metadata()?.dev()
+    {
+        return Err(invalid(
+            "Windows topology source changed or is not on the target volume",
+        ));
+    }
+    source.move_no_replace(&target_parent, target)
 }
 
 #[cfg(test)]

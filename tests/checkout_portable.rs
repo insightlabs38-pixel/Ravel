@@ -85,7 +85,7 @@ fn checkout_writes_an_exact_ordinary_tree_and_refuses_dirty_files() {
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 #[test]
-fn structural_switch_or_verified_fresh_materialization_preserves_exact_tips() {
+fn structural_switch_and_verified_fresh_materialization_preserve_exact_tips() {
     use ravel::{
         format::{Commit, MetadataObject, Mode, TreeEntry},
         object::ObjectId,
@@ -194,15 +194,9 @@ fn structural_switch_or_verified_fresh_materialization_preserves_exact_tips() {
             fs::write(root.join("slot"), b"the original ordinary file").unwrap();
         }
         let switched = run(&root, &["switch", "other"]);
-        if cfg!(windows) {
-            assert!(!switched.status.success(), "{switched:?}");
-            assert_eq!(repo.current_branch().unwrap(), main);
-            expect_files(&root, start_directory);
-        } else {
-            assert!(switched.status.success(), "{switched:?}");
-            assert_eq!(repo.current_branch().unwrap(), other);
-            expect_files(&root, !start_directory);
-        }
+        assert!(switched.status.success(), "{switched:?}");
+        assert_eq!(repo.current_branch().unwrap(), other);
+        expect_files(&root, !start_directory);
         assert_eq!(repo.read_branch(&main).unwrap(), Some(start));
         assert_eq!(repo.read_branch(&other).unwrap(), Some(target));
         assert!(repo.pending_switch().unwrap().is_none());
@@ -214,14 +208,7 @@ fn structural_switch_or_verified_fresh_materialization_preserves_exact_tips() {
         );
         assert!(proof.status.success(), "{proof:?}");
         expect_files(&fresh, !start_directory);
-        expect_files(
-            &root,
-            if cfg!(windows) {
-                start_directory
-            } else {
-                !start_directory
-            },
-        );
+        expect_files(&root, !start_directory);
         assert_eq!(repo.read_branch(&main).unwrap(), Some(start));
         assert_eq!(repo.read_branch(&other).unwrap(), Some(target));
         repo.verify(true).unwrap();

@@ -56,7 +56,7 @@ pub(crate) fn checkout_between(
     between_inner(
         old,
         new,
-        cfg!(any(target_os = "linux", target_os = "macos")),
+        cfg!(any(target_os = "linux", target_os = "macos", windows)),
         cfg!(target_os = "linux"),
         cfg!(any(target_os = "linux", target_os = "macos")),
     )
