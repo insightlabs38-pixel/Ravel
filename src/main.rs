@@ -473,6 +473,9 @@ struct GitImportBorrowedArgs {
     /// Materialize the exact result as an ordinary native working tree.
     #[arg(long)]
     checkout: bool,
+    /// Install checked relative symbolic links in the fresh working tree.
+    #[arg(long, requires = "checkout")]
+    checkout_safe_links: bool,
     /// Maximum stored bytes copied from the clone's own object database.
     #[arg(long, default_value_t = 512 << 20)]
     primary_copy_budget: u64,
@@ -502,7 +505,7 @@ struct GitImportArgs {
     /// Also materialize the imported active branch before publishing the new repository.
     #[arg(long)]
     checkout: bool,
-    /// On Linux and macOS, create only relative links contained in the exact imported tree.
+    /// Install checked relative symbolic links in the fresh working tree.
     #[arg(long, requires = "checkout")]
     checkout_safe_links: bool,
     /// Preserve opaque Git commit and tag signatures for exact same-format export.
@@ -719,6 +722,9 @@ struct ImportGitBundleArgs {
     /// Materialize the imported active branch in the new native repository.
     #[arg(long)]
     checkout: bool,
+    /// Install checked relative symbolic links in the fresh working tree.
+    #[arg(long, requires = "checkout")]
+    checkout_safe_links: bool,
 }
 
 #[derive(Subcommand)]
@@ -2387,6 +2393,7 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
             donor,
             into,
             checkout,
+            checkout_safe_links,
             primary_copy_budget,
             decoded_byte_budget,
             large_blob_budget,
@@ -2402,6 +2409,7 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
                 *decoded_byte_budget,
                 git_exchange::GitImportOptions {
                     checkout: *checkout,
+                    checkout_safe_links: *checkout_safe_links,
                     preserve_signed: true,
                     preserve_gitlinks: true,
                     preserve_object_tags: ref_set.is_some(),
@@ -2426,9 +2434,11 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
             let bases: Vec<_> = args.base_bundles.iter().map(PathBuf::as_path).collect();
             let options = git_exchange::GitImportOptions {
                 checkout: args.checkout,
+                checkout_safe_links: args.checkout_safe_links,
                 preserve_signed: true,
                 preserve_encoding: true,
                 preserve_gitlinks: true,
+                preserve_object_tags: args.ref_set.is_some(),
                 object_budget: args.object_budget,
                 ref_budget: args.ref_budget,
                 large_blob_budget: args.large_blob_budget,

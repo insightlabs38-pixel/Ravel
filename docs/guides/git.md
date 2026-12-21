@@ -91,7 +91,9 @@ ravel --at native-history verify --deep
 
 The final capsule must advertise every selected branch and tag at the
 reviewed full object ID. It may advertise more refs; those refs do not
-enter the restore. The reviewed head is the active native branch. The
+enter the restore. The reviewed head is the active native branch.
+Reviewed tags of a file, Tree, or another tag retain their exact object
+targets; only the active branch supplies a checkout. The
 [wide-ref holdout](../internal/development/planning/research/exchange/WIDE_OFFLINE_BUNDLE_REF_SET.json)
 recovered 2,048 selected branches from Ravel's SHA-256 history and 512
 from QOI's SHA-1 history. Both annotated tags and all selected ref
@@ -164,8 +166,10 @@ Use the other preservation options deliberately:
 
 On Linux, macOS, and Windows, add `--checkout-safe-links` to `--checkout`
 for a freshly imported tree with checked symbolic links. Windows must
-permit native link creation for the process. A link must name an
-ordinary in-tree resolution under the exact exported selection. A target
+permit native link creation for the process. The same pair of options
+works for a reviewed Git bundle or an explicitly approved borrowed
+object store. The [ripgrep holdout](../internal/development/planning/research/exchange/GIT_OFFLINE_CHECKED_CHECKOUT_RIPGREP.json) verified the physical directory link and a reviewed tag of an ordinary file, then exported both unchanged. A link must name an ordinary in-tree resolution under the
+exact exported selection. A target
 missing from the exported selection, an unsupported chain, or a path
 outside its allowed tree is refused instead of being rewritten. For
 portable inspection on a host that cannot represent the link, use

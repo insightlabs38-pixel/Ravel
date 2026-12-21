@@ -63,6 +63,8 @@ Options:
           
       --checkout
           Materialize the exact result as an ordinary native working tree
+      --checkout-safe-links
+          Install checked relative symbolic links in the fresh working tree
       --primary-copy-budget <PRIMARY_COPY_BUDGET>
           Maximum stored bytes copied from the clone's own object database [default: 536870912]
       --decoded-byte-budget <DECODED_BYTE_BUDGET>
@@ -100,7 +102,7 @@ Options:
       --checkout
           Also materialize the imported active branch before publishing the new repository
       --checkout-safe-links
-          On Linux and macOS, create only relative links contained in the exact imported tree
+          Install checked relative symbolic links in the fresh working tree
       --preserve-signed
           Preserve opaque Git commit and tag signatures for exact same-format export
       --strict-metadata
@@ -177,6 +179,8 @@ Options:
           Explicitly admit oversized ordinary Git Blobs in the native import
       --checkout
           Materialize the imported active branch in the new native repository
+      --checkout-safe-links
+          Install checked relative symbolic links in the fresh working tree
   -h, --help
           Print help
 ```
