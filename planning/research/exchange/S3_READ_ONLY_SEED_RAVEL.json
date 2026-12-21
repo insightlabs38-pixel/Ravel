@@ -1,0 +1,23 @@
+{
+  "backup": "1c7ac92645b8259c2e588756fa48e7edadd4c072595d74b4341f18c412035691",
+  "layout": {
+    "cache_bytes_unchanged": true,
+    "prepared": {
+      "backup": "1c7ac92645b8259c2e588756fa48e7edadd4c072595d74b4341f18c412035691",
+      "complete_seed": false,
+      "remote_pack_parts": 9,
+      "retained_bytes": 8388608,
+      "retained_parts": 1
+    },
+    "read_only_restore": {
+      "fetched_bytes": 65908442,
+      "fetched_parts": 8,
+      "retained_bytes": 8388608,
+      "reused_bytes": 8388608,
+      "reused_parts": 1
+    }
+  },
+  "provider": "RustFS 1.1.0 loopback",
+  "recovered_artifact": "28db92cfad56c6d1a938d4c81ee61ad9349c45460f11465b4f700351bfa8c561",
+  "sender_and_archive_offline": true
+}

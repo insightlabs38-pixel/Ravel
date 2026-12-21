@@ -835,6 +835,21 @@ struct S3PinBackupImportArgs {
     transfer_byte_budget: Option<u64>,
 }
 
+#[cfg(feature = "s3")]
+#[derive(clap::Args)]
+struct S3PinBackupSeedArgs {
+    /// Exact independently recorded backup identity.
+    id: ObjectId,
+    #[arg(long)]
+    into: PathBuf,
+    /// Maximum checked part bytes to retain (default: 512 MiB).
+    #[arg(long)]
+    resume_byte_budget: Option<u64>,
+    /// Maximum manifest and part bytes to admit (default: 2 GiB).
+    #[arg(long)]
+    transfer_byte_budget: Option<u64>,
+}
+
 // Keep large release and range builders off the nested S3 command frame.
 #[cfg(feature = "s3")]
 #[derive(clap::Args)]
@@ -1004,6 +1019,8 @@ enum S3Command {
     PinBackupProject(S3PinBackupProjectArgs),
     /// Restore one offsite artifact into a local Runtime pin without importing a Run.
     PinBackupImport(S3PinBackupImportArgs),
+    /// Prepare a new portable read-only resume seed without recovering the archive.
+    PinBackupSeed(S3PinBackupSeedArgs),
     /// Inspect one exact backup manifest and budget requirements without requesting any parts.
     PinBackupInspect(S3PinBackupInspectArgs),
     /// Publish an immutable verified static release archive.
@@ -1444,6 +1461,11 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
                 },
                 (args.artifact_budget, args.transfer_byte_budget),
             )?})
+        }
+        S3Command::PinBackupSeed(args) => {
+            json!({"schema":1,"pin_backup_seed":remote
+                .with_resume_byte_budget(args.resume_byte_budget)
+                .prepare_pin_backup_seed(args.id, &args.into, args.transfer_byte_budget)?})
         }
         S3Command::PinBackupInspect(args) => {
             json!({"schema":1,"pin_backup_admission":remote.inspect_pin_backup(

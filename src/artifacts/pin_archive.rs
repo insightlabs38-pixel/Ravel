@@ -1250,39 +1250,50 @@ mod provider_tests {
         assert!(!archive.exists());
         #[cfg(unix)]
         exercise_resume(&config, expected, wire, tmp);
-        #[cfg(windows)]
-        {
-            // Model a transferred read-only seed on Windows without enabling
-            // Unix-only writable retention. The restored pack and each part
-            // must still match the pinned remote descriptor.
-            let source = fs::read(target.join(PAYLOAD)).unwrap();
-            let seed = tmp.join("portable-seed");
-            fs::create_dir(&seed).unwrap();
-            fs::write(
-                seed.join("immutable-output-resume.json"),
-                serde_json::to_vec(&serde_json::json!({
-                    "schema":1,"remote":remote.id(),"kind":"pin_backup","content":expected.to_string()
-                })).unwrap(),
-            ).unwrap();
-            for chunk in source.chunks(8 << 20) {
-                fs::write(
-                    seed.join(format!("part-{}", crate::object::blob_id(chunk))),
-                    chunk,
-                )
+        let no_room = tmp.join("empty-seed-refused");
+        assert!(
+            remote
+                .prepare_pin_backup_seed(expected, &no_room, Some(0))
+                .is_err()
+        );
+        assert!(!no_room.exists());
+        let source = fs::read(target.join(PAYLOAD)).unwrap();
+        for (label, budget, retained) in [("partial", 8 << 20, 1), ("whole", wire, 2)] {
+            let seed = tmp.join(format!("{label}-portable-seed"));
+            let builder = S3Remote::open(&config)
+                .unwrap()
+                .with_resume_byte_budget(Some(budget));
+            let written = builder
+                .prepare_pin_backup_seed(expected, &seed, Some(wire))
                 .unwrap();
-            }
+            assert_eq!(written.backup, expected.to_string());
+            assert_eq!(
+                (written.remote_pack_parts, written.retained_parts),
+                (2, retained)
+            );
+            assert_eq!(written.complete_seed, retained == 2);
+            assert!(
+                builder
+                    .prepare_pin_backup_seed(expected, &seed, Some(wire))
+                    .is_err()
+            );
             let read_only = S3Remote::open(&config).unwrap().with_read_only_resume(true);
-            let replay = tmp.join("read-only-receiver");
+            let replay = tmp.join(format!("{label}-read-only-receiver"));
             let (proof, stats) = read_only
                 .fetch_pin_backup_resuming(expected, &replay, None, Some(wire), Some(&seed))
                 .unwrap();
             let stats = stats.unwrap();
             assert_eq!(proof.backup, expected.to_string());
-            assert_eq!((stats.reused_parts, stats.fetched_parts), (2, 0));
+            assert_eq!(
+                (stats.reused_parts, stats.fetched_parts),
+                (retained as u64, 2 - retained as u64)
+            );
             assert_eq!(fs::read(replay.join(PAYLOAD)).unwrap(), source);
-            assert_eq!(fs::read_dir(&seed).unwrap().count(), 3);
+            assert_eq!(fs::read_dir(&seed).unwrap().count(), retained + 1);
             assert!(!seed.join("resume.lock").exists());
-            println!("Read-only portable seed reused both verified parts without a writer.");
+            println!(
+                "Prepared portable {label} seed and verified read-only reuse: {retained} cached parts, no writer."
+            );
         }
         println!(
             "RustFS recovered {size} logical bytes, {wire} wire bytes, two parts and two names; no Runtime or local source archive"

@@ -542,6 +542,73 @@ fn file_options() -> OpenOptions {
     options
 }
 
+/// Publish a checked immutable seed as one fresh directory. This is not
+/// the writable per-part cache: no lock, resume writer, or existing names
+/// are ever adopted. Windows can use the same read-only seed format.
+pub(super) fn publish_output_seed(
+    destination: &Path,
+    pin: &ImmutableOutputPin,
+    parts: &[(ObjectId, usize)],
+    budget: ResumeBudget,
+    mut load: impl FnMut(ObjectId, usize) -> io::Result<Vec<u8>>,
+) -> io::Result<()> {
+    let mut total = 0u64;
+    let mut ids = std::collections::BTreeSet::new();
+    for &(id, length) in parts {
+        if length == 0 || length > PART || !ids.insert(id) {
+            return Err(invalid("seed needs distinct bounded part witnesses"));
+        }
+        total = total
+            .checked_add(length as u64)
+            .ok_or_else(|| invalid("resume seed length overflow"))?;
+    }
+    if parts.is_empty() || parts.len() > budget.records || total > budget.bytes {
+        return Err(invalid(
+            "resume seed does not fit its private retention budget",
+        ));
+    }
+    crate::bundle::restore_new(
+        destination,
+        |stage| {
+            for &(id, length) in parts {
+                let bytes = load(id, length)?;
+                if bytes.len() != length || blob_id(&bytes) != id {
+                    return Err(invalid("resume seed part differs from its exact witness"));
+                }
+                let mut output = File::create_new(stage.join(format!("{PART_PREFIX}{id}")))?;
+                output.write_all(&bytes)?;
+                output.sync_all()?;
+            }
+            crate::io::publish_new(
+                &stage.join(OUTPUT_OWNER),
+                &serde_json::to_vec(pin).map_err(io::Error::other)?,
+            )?;
+            crate::io::sync_directory(stage)
+        },
+        || crate::bundle::restore_cut("before-immutable-output-seed"),
+    )
+}
+
+pub(super) fn plan_output_seed(
+    parts: impl IntoIterator<Item = (ObjectId, usize)>,
+    budget: ResumeBudget,
+    transfer_left: u64,
+) -> Vec<(ObjectId, usize)> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut left = budget.bytes.min(transfer_left);
+    let mut chosen = Vec::new();
+    for (id, bytes) in parts {
+        if chosen.len() >= budget.records {
+            break;
+        }
+        if bytes as u64 <= left && seen.insert(id) {
+            chosen.push((id, bytes));
+            left -= bytes as u64;
+        }
+    }
+    chosen
+}
+
 fn open_regular(dir: &Dir, name: &str) -> io::Result<Option<File>> {
     match dir.open_with(name, &file_options()) {
         Ok(file) if file.metadata()?.is_file() => Ok(Some(file.into_std())),
@@ -1435,5 +1502,58 @@ mod tests {
             first
         );
         assert_eq!(reopened.stats().reused_bytes, first.len() as u64);
+    }
+}
+
+#[cfg(all(test, any(unix, windows)))]
+mod fresh_seed_tests {
+    use super::*;
+
+    #[test]
+    fn seed_budget_selects_distinct_whole_parts_without_writing() {
+        let a = ObjectId([1; 32]);
+        let b = ObjectId([2; 32]);
+        let c = ObjectId([3; 32]);
+        let parts = [(a, 10), (b, 9), (a, 10), (c, 3)];
+        let keep = plan_output_seed(parts, ResumeBudget::new(13), 13);
+        assert_eq!(keep, [(a, 10), (c, 3)]);
+        assert!(plan_output_seed(parts, ResumeBudget::new(13), 2).is_empty());
+    }
+
+    #[test]
+    fn failed_seed_payload_never_exposes_destination_and_exact_seed_is_read_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let seed = tmp.path().join("new");
+        let pin = ImmutableOutputPin::new(
+            Uuid::new_v4(),
+            ImmutableOutputKind::PinBackup,
+            ObjectId([2; 32]),
+        );
+        let bytes = b"verified part bytes";
+        let part = (blob_id(bytes), bytes.len());
+        let budget = ResumeBudget::new(bytes.len() as u64);
+        assert!(
+            publish_output_seed(&seed, &pin, &[part], budget, |_, _| Ok(vec![
+                0;
+                bytes.len()
+            ]))
+            .is_err()
+        );
+        assert!(!seed.exists());
+        publish_output_seed(&seed, &pin, &[part], budget, |_, _| Ok(bytes.to_vec())).unwrap();
+        assert!(
+            publish_output_seed(&seed, &pin, &[part], budget, |_, _| Ok(bytes.to_vec())).is_err()
+        );
+        let reader =
+            PartStage::open_immutable_output(&seed, &pin, budget.with_read_only(true)).unwrap();
+        assert_eq!(
+            reader
+                .fetch(part.0, part.1, || panic!(
+                    "verified part should already be in the seed"
+                ))
+                .unwrap(),
+            bytes
+        );
+        assert_eq!(std::fs::read_dir(seed).unwrap().count(), 2);
     }
 }

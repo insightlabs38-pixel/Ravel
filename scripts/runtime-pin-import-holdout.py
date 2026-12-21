@@ -69,6 +69,7 @@ with tempfile.TemporaryDirectory(prefix="ravel-pin-import-") as tmp:
     sender.rename(root / "source-offline")
     index_size = next(e["bytes"] for e in artifact["entries"] if e["path"] == "index.html")
     remote_direct = None
+    portable_seed = None
     if rustfs:
         address = os.environ["RAVEL_S3_TEST_ENDPOINT"]
         endpoint = urlsplit(address)
@@ -98,7 +99,21 @@ with tempfile.TemporaryDirectory(prefix="ravel-pin-import-") as tmp:
         denied = raw(root, *options, "--into", refused, "--transfer-byte-budget",
                      str(remote_direct["charged_manifest_and_part_bytes"] - 1))
         assert denied.returncode and not refused.exists()
-        cli(root, *remote, "pin-backup-fetch", backup["backup"], "--into", archive)
+        seed = root / "portable-seed"
+        seed_receipt = cli(root, *remote, "pin-backup-seed", backup["backup"], "--into", seed,
+                           "--resume-byte-budget", str(8 << 20),
+                           "--transfer-byte-budget", str(16 << 20))["pin_backup_seed"]
+        assert seed_receipt["retained_parts"] == 1 and not seed_receipt["complete_seed"]
+        assert seed_receipt["retained_bytes"] == 8 << 20
+        before = {part.name: read_id(part) for part in seed.iterdir()}
+        received = cli(root, *remote, "pin-backup-fetch", backup["backup"], "--into", archive,
+                       "--resume-dir", seed, "--resume-read-only")
+        assert received["artifact_pin_backup"]["backup"] == backup["backup"]
+        assert received["resume"]["reused_parts"] == 1
+        assert received["resume"]["reused_bytes"] == 8 << 20
+        assert before == {part.name: read_id(part) for part in seed.iterdir()}
+        portable_seed = {"prepared": seed_receipt, "read_only_restore": received["resume"],
+                         "cache_bytes_unchanged": True}
     total = sum(e["bytes"] for e in artifact["entries"])
     args = ("pipeline", "import-artifact-pin", archive, "--pin", "historical-build",
             "--expect-artifact", artifact["id"], "--expect-backup", backup["backup"],
@@ -161,5 +176,5 @@ with tempfile.TemporaryDirectory(prefix="ravel-pin-import-") as tmp:
         matches_both_occurrences=True, sender_and_archive_offline=True,
         exact_budget_and_retry=True, independently_previewable=True,
         original_run_refused=True, project_receiver=project, rustfs_archive=rustfs,
-        remote_direct_projection=remote_direct,
+        remote_direct_projection=remote_direct, portable_seed=portable_seed,
     ), sort_keys=True))

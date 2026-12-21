@@ -1064,3 +1064,29 @@ parts were absent. The new Project stored only its new retention pin
 and no Run. The native RustFS test separately restores a pinned 9 MiB
 artifact into fresh Runtime metadata as well as qualifying the existing
 whole-archive and read-only resume paths.
+
+#### Prepare a portable read-only seed, including on Windows
+
+`ravel remote s3 … pin-backup-seed BACKUP --into NEW_DIR
+--resume-byte-budget BYTES` prepares a bounded cache in a new directory.
+It plans distinct checked parts in archive order, retaining those that
+fit, then publishes once. No archive, Runtime, mutable cache, or
+lease is created. The seed can be copied to another supported
+machine for a restore bound to the same remote and backup:
+
+```sh
+ravel remote s3 … pin-backup-fetch BACKUP --into RESTORED \
+  --resume-dir SEED --resume-read-only
+```
+
+The receiver verifies each cached part again. Missing parts are fetched
+without mutating the staged seed. A complete seed can supply every
+part without provider payload reads; the receiver still reads the
+checked descriptor. A fresh directory can be prepared on native NTFS
+without enabling the separate writable resume journal on Windows.
+
+For the [actual Ravel executable backup](../../research/exchange/S3_READ_ONLY_SEED_RAVEL.json),
+an 8 MiB seed retained one of nine checked parts. Read-only restore
+reused that part, fetched the eight missing ones, and preserved all
+seed bytes. The RustFS regression also prepares complete seeds and
+restores with zero additional payload part requests.

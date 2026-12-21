@@ -28,3 +28,12 @@ inheritance were not owned by the calling user even though their
 access lists were restricted. A follow-up contrasts the same cuts
 against an explicit current-user owner and protected DACL on file
 creation. Product support remains gated on native evidence.
+
+[The follow-up](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50721275306/job/156513869501)
+passed all six native process cuts: explicit creation retained the
+calling user's ownership across all three interruption points, while
+the inherited control did not. Directory flush calls succeeded, but
+that does not prove power-loss recovery or safe pathname binding.
+The project forbids unsafe Rust, so the native binding remains
+research-only. The production `pin-backup-seed` route uses the existing
+safe atomic directory publication path and does not create a writer.

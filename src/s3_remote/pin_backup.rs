@@ -2,7 +2,10 @@
 use super::{
     project_bank::PartWriter,
     repository_segments::{SegmentOwner, SegmentReader, decode_part_ids},
-    resume::{ImmutableOutputKind, ImmutableOutputPin, PartStage, require_independent_paths},
+    resume::{
+        ImmutableOutputKind, ImmutableOutputPin, PartStage, plan_output_seed, publish_output_seed,
+        require_independent_paths,
+    },
     *,
 };
 use crate::artifacts::{
@@ -42,6 +45,15 @@ pub struct PinBackupAdmission {
     pub transfer_byte_budget: u64,
     pub artifact_fits: bool,
     pub transfer_fits: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PinBackupSeedReceipt {
+    pub backup: String,
+    pub retained_parts: usize,
+    pub retained_bytes: u64,
+    pub remote_pack_parts: usize,
+    pub complete_seed: bool,
 }
 
 pub(super) struct CheckedLayout {
@@ -206,6 +218,64 @@ impl S3Remote {
             parts,
             admission,
         })
+    }
+
+    /// Prepare a portable read-only seed for one exact offsite backup.
+    /// No artifact recovery, Runtime, or mutable cache is published.
+    pub fn prepare_pin_backup_seed(
+        &self,
+        expected: ObjectId,
+        into: &Path,
+        transfer_budget: Option<u64>,
+    ) -> io::Result<PinBackupSeedReceipt> {
+        match fs::symlink_metadata(into) {
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "seed destination is occupied",
+                ));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        let CheckedLayout {
+            descriptor,
+            parts,
+            admission,
+        } = self.read_pin_backup_layout(expected, None, transfer_budget)?;
+        let before_bodies = descriptor.manifest.len() as u64;
+        let transfer_left = admission
+            .transfer_byte_budget
+            .checked_sub(before_bodies)
+            .ok_or_else(|| invalid("backup manifest exceeds the seed transfer budget"))?;
+        let mut remaining = descriptor.bytes;
+        let planned = plan_output_seed(
+            parts.iter().map(|&id| {
+                let n = remaining.min(PART as u64);
+                remaining -= n;
+                (id, n as usize)
+            }),
+            self.resume_budget,
+            transfer_left,
+        );
+        if planned.is_empty() {
+            return Err(invalid("seed budgets do not admit any checked part"));
+        }
+        let info = PinBackupSeedReceipt {
+            backup: expected.to_string(),
+            retained_parts: planned.len(),
+            retained_bytes: planned.iter().map(|(_, size)| *size as u64).sum(),
+            remote_pack_parts: parts.len(),
+            complete_seed: planned.len() == admission.distinct_parts,
+        };
+        publish_output_seed(
+            into,
+            &ImmutableOutputPin::new(self.id, ImmutableOutputKind::PinBackup, expected),
+            &planned,
+            self.resume_budget,
+            |id, size| self.fetch_checked_part(id, size, SegmentOwner::PinBackup),
+        )?;
+        Ok(info)
     }
 
     /// Read exactly the named descriptor, without downloading any pack parts.
