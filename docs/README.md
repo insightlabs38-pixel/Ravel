@@ -17,7 +17,9 @@ or the source of an offline recovery.
 | Move a Git history or a multi-repository composition | [Git interoperability](guides/git.md) |
 | Build, validate, pin, and recover outputs | [CI and artifacts](guides/ci.md) |
 | Serve a checked build or roll it back | [Local deployment](guides/deployment.md) |
-| Choose an exchange, storage, or recovery format | [Storage and recovery](reference/storage.md) |
+| Exchange history through filesystem or S3 remotes | [Native remotes](guides/remotes.md) |
+| Recover precise repository, Project, or release state | [Backup and recovery](guides/recovery.md) |
+| Understand object layout, packing, and maintenance | [Object storage and integrity](reference/storage.md) |
 | Find a command or its diagnostics | [CLI conventions and complete command reference](reference/cli.md) |
 | Understand identity, trust, and platform boundaries | [Architecture and trust](reference/architecture.md) |
 | Test a source checkout or inspect a build | [Qualification and release](reference/qualification.md) |
