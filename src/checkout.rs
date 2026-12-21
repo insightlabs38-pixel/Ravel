@@ -2702,6 +2702,84 @@ mod windows_tests {
     }
 
     #[test]
+    fn windows_case_leaf_reversal_preserves_exact_operation_ancestry_and_spelling() {
+        use crate::{operations::OperationKind, selector::Revision};
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let (repo, topic, base, advanced) = case_fixture(root);
+        let main: BranchName = "main".parse().unwrap();
+        let merge = repo
+            .prepare_merge(&Revision::Commit(advanced), None)
+            .unwrap()
+            .operation
+            .unwrap();
+        repo.apply_pending_switch(merge).unwrap();
+        assert_eq!(repo.current_branch().unwrap(), main);
+        assert_eq!(repo.read_branch(&main).unwrap(), Some(advanced));
+        check_physical_spelling(root, "guide.md");
+        // An operation receipt is not permission to overwrite a new local edit.
+        let work = root.join("docs/guide.md");
+        fs::write(&work, b"new local bytes").unwrap();
+        assert!(repo.prepare_reversal(merge, false, who()).is_err());
+        assert!(repo.pending_switch().unwrap().is_none());
+        assert_eq!(fs::read(&work).unwrap(), b"new local bytes");
+        fs::write(&work, b"revised article").unwrap();
+
+        let undo = repo.prepare_reversal(merge, false, who()).unwrap();
+        case_cut(root, undo.operation, "case-leaf-backup");
+        let reopen = Repository::open(root).unwrap();
+        assert_eq!(reopen.read_branch(&main).unwrap(), Some(advanced));
+        assert_eq!(
+            reopen.verify(true).unwrap().pending_worktree,
+            Some(undo.operation)
+        );
+        reopen.apply_pending_switch(undo.operation).unwrap();
+        check_physical_spelling(root, "Guide.md");
+        assert_eq!(
+            fs::read(root.join("docs/Guide.md")).unwrap(),
+            b"original article"
+        );
+        let start = crate::history::load_commit(&reopen, base).unwrap();
+        let undone = crate::history::load_commit(&reopen, undo.commit).unwrap();
+        assert_eq!(undone.root, start.root);
+        assert_eq!(undone.parents, [advanced]);
+        let record = reopen.operation(undo.operation).unwrap().unwrap();
+        assert_eq!(record.kind, OperationKind::Undo);
+        assert_eq!(record.related, Some(merge));
+
+        let redo = reopen
+            .prepare_reversal(undo.operation, true, who())
+            .unwrap();
+        case_cut(root, redo.operation, "case-leaf-install");
+        let recover = Repository::open(root).unwrap();
+        assert_eq!(recover.read_branch(&main).unwrap(), Some(undo.commit));
+        assert_eq!(
+            recover.verify(true).unwrap().pending_worktree,
+            Some(redo.operation)
+        );
+        recover.apply_pending_switch(redo.operation).unwrap();
+        check_physical_spelling(root, "guide.md");
+        let current = crate::history::load_commit(&recover, redo.commit).unwrap();
+        assert_eq!(current.parents, [undo.commit]);
+        assert_eq!(
+            current.root,
+            crate::history::load_commit(&recover, advanced)
+                .unwrap()
+                .root
+        );
+        assert_eq!(recover.read_branch(&topic).unwrap(), Some(advanced));
+        let record = recover.operation(redo.operation).unwrap().unwrap();
+        assert_eq!(record.kind, OperationKind::Redo);
+        assert_eq!(record.related, Some(undo.operation));
+        assert_eq!(
+            fs::read(root.join("docs/untracked")).unwrap(),
+            b"private neighbor"
+        );
+        assert!(recover.workspace_status(false).unwrap().is_empty());
+        assert!(recover.verify(true).unwrap().pending_worktree.is_none());
+    }
+
+    #[test]
     fn windows_case_leaf_resume_does_not_replace_an_unknown_alias() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();

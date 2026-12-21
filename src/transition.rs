@@ -43,8 +43,8 @@ pub(crate) fn worktree_between(
 
 /// A recorded undo/redo has an independently checked operation receipt
 /// and two complete immutable Trees, so its exact directory groups can
-/// use the same journal as a switch. It does not introduce leaf aliases
-/// or change the narrower replay and rebase rules.
+/// use the same journal as a switch. The native Windows journal also
+/// owns checked case-only leaf pairs. Replay and rebase remain narrower.
 pub(crate) fn reversal_between(
     old: &Files,
     new: &Files,
@@ -53,7 +53,7 @@ pub(crate) fn reversal_between(
         old,
         new,
         cfg!(any(target_os = "linux", target_os = "macos", windows)),
-        false,
+        cfg!(windows),
         cfg!(any(target_os = "linux", target_os = "macos")),
     )
 }

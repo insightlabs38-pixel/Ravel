@@ -82,7 +82,7 @@ impl SwitchPlan {
     fn allows_topology(&self) -> bool {
         // Ordinary switches change branch name; ordinary merges and pulls
         // instead advance the active branch. Specialized reversal groups
-        // also bind a recorded operation and do not allow leaf aliases.
+        // also bind a recorded operation and use their own planner.
         let ordinary_target = if self.advance {
             self.origin == self.destination
         } else {
