@@ -2,6 +2,31 @@
 
 [All `remote` reference sections](remote.md)
 
+## `ravel remote s3 project-bank-pin`
+
+```text
+Capture an exact immutable bank reference for independent read mirrors
+
+Usage: ravel remote s3 --endpoint <ENDPOINT> --bucket <BUCKET> --prefix <PREFIX> project-bank-pin [OPTIONS] --project <PROJECT>
+
+Options:
+      --at <AT>
+          Directory from which to resolve repository and project context
+      --project <PROJECT>
+          
+      --branch <BRANCH>
+          [default: main]
+      --json
+          Emit versioned JSON instead of human-readable output
+      --expect-snapshot <EXPECT_SNAPSHOT>
+          
+      --resume-read-only
+          Reuse an existing exact --resume-dir without writing to it
+  -h, --help
+          Print help
+```
+
+
 ## `ravel remote s3 project-clone-component`
 
 ```text
@@ -357,6 +382,7 @@ Commands:
   pin-backup-seed           Prepare a new portable read-only resume seed without recovering the archive
   pin-backup-inspect        Inspect one exact backup manifest and budget requirements without requesting any parts
   project-archive-paths     Recover exact mounted paths from a framed offsite Project archive
+  project-archive-check     Verify all records, exact pins and checksum of an offsite Project archive
   release-push              Publish an immutable verified static release archive
   release-inspect           Inspect an exact remote release descriptor without fetching source or output parts
   release-fetch             Recover a verified static release archive into a new directory
@@ -680,61 +706,37 @@ Options:
 ```
 
 
-## `ravel remote zeros3 release-push`
+## `ravel remote zeros3 project-archive-check`
 
 ```text
-Publish an immutable verified static release archive
+Verify all records, exact pins and checksum of an offsite Project archive
 
-Usage: ravel remote zeros3 --program <PROGRAM> --endpoint <ENDPOINT> --bucket <BUCKET> --prefix <PREFIX> release-push [OPTIONS] --expect <EXPECT> <ARCHIVE>
+Usage: ravel remote zeros3 --program <PROGRAM> --endpoint <ENDPOINT> --bucket <BUCKET> --prefix <PREFIX> project-archive-check [OPTIONS] --expect-project <EXPECT_PROJECT> --expect-snapshot <EXPECT_SNAPSHOT> <ARCHIVE_NAME>
 
 Arguments:
-  <ARCHIVE>  
+  <ARCHIVE_NAME>  A canonical raw, compact, or family-framed archive object under the prefix's archive-backups directory
 
 Options:
       --at <AT>
           Directory from which to resolve repository and project context
-      --expect <EXPECT>
-          
-      --artifact-budget <ARTIFACT_BUDGET>
-          Explicit logical artifact admission for a large archive
+      --expect-project <EXPECT_PROJECT>
+          Independently pinned Project UUID
+      --expect-snapshot <EXPECT_SNAPSHOT>
+          Independently pinned primary Snapshot ID
       --json
           Emit versioned JSON instead of human-readable output
-      --source-byte-budget <SOURCE_BYTE_BUDGET>
-          Admit this many decoded historical source object bytes (default: 2 GiB)
-      --source-wire-budget <SOURCE_WIRE_BUDGET>
-          Admit this many encoded sealed source archive bytes (default: 3 GiB)
-      --source-object-budget <SOURCE_OBJECT_BUDGET>
-          Independently admit typed source objects across all pinned repositories
+      --scratch <SCRATCH>
+          Directory for a private canonical archive spool (default: system temporary directory)
+      --transfer-byte-budget <TRANSFER_BYTE_BUDGET>
+          Admit this many transferred bytes instead of 2 GiB
+      --byte-budget <BYTE_BUDGET>
+          Bound checked typed body payload bytes (default: 2 GiB)
+      --object-budget <OBJECT_BUDGET>
+          Bound the number of canonical native records
       --resume-read-only
           Reuse an existing exact --resume-dir without writing to it
-      --transfer-byte-budget <TRANSFER_BYTE_BUDGET>
-          Bound S3 payload bytes independently of source and logical artifact admission
-      --packed-source
-          Verify the sealed source in private packed repositories, without changing the archive
-  -h, --help
-          Print help
-```
-
-
-## `ravel remote zeros3 release-inspect`
-
-```text
-Inspect an exact remote release descriptor without fetching source or output parts
-
-Usage: ravel remote zeros3 --program <PROGRAM> --endpoint <ENDPOINT> --bucket <BUCKET> --prefix <PREFIX> release-inspect [OPTIONS] <ID>
-
-Arguments:
-  <ID>  
-
-Options:
-      --at <AT>
-          Directory from which to resolve repository and project context
-      --transfer-byte-budget <TRANSFER_BYTE_BUDGET>
-          Compare expected payload bytes with this transfer budget (default: 2 GiB)
-      --json
-          Emit versioned JSON instead of human-readable output
-      --resume-read-only
-          Reuse an existing exact --resume-dir without writing to it
+      --metadata-budget <METADATA_BUDGET>
+          Bound retained record metadata and reassembly index overhead
   -h, --help
           Print help
 ```

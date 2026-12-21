@@ -20,6 +20,7 @@ Commands:
   pin-backup-seed           Prepare a new portable read-only resume seed without recovering the archive
   pin-backup-inspect        Inspect one exact backup manifest and budget requirements without requesting any parts
   project-archive-paths     Recover exact mounted paths from a framed offsite Project archive
+  project-archive-check     Verify all records, exact pins and checksum of an offsite Project archive
   release-push              Publish an immutable verified static release archive
   release-inspect           Inspect an exact remote release descriptor without fetching source or output parts
   release-fetch             Recover a verified static release archive into a new directory
@@ -337,6 +338,42 @@ Options:
           
       --metadata-budget <METADATA_BUDGET>
           
+  -h, --help
+          Print help
+```
+
+
+## `ravel remote s3 project-archive-check`
+
+```text
+Verify all records, exact pins and checksum of an offsite Project archive
+
+Usage: ravel remote s3 --endpoint <ENDPOINT> --bucket <BUCKET> --prefix <PREFIX> project-archive-check [OPTIONS] --expect-project <EXPECT_PROJECT> --expect-snapshot <EXPECT_SNAPSHOT> <ARCHIVE_NAME>
+
+Arguments:
+  <ARCHIVE_NAME>  A canonical raw, compact, or family-framed archive object under the prefix's archive-backups directory
+
+Options:
+      --at <AT>
+          Directory from which to resolve repository and project context
+      --expect-project <EXPECT_PROJECT>
+          Independently pinned Project UUID
+      --expect-snapshot <EXPECT_SNAPSHOT>
+          Independently pinned primary Snapshot ID
+      --json
+          Emit versioned JSON instead of human-readable output
+      --scratch <SCRATCH>
+          Directory for a private canonical archive spool (default: system temporary directory)
+      --transfer-byte-budget <TRANSFER_BYTE_BUDGET>
+          Admit this many transferred bytes instead of 2 GiB
+      --byte-budget <BYTE_BUDGET>
+          Bound checked typed body payload bytes (default: 2 GiB)
+      --resume-read-only
+          Reuse an existing exact --resume-dir without writing to it
+      --object-budget <OBJECT_BUDGET>
+          Bound the number of canonical native records
+      --metadata-budget <METADATA_BUDGET>
+          Bound retained record metadata and reassembly index overhead
   -h, --help
           Print help
 ```
@@ -687,30 +724,5 @@ Options:
       --json               Emit versioned JSON instead of human-readable output
       --resume-read-only   Reuse an existing exact --resume-dir without writing to it
   -h, --help               Print help
-```
-
-
-## `ravel remote s3 project-bank-pin`
-
-```text
-Capture an exact immutable bank reference for independent read mirrors
-
-Usage: ravel remote s3 --endpoint <ENDPOINT> --bucket <BUCKET> --prefix <PREFIX> project-bank-pin [OPTIONS] --project <PROJECT>
-
-Options:
-      --at <AT>
-          Directory from which to resolve repository and project context
-      --project <PROJECT>
-          
-      --branch <BRANCH>
-          [default: main]
-      --json
-          Emit versioned JSON instead of human-readable output
-      --expect-snapshot <EXPECT_SNAPSHOT>
-          
-      --resume-read-only
-          Reuse an existing exact --resume-dir without writing to it
-  -h, --help
-          Print help
 ```
 

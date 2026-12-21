@@ -6,7 +6,8 @@ use super::{
     safe_segment, stale,
 };
 use crate::project_exchange::{
-    ArchiveWorkspacePathExport, ArchiveWorkspaceSelection, family_frames,
+    ArchiveWorkspacePathExport, ArchiveWorkspaceSelection, ProjectArchiveBudget,
+    ProjectArchiveStreamCheck, family_frames,
 };
 use futures_util::StreamExt;
 use object_store::{GetOptions, GetRange, ObjectMeta, path::Path as Key};
@@ -21,7 +22,37 @@ pub struct RemoteProjectArchiveProjection {
     pub selection: ArchiveWorkspacePathExport,
 }
 
+#[derive(Debug, Serialize)]
+pub struct OffsiteProjectArchiveCheck {
+    pub archive_bytes: u64,
+    pub fetched_range_bytes: u64,
+    pub range_requests: u64,
+    pub canonical_scratch_bytes: u64,
+    pub verification: ProjectArchiveStreamCheck,
+}
+
+pub struct ProjectArchiveCheckRequest<'a> {
+    pub name: &'a str,
+    pub scratch: &'a Path,
+    pub project: uuid::Uuid,
+    pub snapshot: crate::object::ObjectId,
+    pub budget: ProjectArchiveBudget,
+    pub transfer_budget: Option<u64>,
+    pub metadata_budget: Option<u64>,
+}
+
 impl S3Remote {
+    /// Verify an independently pinned, complete Project archive. Read-only
+    /// mirrors need neither a Ravel marker nor conditional-write support.
+    pub fn check_project_archive(
+        config: &S3Config<'_>,
+        request: ProjectArchiveCheckRequest<'_>,
+    ) -> io::Result<OffsiteProjectArchiveCheck> {
+        let transport = Transport::s3(config)?;
+        let key = archive_key(&transport, request.name)?;
+        check(&transport, &key, request)
+    }
+
     /// Read one indexed archive object under the configured prefix.
     /// No marker, writable remote, or entire archive is required.
     pub fn recover_project_archive_paths(
@@ -37,18 +68,66 @@ impl S3Remote {
                 "offsite Project recovery requires atomic directory publication",
             ));
         }
-        if !safe_segment(archive_name) {
-            return Err(invalid(
-                "archive object name must be a single portable segment",
-            ));
-        }
         let transport = Transport::s3(config)?;
-        let key = transport.key(&format!("archive-backups/{archive_name}"))?;
-        if key.as_ref().len() > 1024 {
-            return Err(invalid("archive object key exceeds the S3 key byte limit"));
-        }
+        let key = archive_key(&transport, archive_name)?;
         recover(&transport, &key, into, expected, transfer_budget)
     }
+}
+
+fn archive_key(transport: &Transport, name: &str) -> io::Result<Key> {
+    if !safe_segment(name) {
+        return Err(invalid(
+            "archive object name must be a single portable segment",
+        ));
+    }
+    let key = transport.key(&format!("archive-backups/{name}"))?;
+    if key.as_ref().len() > 1024 {
+        return Err(invalid("archive object key exceeds the S3 key byte limit"));
+    }
+    Ok(key)
+}
+
+fn pinned_entity(transport: &Transport, key: &Key) -> io::Result<ObjectMeta> {
+    transport
+        .runtime
+        .block_on(transport.store.head(key))
+        .map_err(provider)
+}
+
+fn check(
+    transport: &Transport,
+    key: &Key,
+    request: ProjectArchiveCheckRequest<'_>,
+) -> io::Result<OffsiteProjectArchiveCheck> {
+    let meta = pinned_entity(transport, key)?;
+    let remaining = request.transfer_budget.unwrap_or(MAX_TOTAL);
+    if meta.size > remaining {
+        return Err(invalid(
+            "complete offsite archive exceeds the transfer budget",
+        ));
+    }
+    let bytes = Cell::new(0);
+    let requests = Cell::new(0);
+    let reader = ArchiveObject::pinned(transport, key, &meta, remaining, &bytes, &requests)?;
+    let (verification, canonical_scratch_bytes) = family_frames::check_remote_archive(
+        reader,
+        request.scratch,
+        (request.project, request.snapshot),
+        request.budget,
+        request.metadata_budget,
+    )?;
+    if bytes.get() != meta.size {
+        return Err(invalid(
+            "complete offsite archive verification did not consume every byte exactly once",
+        ));
+    }
+    Ok(OffsiteProjectArchiveCheck {
+        archive_bytes: meta.size,
+        fetched_range_bytes: bytes.get(),
+        range_requests: requests.get(),
+        canonical_scratch_bytes,
+        verification,
+    })
 }
 
 fn recover(
@@ -58,26 +137,17 @@ fn recover(
     expected: ArchiveWorkspaceSelection<'_>,
     transfer_budget: Option<u64>,
 ) -> io::Result<RemoteProjectArchiveProjection> {
-    let meta = transport
-        .runtime
-        .block_on(transport.store.head(key))
-        .map_err(provider)?;
-    let e_tag = meta
-        .e_tag
-        .as_deref()
-        .filter(|tag| !tag.is_empty() && !tag.starts_with("W/"))
-        .ok_or_else(|| invalid("offsite archive provider did not return a stable entity tag"))?;
+    let meta = pinned_entity(transport, key)?;
     let bytes = Cell::new(0);
     let requests = Cell::new(0);
-    let reader = ArchiveObject {
+    let reader = ArchiveObject::pinned(
         transport,
         key,
-        meta: &meta,
-        e_tag,
-        remaining: transfer_budget.unwrap_or(MAX_TOTAL),
-        bytes: &bytes,
-        requests: &requests,
-    };
+        &meta,
+        transfer_budget.unwrap_or(MAX_TOTAL),
+        &bytes,
+        &requests,
+    )?;
     let selection = family_frames::recover_workspace(reader, into, expected)?;
     Ok(RemoteProjectArchiveProjection {
         archive_bytes: meta.size,
@@ -95,6 +165,34 @@ struct ArchiveObject<'a> {
     remaining: u64,
     bytes: &'a Cell<u64>,
     requests: &'a Cell<u64>,
+}
+
+impl<'a> ArchiveObject<'a> {
+    fn pinned(
+        transport: &'a Transport,
+        key: &'a Key,
+        meta: &'a ObjectMeta,
+        remaining: u64,
+        bytes: &'a Cell<u64>,
+        requests: &'a Cell<u64>,
+    ) -> io::Result<Self> {
+        let e_tag = meta
+            .e_tag
+            .as_deref()
+            .filter(|tag| !tag.is_empty() && !tag.starts_with("W/"))
+            .ok_or_else(|| {
+                invalid("offsite archive provider did not return a stable entity tag")
+            })?;
+        Ok(Self {
+            transport,
+            key,
+            meta,
+            e_tag,
+            remaining,
+            bytes,
+            requests,
+        })
+    }
 }
 
 impl family_frames::SectionSource for ArchiveObject<'_> {
@@ -217,5 +315,113 @@ mod tests {
         let result = reader.section(5..10);
         assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::WouldBlock));
         assert_eq!(transferred.get(), 5);
+    }
+    #[test]
+    fn complete_offsite_proof_matches_native_for_all_encodings_and_leaves_no_destination() {
+        use crate::{
+            format::Identity,
+            object::ObjectId,
+            project::{ComponentSpec, Project},
+            project_exchange::family_frames::{FamilyFrameBudget, frame_bundle},
+            repository::Repository,
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let project_root = temp.path().join("project");
+        let member = temp.path().join("owner");
+        let scratch = temp.path().join("verifier-scratch");
+        for path in [&project_root, &member, &scratch] {
+            std::fs::create_dir(path).unwrap();
+        }
+        let project = Project::initialize(&project_root, "one-exact-member").unwrap();
+        let owner = Repository::initialize(&member).unwrap();
+        std::fs::write(member.join("body"), b"unrelated to other owners").unwrap();
+        owner.stage_files(vec!["body".parse().unwrap()]).unwrap();
+        let branch = "main".parse().unwrap();
+        owner
+            .commit_staged(
+                &branch,
+                Identity {
+                    name: b"Fixture".to_vec(),
+                    email: b"fixture@example.test".to_vec(),
+                    seconds: 1,
+                    offset_minutes: 0,
+                },
+                b"independent content".to_vec(),
+            )
+            .unwrap();
+        project
+            .add_component(
+                &owner,
+                ComponentSpec {
+                    name: "code".into(),
+                    mount: "app".into(),
+                    role: "source".into(),
+                    requires: Vec::new(),
+                },
+            )
+            .unwrap();
+        let pending = project
+            .prepare_snapshot(&branch, None, &Default::default())
+            .unwrap();
+        let snapshot = project.resume_snapshot(pending.operation).unwrap();
+        let raw = temp.path().join("raw");
+        let compact = temp.path().join("compact");
+        let family = temp.path().join("family");
+        let expected = project.write_ref_bundle(&branch, &raw).unwrap();
+        project.write_ref_bundle_compact(&branch, &compact).unwrap();
+        frame_bundle(&raw, &family, FamilyFrameBudget::default()).unwrap();
+        let transport = Transport {
+            store: Box::new(InMemory::new()),
+            runtime: tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap(),
+            prefix: Key::parse("read-only-proof").unwrap(),
+        };
+        let name = "picked";
+        let key = archive_key(&transport, name).unwrap();
+        let request = |size, id| ProjectArchiveCheckRequest {
+            name,
+            scratch: &scratch,
+            project: expected.project,
+            snapshot: id,
+            budget: Default::default(),
+            transfer_budget: Some(size),
+            metadata_budget: None,
+        };
+        for encoded in [&raw, &compact, &family] {
+            let body = std::fs::read(encoded).unwrap();
+            let size = body.len() as u64;
+            let publish = |bytes: Vec<u8>| {
+                transport
+                    .runtime
+                    .block_on(transport.store.put(&key, bytes.into()))
+                    .unwrap();
+            };
+            publish(body.clone());
+            assert!(check(&transport, &key, request(size - 1, snapshot.id)).is_err());
+            assert!(check(&transport, &key, request(size, ObjectId([9; 32]))).is_err());
+            let receipt = check(&transport, &key, request(size, snapshot.id)).unwrap();
+            assert_eq!(receipt.archive_bytes, size);
+            assert_eq!(receipt.fetched_range_bytes, size);
+            assert_eq!(
+                receipt.canonical_scratch_bytes,
+                if encoded == &family {
+                    std::fs::metadata(&raw).unwrap().len()
+                } else {
+                    assert_eq!(receipt.range_requests, 2);
+                    0
+                }
+            );
+            assert_eq!(
+                serde_json::to_value(&receipt.verification.archive).unwrap(),
+                serde_json::to_value(&expected).unwrap()
+            );
+            assert!(!receipt.verification.restore_rehearsed);
+            let mut corrupted = body;
+            *corrupted.last_mut().unwrap() ^= 1;
+            publish(corrupted);
+            assert!(check(&transport, &key, request(size, snapshot.id)).is_err());
+            assert!(std::fs::read_dir(&scratch).unwrap().next().is_none());
+        }
     }
 }

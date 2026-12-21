@@ -10,6 +10,8 @@ pub(super) use commands::parent;
 pub use commands::{
     FamilyFrameBudget, ReframedGeometry, ReframedProject, frame_bundle, unframe_bundle,
 };
+#[cfg(feature = "s3")]
+pub(crate) use compatible::check_remote_archive;
 pub(super) use compatible::{inspect_prefix, open_native};
 mod extent;
 #[cfg(feature = "s3")]

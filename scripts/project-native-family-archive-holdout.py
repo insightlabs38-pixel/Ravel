@@ -22,8 +22,12 @@ p.add_argument("--expect-automatic", choices=["raw", "compact", "family_framed"]
                help="also check the ordinary default archive's exact representation and restore")
 p.add_argument("--paired-writes", action="store_true", help="also reverse the compact/automatic write order once")
 p.add_argument("--offsite", action="store_true",
-               help="also recover through the disposable loopback S3 test bucket")
+               help="also use the disposable loopback S3 test bucket for recovery and audits")
+p.add_argument("--offsite-raw", action="store_true",
+               help="also check the raw stream through the loopback provider (larger wire transfer)")
 args = p.parse_args()
+if args.offsite_raw and not args.offsite:
+    p.error("--offsite-raw requires --offsite")
 ravel = args.ravel.resolve(strict=True)
 
 
@@ -215,6 +219,30 @@ with tempfile.TemporaryDirectory(prefix="ravel-native-frames-") as t:
                         "--aws-sigv4", "aws:amz:us-east-1:s3", "--user", f"{access}:{secret}",
                         "--upload-file", selected_archive, target],
                        check=True, stdout=subprocess.DEVNULL, timeout=100)
+        compact_length = compact.stat().st_size
+        subprocess.run(["curl", "--fail", "--silent", "--show-error", "--max-time", "90",
+                        "--aws-sigv4", "aws:amz:us-east-1:s3", "--user", f"{access}:{secret}",
+                        "--upload-file", compact, f"{target}.compact"],
+                       check=True, stdout=subprocess.DEVNULL, timeout=100)
+        compact.rename(unavailable / compact.name)
+        damaged = root / "damaged-offsite.fixture"
+        shutil.copyfile(selected_archive, damaged)
+        with damaged.open("r+b") as body:
+            offset = selected_archive.stat().st_size // 2
+            body.seek(offset)
+            toggle = body.read(1)[0] ^ 0x80
+            body.seek(offset)
+            body.write(bytes([toggle]))
+        subprocess.run(["curl", "--fail", "--silent", "--show-error", "--max-time", "90",
+                        "--aws-sigv4", "aws:amz:us-east-1:s3", "--user", f"{access}:{secret}",
+                        "--upload-file", damaged, f"{target}.damaged"],
+                       check=True, stdout=subprocess.DEVNULL, timeout=100)
+        damaged.unlink()
+        if args.offsite_raw:
+            subprocess.run(["curl", "--fail", "--silent", "--show-error", "--max-time", "90",
+                            "--aws-sigv4", "aws:amz:us-east-1:s3", "--user", f"{access}:{secret}",
+                            "--upload-file", unavailable / source.name, f"{target}.raw"],
+                           check=True, stdout=subprocess.DEVNULL, timeout=100)
         # Remove the local archive before exercising the remote reader.
         selected_archive.rename(unavailable / selected_archive.name)
         remote = ("remote", "s3", "--endpoint", endpoint, "--bucket", bucket, "--prefix", prefix,
@@ -236,11 +264,46 @@ with tempfile.TemporaryDirectory(prefix="ravel-native-frames-") as t:
         call(root, *remote, "--into", recovered_exact_budget, *select, *budget,
              "--transfer-byte-budget", str(fetched))
         assert {x: digest(recovered_exact_budget / x) for x in expected} == expected
+        scratch = root / "offsite-audit-scratch"
+        scratch.mkdir()
+        check = (*remote[:-2], "project-archive-check", filename)
+        pin = ("--expect-project", checked["project"], "--expect-snapshot", snapshot)
+        check_args = ("--scratch", scratch, *budget)
+        full_limit = report["archive_bytes"]
+        rejected = call(root, *check, *check_args, *pin,
+                        "--transfer-byte-budget", str(full_limit - 1), ok=False)
+        assert "transfer budget" in rejected and not any(scratch.iterdir())
+        mismatch = call(root, *check, *check_args, *pin[:-1], "11" * 32, ok=False)
+        assert "exact Project and Snapshot" in mismatch and not any(scratch.iterdir())
+        call(root, *check[:-1], f"{filename}.damaged", *check_args, *pin, ok=False)
+        assert not any(scratch.iterdir())
+        full = call(root, *check, *check_args, *pin,
+                    "--transfer-byte-budget", str(full_limit))["project_archive_check"]
+        assert full["archive_bytes"] == full["fetched_range_bytes"] == full_limit
+        assert full["canonical_scratch_bytes"] == original_bytes
+        assert full["verification"] == whole
+        assert not full["verification"]["restore_rehearsed"]
+        assert not any(scratch.iterdir())
+        compact_full = call(root, *check[:-1], f"{filename}.compact", *check_args, *pin,
+                            "--transfer-byte-budget", str(compact_length))["project_archive_check"]
+        assert compact_full["archive_bytes"] == compact_full["fetched_range_bytes"] == compact_length
+        assert compact_full["canonical_scratch_bytes"] == 0 and compact_full["range_requests"] == 2
+        assert compact_full["verification"] == whole and not any(scratch.iterdir())
+        raw_full = None
+        if args.offsite_raw:
+            raw_full = call(root, *check[:-1], f"{filename}.raw", *check_args, *pin,
+                            "--transfer-byte-budget", str(original_bytes))["project_archive_check"]
+            assert raw_full["archive_bytes"] == raw_full["fetched_range_bytes"] == original_bytes
+            assert raw_full["canonical_scratch_bytes"] == 0 and raw_full["range_requests"] == 2
+            assert raw_full["verification"] == whole and not any(scratch.iterdir())
         offsite = {"archive_bytes": report["archive_bytes"], "fetched_range_bytes": fetched,
                    "range_requests": report["range_requests"], "seconds": seconds,
                    "exact_project_snapshot": snapshot, "bytes_match_independent_git": True,
                    "exact_transfer_budget_and_one_byte_short": True,
-                   "local_archive_unavailable": not selected_archive.exists()}
+                   "local_archive_unavailable": not selected_archive.exists(),
+                   "whole_check": full, "compact_stream_check": compact_full, "raw_stream_check": raw_full,
+                   "whole_rejects_wrong_pin_and_damaged_object": True,
+                   "whole_exact_transfer_cap_and_cleanup": True}
     print(json.dumps({
         "native_sha256": initial,
         "framed_sha256": original_frame,
@@ -252,7 +315,7 @@ with tempfile.TemporaryDirectory(prefix="ravel-native-frames-") as t:
         "paired_write_seconds": paired_times,
         "selected_from_ordinary_archive": selected_archive == automatic,
         "large_revision_hashes": [digest(path) for path in args.large or []],
-        "compact_bytes": compact.stat().st_size,
+        "compact_bytes": (compact if compact.exists() else unavailable / compact.name).stat().st_size,
         "framed_bytes": (framed if framed.exists() else unavailable / framed.name).stat().st_size,
         "offsite": offsite,
         "full_native_stream_byte_identical": True,

@@ -2,6 +2,66 @@
 
 [All `remote` reference sections](remote.md)
 
+## `ravel remote zeros3 release-push`
+
+```text
+Publish an immutable verified static release archive
+
+Usage: ravel remote zeros3 --program <PROGRAM> --endpoint <ENDPOINT> --bucket <BUCKET> --prefix <PREFIX> release-push [OPTIONS] --expect <EXPECT> <ARCHIVE>
+
+Arguments:
+  <ARCHIVE>  
+
+Options:
+      --at <AT>
+          Directory from which to resolve repository and project context
+      --expect <EXPECT>
+          
+      --artifact-budget <ARTIFACT_BUDGET>
+          Explicit logical artifact admission for a large archive
+      --json
+          Emit versioned JSON instead of human-readable output
+      --source-byte-budget <SOURCE_BYTE_BUDGET>
+          Admit this many decoded historical source object bytes (default: 2 GiB)
+      --source-wire-budget <SOURCE_WIRE_BUDGET>
+          Admit this many encoded sealed source archive bytes (default: 3 GiB)
+      --source-object-budget <SOURCE_OBJECT_BUDGET>
+          Independently admit typed source objects across all pinned repositories
+      --resume-read-only
+          Reuse an existing exact --resume-dir without writing to it
+      --transfer-byte-budget <TRANSFER_BYTE_BUDGET>
+          Bound S3 payload bytes independently of source and logical artifact admission
+      --packed-source
+          Verify the sealed source in private packed repositories, without changing the archive
+  -h, --help
+          Print help
+```
+
+
+## `ravel remote zeros3 release-inspect`
+
+```text
+Inspect an exact remote release descriptor without fetching source or output parts
+
+Usage: ravel remote zeros3 --program <PROGRAM> --endpoint <ENDPOINT> --bucket <BUCKET> --prefix <PREFIX> release-inspect [OPTIONS] <ID>
+
+Arguments:
+  <ID>  
+
+Options:
+      --at <AT>
+          Directory from which to resolve repository and project context
+      --transfer-byte-budget <TRANSFER_BYTE_BUDGET>
+          Compare expected payload bytes with this transfer budget (default: 2 GiB)
+      --json
+          Emit versioned JSON instead of human-readable output
+      --resume-read-only
+          Reuse an existing exact --resume-dir without writing to it
+  -h, --help
+          Print help
+```
+
+
 ## `ravel remote zeros3 release-fetch`
 
 ```text
@@ -740,67 +800,5 @@ Options:
       --expect <EXPECT>            
       --byte-budget <BYTE_BUDGET>  Explicit decoded byte budget for the filesystem object-bank transfer
   -h, --help                       Print help
-```
-
-
-## `ravel remote project-clone`
-
-```text
-Restore a filesystem remote Project into a new directory
-
-Usage: ravel remote project-clone [OPTIONS] --project <PROJECT> --into <INTO> <PATH>
-
-Arguments:
-  <PATH>  
-
-Options:
-      --at <AT>
-          Directory from which to resolve repository and project context
-      --project <PROJECT>
-          
-      --branch <BRANCH>
-          [default: main]
-      --json
-          Emit versioned JSON instead of human-readable output
-      --expect-snapshot <EXPECT_SNAPSHOT>
-          Refuse before opening the archive or resume stage if the source moved
-      --into <INTO>
-          
-      --reference <REFERENCE>
-          [default: main]
-      --byte-budget <BYTE_BUDGET>
-          Explicit decoded byte budget for the filesystem object-bank transfer
-  -h, --help
-          Print help
-```
-
-
-## `ravel remote project-fetch`
-
-```text
-Bring verified Project history into a tracking name, not a published ref
-
-Usage: ravel remote project-fetch [OPTIONS] --into <TRACKING> --expect-snapshot <EXPECT_SNAPSHOT> <PATH>
-
-Arguments:
-  <PATH>  
-
-Options:
-      --at <AT>
-          Directory from which to resolve repository and project context
-      --branch <BRANCH>
-          [default: main]
-      --into <TRACKING>
-          
-      --json
-          Emit versioned JSON instead of human-readable output
-      --expect-snapshot <EXPECT_SNAPSHOT>
-          Require the exact source Snapshot before copying any objects
-      --expect-tracking <EXPECT_TRACKING>
-          Require this current tracking Snapshot; otherwise the name must be new
-      --byte-budget <BYTE_BUDGET>
-          Explicit decoded byte budget for the filesystem object-bank transfer
-  -h, --help
-          Print help
 ```
 

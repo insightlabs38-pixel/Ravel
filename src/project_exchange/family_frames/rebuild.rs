@@ -1,6 +1,6 @@
 //! Recompose the original canonical byte stream from independently indexed
 //! frames. The caller must still use the native verifier to approve it.
-use super::{catalog::Location, reader::Reader};
+use super::{catalog::Location, extent::SectionSource, reader::Reader};
 use crate::{
     object::ObjectId,
     project_exchange::{MAX_HEADER, MAX_REPOSITORIES, invalid, parse_archive_prefix, read},
@@ -26,14 +26,31 @@ struct Target {
 }
 
 pub(super) fn rebuild(
-    framed: &mut Reader,
+    framed: &mut Reader<impl SectionSource>,
     into: &mut (impl Seek + Write),
     max_rows: usize,
     native_limit: u64,
 ) -> io::Result<Receipt> {
+    rebuild_pinned(framed, into, max_rows, native_limit, None)
+}
+
+pub(super) fn rebuild_pinned(
+    framed: &mut Reader<impl SectionSource>,
+    into: &mut (impl Seek + Write),
+    max_rows: usize,
+    native_limit: u64,
+    expected: Option<(Uuid, ObjectId)>,
+) -> io::Result<Receipt> {
     let fixed = framed.read_fixed(MAX_FIXED)?;
     let mut header = Cursor::new(&fixed);
     let (selection, _) = parse_archive_prefix(&mut header, None)?;
+    if let Some((project, snapshot)) = expected {
+        if selection.project != project || selection.head()?.id != snapshot {
+            return Err(invalid(
+                "offsite archive does not match the exact Project and Snapshot",
+            ));
+        }
+    }
     let prefix_end = header.position();
     let native_groups = selection.roots()?;
     let mut inventory = framed.inventory(max_rows)?.into_iter();

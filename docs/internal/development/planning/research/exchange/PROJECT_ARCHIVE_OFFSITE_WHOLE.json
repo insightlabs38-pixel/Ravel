@@ -1,0 +1,155 @@
+{
+  "driver": "scripts/project-native-family-archive-holdout.py --offsite [--offsite-raw]",
+  "providers": {
+    "garage": {
+      "binary_sha256": "460a2395316cd81a950ff691520f12028d74af6e9642cebda76344aec8366078",
+      "compact_stream_verification": {
+        "archive_bytes": 7732354,
+        "canonical_scratch_bytes": 0,
+        "fetched_range_bytes": 7732354,
+        "range_requests": 2,
+        "verification": {
+          "archive": {
+            "object_bytes": 88763162,
+            "objects": 9318,
+            "primary_ref": "main",
+            "project": "50bc739e-71b5-452c-b72f-abe77637a7dd",
+            "refs": {
+              "main": "69047494505ef806d506cfa8dc8910ef62fc4cdcb1d4dbc2f590683fbd03d1c7"
+            },
+            "repositories": 2,
+            "snapshot": "69047494505ef806d506cfa8dc8910ef62fc4cdcb1d4dbc2f590683fbd03d1c7",
+            "snapshots": 1
+          },
+          "peak_retained_record_metadata_bytes": 4075144,
+          "restore_rehearsed": false
+        }
+      },
+      "original_decoded_bytes": 89146798,
+      "pins": {
+        "compression": "da607da739fa6047df13e66a2af6b8bec7c2a498",
+        "image": "ffb2d2cb74a1de60819b21b939f7209aa53e91c1"
+      },
+      "private_scratch_empty_on_success_and_refusal": true,
+      "raw_stream_verification": {
+        "archive_bytes": 89146798,
+        "canonical_scratch_bytes": 0,
+        "fetched_range_bytes": 89146798,
+        "range_requests": 2,
+        "verification": {
+          "archive": {
+            "object_bytes": 88763162,
+            "objects": 9318,
+            "primary_ref": "main",
+            "project": "50bc739e-71b5-452c-b72f-abe77637a7dd",
+            "refs": {
+              "main": "69047494505ef806d506cfa8dc8910ef62fc4cdcb1d4dbc2f590683fbd03d1c7"
+            },
+            "repositories": 2,
+            "snapshot": "69047494505ef806d506cfa8dc8910ef62fc4cdcb1d4dbc2f590683fbd03d1c7",
+            "snapshots": 1
+          },
+          "peak_retained_record_metadata_bytes": 4075144,
+          "restore_rehearsed": false
+        }
+      },
+      "rejected_wrong_pin_damaged_object_and_one_byte_short": true,
+      "selected_from_ordinary_auto_frame": false,
+      "selected_verification": {
+        "archive_bytes": 4194275,
+        "bytes_match_independent_git": true,
+        "fetched_range_bytes": 900432,
+        "range_requests": 14
+      },
+      "source_repositories_and_local_input_offline": true,
+      "version": "2.6.0",
+      "whole_verification": {
+        "archive_bytes": 4194275,
+        "canonical_scratch_bytes": 89146798,
+        "fetched_range_bytes": 4194275,
+        "range_requests": 63,
+        "verification": {
+          "archive": {
+            "object_bytes": 88763162,
+            "objects": 9318,
+            "primary_ref": "main",
+            "project": "50bc739e-71b5-452c-b72f-abe77637a7dd",
+            "refs": {
+              "main": "69047494505ef806d506cfa8dc8910ef62fc4cdcb1d4dbc2f590683fbd03d1c7"
+            },
+            "repositories": 2,
+            "snapshot": "69047494505ef806d506cfa8dc8910ef62fc4cdcb1d4dbc2f590683fbd03d1c7",
+            "snapshots": 1
+          },
+          "peak_retained_record_metadata_bytes": 4075144,
+          "restore_rehearsed": false
+        }
+      }
+    },
+    "rustfs": {
+      "binary_sha256": "460a2395316cd81a950ff691520f12028d74af6e9642cebda76344aec8366078",
+      "compact_stream_verification": {
+        "archive_bytes": 37488455,
+        "canonical_scratch_bytes": 0,
+        "fetched_range_bytes": 37488455,
+        "range_requests": 2,
+        "verification": {
+          "archive": {
+            "object_bytes": 375433335,
+            "objects": 37674,
+            "primary_ref": "main",
+            "project": "ba2c84b0-4eb6-43ba-8bbb-41bf9a05c6b9",
+            "refs": {
+              "main": "fda2db24123e464ca507a59509c072dac7daad3ceb4b44edb1116e0b211d94e3"
+            },
+            "repositories": 2,
+            "snapshot": "fda2db24123e464ca507a59509c072dac7daad3ceb4b44edb1116e0b211d94e3",
+            "snapshots": 1
+          },
+          "peak_retained_record_metadata_bytes": 18991537,
+          "restore_rehearsed": false
+        }
+      },
+      "original_decoded_bytes": 376979569,
+      "pins": {
+        "compression": "7e623fbf6d6f837afd247b7f2836d95edcacabd8",
+        "search": "3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f"
+      },
+      "private_scratch_empty_on_success_and_refusal": true,
+      "raw_stream_verification": null,
+      "rejected_wrong_pin_damaged_object_and_one_byte_short": true,
+      "selected_from_ordinary_auto_frame": true,
+      "selected_verification": {
+        "archive_bytes": 15401055,
+        "bytes_match_independent_git": true,
+        "fetched_range_bytes": 2801478,
+        "range_requests": 22
+      },
+      "source_repositories_and_local_input_offline": true,
+      "version": "1.1.0",
+      "whole_verification": {
+        "archive_bytes": 15401055,
+        "canonical_scratch_bytes": 376979569,
+        "fetched_range_bytes": 15401055,
+        "range_requests": 243,
+        "verification": {
+          "archive": {
+            "object_bytes": 375433335,
+            "objects": 37674,
+            "primary_ref": "main",
+            "project": "ba2c84b0-4eb6-43ba-8bbb-41bf9a05c6b9",
+            "refs": {
+              "main": "fda2db24123e464ca507a59509c072dac7daad3ceb4b44edb1116e0b211d94e3"
+            },
+            "repositories": 2,
+            "snapshot": "fda2db24123e464ca507a59509c072dac7daad3ceb4b44edb1116e0b211d94e3",
+            "snapshots": 1
+          },
+          "peak_retained_record_metadata_bytes": 18991537,
+          "restore_rehearsed": false
+        }
+      }
+    }
+  },
+  "scope": "Whole exact Project verification from an independent S3 copy, not restore rehearsal. One stable entity and independently pinned Project/primary Snapshot; local source not consulted."
+}

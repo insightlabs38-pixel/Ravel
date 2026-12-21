@@ -18,6 +18,7 @@ ulimit -s 1024
 "$binary" project verify-bundle-refs --help >/dev/null
 "$binary" project snapshot diff --help >/dev/null
 "$binary" project snapshot blame --help >/dev/null
+"$binary" project delivery --help >/dev/null
 "$binary" project git-handoff --help >/dev/null
 "$binary" project git-adopt --help >/dev/null
 "$binary" project workspace materialize --help >/dev/null
@@ -50,6 +51,7 @@ ulimit -s 1024
 if "$binary" remote --help | grep -qE '^  s3([[:space:]]|$)'; then
     "$binary" remote s3 probe-conditional-writes --help >/dev/null
     "$binary" remote s3 project-fetch --help >/dev/null
+    "$binary" remote s3 project-archive-check --help >/dev/null
     "$binary" remote s3 release-fetch --help >/dev/null
     "$binary" remote s3 pin-backup-project --help >/dev/null
     "$binary" remote s3 pin-backup-import --help >/dev/null

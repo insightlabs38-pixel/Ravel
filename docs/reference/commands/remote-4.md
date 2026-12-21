@@ -2,6 +2,68 @@
 
 [All `remote` reference sections](remote.md)
 
+## `ravel remote project-clone`
+
+```text
+Restore a filesystem remote Project into a new directory
+
+Usage: ravel remote project-clone [OPTIONS] --project <PROJECT> --into <INTO> <PATH>
+
+Arguments:
+  <PATH>  
+
+Options:
+      --at <AT>
+          Directory from which to resolve repository and project context
+      --project <PROJECT>
+          
+      --branch <BRANCH>
+          [default: main]
+      --json
+          Emit versioned JSON instead of human-readable output
+      --expect-snapshot <EXPECT_SNAPSHOT>
+          Refuse before opening the archive or resume stage if the source moved
+      --into <INTO>
+          
+      --reference <REFERENCE>
+          [default: main]
+      --byte-budget <BYTE_BUDGET>
+          Explicit decoded byte budget for the filesystem object-bank transfer
+  -h, --help
+          Print help
+```
+
+
+## `ravel remote project-fetch`
+
+```text
+Bring verified Project history into a tracking name, not a published ref
+
+Usage: ravel remote project-fetch [OPTIONS] --into <TRACKING> --expect-snapshot <EXPECT_SNAPSHOT> <PATH>
+
+Arguments:
+  <PATH>  
+
+Options:
+      --at <AT>
+          Directory from which to resolve repository and project context
+      --branch <BRANCH>
+          [default: main]
+      --into <TRACKING>
+          
+      --json
+          Emit versioned JSON instead of human-readable output
+      --expect-snapshot <EXPECT_SNAPSHOT>
+          Require the exact source Snapshot before copying any objects
+      --expect-tracking <EXPECT_TRACKING>
+          Require this current tracking Snapshot; otherwise the name must be new
+      --byte-budget <BYTE_BUDGET>
+          Explicit decoded byte budget for the filesystem object-bank transfer
+  -h, --help
+          Print help
+```
+
+
 ## `ravel remote project-describe`
 
 ```text

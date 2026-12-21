@@ -43,15 +43,26 @@ pub(super) struct Admission {
 }
 
 impl<S: SectionSource> Reader<S> {
-    pub(super) fn open(mut file: S, scratch: &Path, admission: Admission) -> io::Result<Self> {
-        let mut marker = [0; MAGIC.len()];
+    pub(super) fn open(file: S, scratch: &Path, admission: Admission) -> io::Result<Self> {
+        Self::open_with_prefix(file, scratch, admission, false)
+    }
+
+    pub(super) fn open_with_prefix(
+        mut file: S,
+        scratch: &Path,
+        admission: Admission,
+        prefix_checked: bool,
+    ) -> io::Result<Self> {
         let len = file.length()?;
         if len < (MAGIC.len() + TRAILER) as u64 {
             return Err(bad("family archive has no complete trailer"));
         }
-        read_range(&mut file, 0..MAGIC.len() as u64, &mut marker)?;
-        if marker != MAGIC {
-            return Err(bad("unsupported Project family archive"));
+        if !prefix_checked {
+            let mut marker = [0; MAGIC.len()];
+            read_range(&mut file, 0..MAGIC.len() as u64, &mut marker)?;
+            if marker != MAGIC {
+                return Err(bad("unsupported Project family archive"));
+            }
         }
         let trailer = len
             .checked_sub(TRAILER as u64)
