@@ -99,7 +99,9 @@ For larger backups with sufficient temporary space, Ravel compares a
 single-frame compact representation with path-family framing. It keeps
 family frames only when they are materially smaller than the compatible
 alternative and a full comparison reproduces the canonical bytes.
-The receipt identifies the actual representation. Choose `--raw` or
+The command reports the stored representation in its text output. For JSON,
+use `project inspect-bundle` to inspect the layout without changing the
+exchange receipt. Choose `--raw` or
 `--compact` to write the original raw or single-frame representation
 for older Ravel tools or when creating the smallest practical scratch
 working set matters.

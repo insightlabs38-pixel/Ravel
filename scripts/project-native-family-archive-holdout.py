@@ -119,8 +119,14 @@ with tempfile.TemporaryDirectory(prefix="ravel-native-frames-") as t:
         start = time.monotonic()
         auto_written = call(project, "project", "bundle-refs", "--into", automatic)
         auto_time = time.monotonic() - start
-        assert auto_written["representation"] == args.expect_automatic, auto_written
-        assert auto_written["encoded_archive_bytes"] == automatic.stat().st_size
+        layout = call(project, "project", "inspect-bundle", automatic)["project_archive_inspection"]
+        representation = "family_framed" if layout.get("family_framed") else (
+            "compact" if layout["compact"] else "raw"
+        )
+        assert representation == args.expect_automatic, layout
+        assert layout["encoded_archive_bytes"] == automatic.stat().st_size
+        assert auto_written == {"schema": 1, "exchange": checked}
+        auto_written = {**auto_written, "representation": representation, "inspection": layout}
         if args.paired_writes:
             paired_times.append({"order": ["compact", "automatic"], "compact": compact_time, "automatic": auto_time})
             pair = {"order": ["automatic", "compact"]}

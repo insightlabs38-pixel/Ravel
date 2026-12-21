@@ -2428,17 +2428,9 @@ fn print_automatic_backup(
     proof: &ravel::project_exchange::family_frames::AutomaticProjectBackup,
 ) -> io::Result<()> {
     if cli.json {
-        writeln!(
-            out,
-            "{}",
-            json!({
-                "schema": 1, "exchange": proof.exchange,
-                "representation": proof.representation,
-                "encoded_archive_bytes": proof.encoded_bytes,
-                "native_archive_bytes": proof.native_bytes,
-                "compact_control_bytes": proof.compact_control_bytes
-            })
-        )
+        // Keep creation, verification and restore receipts directly comparable.
+        // Physical encoding is queried independently with inspect-bundle.
+        print_exchange(cli, out, &proof.exchange)
     } else {
         use ravel::project_exchange::family_frames::ProjectBackupEncoding::*;
         let label = match proof.representation {
