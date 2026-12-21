@@ -109,6 +109,48 @@ pub struct WorkspaceProposalScope<'a> {
     pub include_dependencies: bool,
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceProposalDisposition {
+    NotSelected,
+    PinnedOnly,
+    Unchanged,
+    UpstreamOnly,
+    AlreadyPublished,
+    Carry,
+    Conflict,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[derive(Debug, Serialize)]
+pub struct WorkspaceProposalComponent {
+    pub component: Uuid,
+    pub name: String,
+    pub mount: String,
+    pub base_commit: String,
+    pub published_commit: String,
+    pub checkout_commit: Option<String>,
+    pub checkout_tree: Option<String>,
+    pub disposition: WorkspaceProposalDisposition,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[derive(Debug, Serialize)]
+pub struct WorkspaceProposalPlan {
+    pub project: Uuid,
+    pub workspace: Uuid,
+    pub workspace_name: String,
+    pub reference: String,
+    pub base_snapshot: String,
+    pub published_snapshot: String,
+    pub manifest: String,
+    pub carried_components: usize,
+    pub conflicts: usize,
+    pub publication_eligible: bool,
+    pub components: Vec<WorkspaceProposalComponent>,
+}
+
 pub(crate) struct WritableBindings {
     root: PathBuf,
     claim: WorkspaceClaim,
@@ -306,6 +348,12 @@ mod provision {
         selection: Option<BTreeSet<Uuid>>,
     }
 
+    struct PlannedProposal {
+        proof: WorkspaceProposalPlan,
+        manifest: ObjectId,
+        edits: Vec<(String, Repository, Pin, ObjectId)>,
+    }
+
     impl Project {
         /// Reserve a name and provision a fresh independent checkout for each pinned component.
         pub fn provision_workspace(
@@ -407,12 +455,91 @@ mod provision {
             workspace_base: ObjectId,
             scope: WorkspaceProposalScope<'_>,
         ) -> io::Result<crate::snapshots::SnapshotIntent> {
+            let view = self.workspace(Some(name))?;
+            let _lock = owner_lock(self, view.id)?;
+            let plan =
+                self.observe_workspace_proposal(&view, reference, expected, workspace_base, scope)?;
+            if plan.proof.conflicts != 0 {
+                let colliding = plan
+                    .proof
+                    .components
+                    .iter()
+                    .filter(|row| row.disposition == WorkspaceProposalDisposition::Conflict)
+                    .map(|row| {
+                        format!(
+                            "{} (workspace {}, published {}, base {})",
+                            row.name,
+                            row.checkout_commit
+                                .as_deref()
+                                .expect("observed head for a conflict"),
+                            row.published_commit,
+                            row.base_commit
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    format!(
+                        "workspace and published Snapshot changed the same component: {}; reconcile those component histories explicitly",
+                        colliding.join("; ")
+                    ),
+                ));
+            }
+            if plan.edits.is_empty() {
+                return Err(conflict(
+                    "workspace has no committed component changes to propose",
+                ));
+            }
+            let local = bindings(&self.connection()?)?;
+            let mut overrides = BTreeMap::new();
+            for (name, checkout, pin, commit) in plan.edits {
+                let owner = bound_repository(&local, pin.component, pin.repository)?;
+                bundle::copy_local_objects(&checkout, &owner, commit, Some(pin.commit))?;
+                overrides.insert(name, crate::selector::Revision::Commit(commit));
+            }
+            self.prepare_snapshot_from_writable_workspace(
+                reference,
+                expected,
+                &overrides,
+                view.id,
+                plan.manifest,
+                workspace_base,
+            )
+        }
+
+        /// Inspect the same scoped heads as proposal preparation without
+        /// moving refs, creating an intent, or copying objects to owner pools.
+        pub fn plan_workspace_proposal(
+            &self,
+            name: &str,
+            reference: &BranchName,
+            expected: ObjectId,
+            workspace_base: ObjectId,
+            scope: WorkspaceProposalScope<'_>,
+        ) -> io::Result<WorkspaceProposalPlan> {
+            let view = self.workspace(Some(name))?;
+            if registered_root(&self.connection()?, view.id)?.is_none() {
+                return Err(invalid("workspace has no independent writable checkouts"));
+            }
+            let _lock = observation_lock(self, view.id)?;
+            self.observe_workspace_proposal(&view, reference, expected, workspace_base, scope)
+                .map(|plan| plan.proof)
+        }
+
+        fn observe_workspace_proposal(
+            &self,
+            view: &WorkspaceView,
+            reference: &BranchName,
+            expected: ObjectId,
+            workspace_base: ObjectId,
+            scope: WorkspaceProposalScope<'_>,
+        ) -> io::Result<PlannedProposal> {
+            use WorkspaceProposalDisposition::*;
             if scope.components.is_empty() && scope.include_dependencies {
                 return Err(invalid(
                     "workspace proposal dependencies require selected components",
                 ));
             }
-            let view = self.workspace(Some(name))?;
             if view.snapshot != workspace_base {
                 return Err(conflict(
                     "writable workspace is not at the exact selected base",
@@ -450,7 +577,6 @@ mod provision {
                     scope.include_dependencies,
                 )?)
             };
-            let _lock = owner_lock(self, view.id)?;
             let db = self.connection()?;
             if move_pending(&db, view.id)? {
                 return Err(conflict(
@@ -459,8 +585,7 @@ mod provision {
             }
             let root = registered_root(&db, view.id)?
                 .ok_or_else(|| invalid("workspace has no independent writable checkouts"))?;
-            let local = bindings(&db)?;
-            let physical = WritableBindings::open(self, &view, &base, root)?;
+            let physical = WritableBindings::open(self, view, &base, root)?;
             let by_id: BTreeMap<_, _> = manifest
                 .manifest
                 .components
@@ -491,65 +616,84 @@ mod provision {
                 .map(|pin| (pin.component, pin))
                 .collect();
             let mut edits = Vec::new();
-            let mut conflicts = Vec::new();
+            let mut rows = Vec::new();
+            let mut conflicts = 0;
             for pin in &base.pins {
-                if selected
-                    .as_ref()
-                    .is_some_and(|ids| !ids.contains(&pin.component))
-                {
-                    continue;
-                }
                 let component = by_id
                     .get(&pin.component)
                     .ok_or_else(|| invalid("workspace component is no longer in the manifest"))?;
-                if !physical.contains(&component.name) {
-                    continue;
-                }
-                let checkout = physical.repository(&component.name, pin.repository)?;
-                let revision = checkout.inspect_revision(&crate::selector::Revision::Current)?;
                 let incoming = published_pins.get(&pin.component).ok_or_else(|| {
                     invalid("published Snapshot is missing a workspace component")
                 })?;
-                if revision.id == pin.commit || revision.id == incoming.commit {
-                    continue;
-                }
-                if workspace_base != expected && incoming.commit != pin.commit {
-                    conflicts.push(format!(
-                        "{} (workspace {}, published {}, base {})",
-                        component.name, revision.id, incoming.commit, pin.commit
-                    ));
+                let mut row = WorkspaceProposalComponent {
+                    component: pin.component,
+                    name: component.name.clone(),
+                    mount: component.mount.clone(),
+                    base_commit: pin.commit.to_string(),
+                    published_commit: incoming.commit.to_string(),
+                    checkout_commit: None,
+                    checkout_tree: None,
+                    disposition: NotSelected,
+                };
+                row.disposition = if selected
+                    .as_ref()
+                    .is_some_and(|ids| !ids.contains(&pin.component))
+                {
+                    NotSelected
+                } else if !physical.contains(&component.name) {
+                    PinnedOnly
                 } else {
-                    edits.push((component.name.clone(), checkout, *pin, revision.id));
-                }
+                    let checkout = physical.repository(&component.name, pin.repository)?;
+                    let revision =
+                        checkout.inspect_revision(&crate::selector::Revision::Current)?;
+                    row.checkout_commit = Some(revision.id.to_string());
+                    row.checkout_tree = Some(revision.commit.root.to_string());
+                    if revision.id == pin.commit {
+                        if incoming.commit == pin.commit {
+                            Unchanged
+                        } else {
+                            UpstreamOnly
+                        }
+                    } else if revision.id == incoming.commit {
+                        AlreadyPublished
+                    } else if workspace_base != expected && incoming.commit != pin.commit {
+                        conflicts += 1;
+                        Conflict
+                    } else {
+                        edits.push((component.name.clone(), checkout, *pin, revision.id));
+                        Carry
+                    }
+                };
+                rows.push(row);
             }
-            if !conflicts.is_empty() {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    format!(
-                        "workspace and published Snapshot changed the same component: {}; reconcile those component histories explicitly",
-                        conflicts.join("; ")
-                    ),
-                ));
-            }
-            if edits.is_empty() {
+            let latest = self.workspace(Some(&view.name))?;
+            if latest.id != view.id
+                || latest.snapshot != view.snapshot
+                || self.snapshot_ref(reference)? != Some(expected)
+                || self.manifest()?.id != manifest.id
+            {
                 return Err(conflict(
-                    "workspace has no committed component changes to propose",
+                    "workspace or published Project changed during proposal observation",
                 ));
             }
-            let mut overrides = BTreeMap::new();
-            for (name, checkout, pin, commit) in edits {
-                let owner = bound_repository(&local, pin.component, pin.repository)?;
-                bundle::copy_local_objects(&checkout, &owner, commit, Some(pin.commit))?;
-                overrides.insert(name, crate::selector::Revision::Commit(commit));
-            }
-            self.prepare_snapshot_from_writable_workspace(
-                reference,
-                expected,
-                &overrides,
-                view.id,
-                manifest.id,
-                workspace_base,
-            )
+            let proof = WorkspaceProposalPlan {
+                project: self.info().id,
+                workspace: view.id,
+                workspace_name: view.name.clone(),
+                reference: reference.as_str().to_owned(),
+                base_snapshot: workspace_base.to_string(),
+                published_snapshot: expected.to_string(),
+                manifest: manifest.id.to_string(),
+                carried_components: edits.len(),
+                conflicts,
+                publication_eligible: false,
+                components: rows,
+            };
+            Ok(PlannedProposal {
+                proof,
+                manifest: manifest.id,
+                edits,
+            })
         }
 
         pub fn resume_workspace(&self, name: &str) -> io::Result<WritableWorkspace> {
@@ -743,14 +887,14 @@ mod provision {
         }
     }
 
-    fn owner_lock(project: &Project, id: Uuid) -> io::Result<fs::File> {
+    fn workspace_owner_file(project: &Project, id: Uuid, create: bool) -> io::Result<fs::File> {
         let meta = project.info().root.join(crate::project::METADATA);
         let lock_dir = Dir::open_ambient_dir(&meta, ambient_authority())?;
         let mut options = OpenOptions::new();
         options
             .read(true)
-            .write(true)
-            .create(true)
+            .write(create)
+            .create(create)
             .follow(FollowSymlinks::No);
         #[cfg(unix)]
         options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
@@ -760,7 +904,18 @@ mod provision {
         if !owner.metadata()?.is_file() {
             return Err(invalid("workspace owner lock is not a regular file"));
         }
+        Ok(owner)
+    }
+
+    fn owner_lock(project: &Project, id: Uuid) -> io::Result<fs::File> {
+        let owner = workspace_owner_file(project, id, true)?;
         fs2::FileExt::try_lock_exclusive(&owner)?;
+        Ok(owner)
+    }
+
+    fn observation_lock(project: &Project, id: Uuid) -> io::Result<fs::File> {
+        let owner = workspace_owner_file(project, id, false)?;
+        fs2::FileExt::try_lock_shared(&owner)?;
         Ok(owner)
     }
 
@@ -1416,6 +1571,44 @@ mod tests {
         )
         .unwrap();
         app.stage_files(vec!["file".parse().unwrap()]).unwrap();
+        let plan = f
+            .project
+            .plan_workspace_proposal(
+                "proposal",
+                &main,
+                base,
+                base,
+                WorkspaceProposalScope::default(),
+            )
+            .unwrap();
+        assert_eq!(plan.workspace, writable.id);
+        assert_eq!(plan.carried_components, 2);
+        assert_eq!(plan.conflicts, 0);
+        assert!(!plan.publication_eligible);
+        assert!(
+            plan.components
+                .iter()
+                .all(|row| row.disposition == WorkspaceProposalDisposition::Carry)
+        );
+        let app_row = plan
+            .components
+            .iter()
+            .find(|row| row.name == "app")
+            .unwrap();
+        assert_eq!(app_row.checkout_commit, Some(candidate_app.to_string()));
+        assert_eq!(app_row.mount, "extension/app");
+        assert!(f.project.snapshot_intents(20).unwrap().is_empty());
+        assert!(
+            f.app
+                .inspect_revision(&crate::selector::Revision::Commit(candidate_app))
+                .is_err()
+        );
+        assert!(
+            f.lib
+                .inspect_revision(&crate::selector::Revision::Commit(candidate_lib))
+                .is_err()
+        );
+        assert_eq!(app.staged_entries().unwrap().len(), 1);
         let intent = f
             .project
             .propose_workspace("proposal", &main, base)
@@ -1508,6 +1701,31 @@ mod tests {
         assert!(run(&["app", "app"]).is_err());
         assert!(run(&["lib"]).is_err());
         assert!(f.project.snapshot_intents(50).unwrap().is_empty());
+        let plan = f
+            .project
+            .plan_workspace_proposal(
+                "same-checkouts",
+                &main,
+                base,
+                base,
+                WorkspaceProposalScope {
+                    components: &["app".into()],
+                    include_dependencies: false,
+                },
+            )
+            .unwrap();
+        let skipped = plan
+            .components
+            .iter()
+            .find(|row| row.name == "lib")
+            .unwrap();
+        assert_eq!(
+            skipped.disposition,
+            WorkspaceProposalDisposition::NotSelected
+        );
+        assert!(skipped.checkout_commit.is_none());
+        assert_eq!(plan.carried_components, 1);
+        assert!(f.project.snapshot_intents(50).unwrap().is_empty());
         let intent = run(&["app"]).unwrap();
         assert_eq!(intent.workspace_origin, Some(workspace.id));
         assert_eq!(f.project.snapshot_ref(&main).unwrap(), Some(base));
@@ -1563,6 +1781,35 @@ mod tests {
             )
             .unwrap();
         let tip = f.project.resume_snapshot(advertised.operation).unwrap();
+        let plan = f
+            .project
+            .plan_workspace_proposal(
+                "before-upstream",
+                &main,
+                tip.id,
+                f.snapshot.id,
+                WorkspaceProposalScope::default(),
+            )
+            .unwrap();
+        assert_eq!(plan.carried_components, 1);
+        assert_eq!(plan.conflicts, 1);
+        let collision = plan
+            .components
+            .iter()
+            .find(|row| row.name == "lib")
+            .unwrap();
+        assert_eq!(
+            collision.disposition,
+            WorkspaceProposalDisposition::Conflict
+        );
+        assert_eq!(collision.checkout_commit, Some(lib_edit.to_string()));
+        assert_eq!(collision.published_commit, newer.to_string());
+        assert_eq!(f.project.snapshot_ref(&main).unwrap(), Some(tip.id));
+        assert!(
+            f.app
+                .inspect_revision(&crate::selector::Revision::Commit(app_edit))
+                .is_err()
+        );
         let all = f
             .project
             .propose_workspace_from("before-upstream", &main, tip.id, f.snapshot.id);

@@ -1,0 +1,153 @@
+{
+  "experiment": "read-only isolated workspace proposal planning and exact independently pinned reconciliation",
+  "platform": "native Linux x86-64",
+  "reproduce": "python3 scripts/project-workspace-reconcile-holdout.py RAVEL RAVEL_GIT RAVEL_COMMIT QOI_GIT QOI_COMMIT --preview-plan [--scoped-conflict]",
+  "results": [
+    {
+      "base_snapshot": "5e7d625c29b594e895ee2a0c20fc76d21a9bdb212e3983835f84742687eb2106",
+      "component_commits": [
+        "8255ad1e4751f61b0daaf85f2d442ac8698dba2f252ce129e1dbff7b94b63e98",
+        "963ca3d862275ed8ea0e4d64e3c27c509e9236eca9704fa5ca0553e7d84585ea"
+      ],
+      "exact_deep_project_verification": true,
+      "ordinary_stale_proposal_refused": true,
+      "original_checkout_head_untouched": true,
+      "plan_never_copied_candidate_to_owner": true,
+      "published_dependency_snapshot": "94193a400bcd54f717e78875b4fb7394bc711e246f5daa48382c3877ad7a4928",
+      "read_only_plan": {
+        "base_snapshot": "5e7d625c29b594e895ee2a0c20fc76d21a9bdb212e3983835f84742687eb2106",
+        "carried_components": 1,
+        "components": [
+          {
+            "base_commit": "ec81f6110c7ab58dcf2623bd37309051bf164463aedbe512ab5ff72a52e9212b",
+            "checkout_commit": null,
+            "checkout_tree": null,
+            "component": "0bbffba8-0e1c-4d2d-a6f9-67e65708deca",
+            "disposition": "pinned_only",
+            "mount": "src/codec",
+            "name": "codec",
+            "published_commit": "8255ad1e4751f61b0daaf85f2d442ac8698dba2f252ce129e1dbff7b94b63e98"
+          },
+          {
+            "base_commit": "f8cc0ffc12b48fda6ce09199f9de3af6729f32b6ff51841bb0660d34b74e6c7e",
+            "checkout_commit": "963ca3d862275ed8ea0e4d64e3c27c509e9236eca9704fa5ca0553e7d84585ea",
+            "checkout_tree": "a5d46bf993bcbefa8de2926e3851cdb24371fc14183caa33d5159ffd9e8e27bc",
+            "component": "12c6236c-5f73-446a-8651-7b733d9a260f",
+            "disposition": "carry",
+            "mount": "src/engine",
+            "name": "engine",
+            "published_commit": "f8cc0ffc12b48fda6ce09199f9de3af6729f32b6ff51841bb0660d34b74e6c7e"
+          }
+        ],
+        "conflicts": 0,
+        "manifest": "f6ab0f4405315f221be45021c9fc19bbf22a89ad0541e78abd10b1f46a2694b0",
+        "project": "9899cacb-7756-4aff-a5e7-c14d84ccc9ce",
+        "publication_eligible": false,
+        "published_snapshot": "94193a400bcd54f717e78875b4fb7394bc711e246f5daa48382c3877ad7a4928",
+        "reference": "main",
+        "workspace": "38b8dd04-c62c-4671-8db2-ffaee46cd4cb",
+        "workspace_name": "work"
+      },
+      "reconciled_snapshot": "369d8c9dd6c95d7a9682e35167d9c2f7399dba5fe8e360768682cca34fff8d31",
+      "retained_old_workspace_provenance": true,
+      "source_git": {
+        "codec": "ffb2d2cb74a1de60819b21b939f7209aa53e91c1",
+        "engine": "4f3229a684bb37d8e3199dda6edb552123de33da720477d13dad545b56852e1c"
+      },
+      "unscoped_conflict_plan": null,
+      "workspace_dirty_bytes_excluded": true
+    },
+    {
+      "base_snapshot": "bae0dcc7f2200a5941faa8251d788390840376108fc57f4b4d482e44916dcbd2",
+      "component_commits": [
+        "93c628e199bd03d4195a2ed8c7227e961721a8e1ccbfc8a377141c7de715c4d9",
+        "edf12a1f6e606ea1ff8ec3df8880420a10b8c394fc6e59dadf9c20d505b7848b"
+      ],
+      "exact_deep_project_verification": true,
+      "omitted_writable_dependency_commit": "be5d13e6f54f8a4638038569cc64662f9f0838bc9de4f3943b85efffccc5a537",
+      "ordinary_stale_proposal_refused": true,
+      "original_checkout_head_untouched": true,
+      "plan_never_copied_candidate_to_owner": true,
+      "published_dependency_commit": "edf12a1f6e606ea1ff8ec3df8880420a10b8c394fc6e59dadf9c20d505b7848b",
+      "published_dependency_snapshot": "2b59f040a4c2934304693fed367da4723fe505300b64919f8f16b4418522d59d",
+      "read_only_plan": {
+        "base_snapshot": "bae0dcc7f2200a5941faa8251d788390840376108fc57f4b4d482e44916dcbd2",
+        "carried_components": 1,
+        "components": [
+          {
+            "base_commit": "f8cc0ffc12b48fda6ce09199f9de3af6729f32b6ff51841bb0660d34b74e6c7e",
+            "checkout_commit": "93c628e199bd03d4195a2ed8c7227e961721a8e1ccbfc8a377141c7de715c4d9",
+            "checkout_tree": "a5d46bf993bcbefa8de2926e3851cdb24371fc14183caa33d5159ffd9e8e27bc",
+            "component": "0bb98770-7efc-4146-8a26-c6667158b1ff",
+            "disposition": "carry",
+            "mount": "src/engine",
+            "name": "engine",
+            "published_commit": "f8cc0ffc12b48fda6ce09199f9de3af6729f32b6ff51841bb0660d34b74e6c7e"
+          },
+          {
+            "base_commit": "ec81f6110c7ab58dcf2623bd37309051bf164463aedbe512ab5ff72a52e9212b",
+            "checkout_commit": null,
+            "checkout_tree": null,
+            "component": "975bd18f-bf2f-49e0-82b6-001a52551d95",
+            "disposition": "not_selected",
+            "mount": "src/codec",
+            "name": "codec",
+            "published_commit": "edf12a1f6e606ea1ff8ec3df8880420a10b8c394fc6e59dadf9c20d505b7848b"
+          }
+        ],
+        "conflicts": 0,
+        "manifest": "d87b178c4e9915a8be0431c2dd540def32c5c4e034b4f06d35f43ef03bcbfb5e",
+        "project": "3de7d5a5-3108-414c-9a4a-14e6b7a84cf2",
+        "publication_eligible": false,
+        "published_snapshot": "2b59f040a4c2934304693fed367da4723fe505300b64919f8f16b4418522d59d",
+        "reference": "main",
+        "workspace": "0976b1c6-6a57-432b-b493-6aef829544a3",
+        "workspace_name": "work"
+      },
+      "reconciled_snapshot": "e52302a0220685092476f83a6c329c39118dbed42c93f79e9cf451320a4404e6",
+      "retained_old_workspace_provenance": true,
+      "source_git": {
+        "codec": "ffb2d2cb74a1de60819b21b939f7209aa53e91c1",
+        "engine": "4f3229a684bb37d8e3199dda6edb552123de33da720477d13dad545b56852e1c"
+      },
+      "unscoped_and_dependency_expansion_conflict_refused": true,
+      "unscoped_conflict_plan": {
+        "base_snapshot": "bae0dcc7f2200a5941faa8251d788390840376108fc57f4b4d482e44916dcbd2",
+        "carried_components": 1,
+        "components": [
+          {
+            "base_commit": "f8cc0ffc12b48fda6ce09199f9de3af6729f32b6ff51841bb0660d34b74e6c7e",
+            "checkout_commit": "93c628e199bd03d4195a2ed8c7227e961721a8e1ccbfc8a377141c7de715c4d9",
+            "checkout_tree": "a5d46bf993bcbefa8de2926e3851cdb24371fc14183caa33d5159ffd9e8e27bc",
+            "component": "0bb98770-7efc-4146-8a26-c6667158b1ff",
+            "disposition": "carry",
+            "mount": "src/engine",
+            "name": "engine",
+            "published_commit": "f8cc0ffc12b48fda6ce09199f9de3af6729f32b6ff51841bb0660d34b74e6c7e"
+          },
+          {
+            "base_commit": "ec81f6110c7ab58dcf2623bd37309051bf164463aedbe512ab5ff72a52e9212b",
+            "checkout_commit": "be5d13e6f54f8a4638038569cc64662f9f0838bc9de4f3943b85efffccc5a537",
+            "checkout_tree": "ddcb1db97e8244518dbb37be953d542d6dc35229c64e81c104e99aabf8617437",
+            "component": "975bd18f-bf2f-49e0-82b6-001a52551d95",
+            "disposition": "conflict",
+            "mount": "src/codec",
+            "name": "codec",
+            "published_commit": "edf12a1f6e606ea1ff8ec3df8880420a10b8c394fc6e59dadf9c20d505b7848b"
+          }
+        ],
+        "conflicts": 1,
+        "manifest": "d87b178c4e9915a8be0431c2dd540def32c5c4e034b4f06d35f43ef03bcbfb5e",
+        "project": "3de7d5a5-3108-414c-9a4a-14e6b7a84cf2",
+        "publication_eligible": false,
+        "published_snapshot": "2b59f040a4c2934304693fed367da4723fe505300b64919f8f16b4418522d59d",
+        "reference": "main",
+        "workspace": "0976b1c6-6a57-432b-b493-6aef829544a3",
+        "workspace_name": "work"
+      },
+      "unselected_dirty_bytes_untouched": true,
+      "unselected_writable_dependency_offline": true,
+      "workspace_dirty_bytes_excluded": true
+    }
+  ]
+}

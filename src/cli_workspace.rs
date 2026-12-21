@@ -86,6 +86,9 @@ pub(super) enum WorkspaceCommand {
         name: String,
         #[arg(long = "ref", default_value = "main")]
         reference: ravel::refs::BranchName,
+        /// Explain prospective pins and competing changes without preparing an intent.
+        #[arg(long)]
+        plan: bool,
         /// Exact current Snapshot at the target Project ref.
         #[arg(long)]
         expect: ObjectId,
@@ -169,24 +172,57 @@ pub(super) fn run(
         WorkspaceCommand::Propose {
             name,
             reference,
+            plan,
             expect,
             reconcile_from,
             components,
             include_dependencies,
-        } => crate::cli_snapshot::output_intent(
-            cli,
-            out,
-            &p.propose_workspace_scoped(
-                name,
-                reference,
-                *expect,
-                reconcile_from.unwrap_or(*expect),
-                ravel::project_workspace::WorkspaceProposalScope {
-                    components,
-                    include_dependencies: *include_dependencies,
-                },
-            )?,
-        ),
+        } => {
+            let from = reconcile_from.unwrap_or(*expect);
+            let scope = ravel::project_workspace::WorkspaceProposalScope {
+                components,
+                include_dependencies: *include_dependencies,
+            };
+            if *plan {
+                let proof = p.plan_workspace_proposal(name, reference, *expect, from, scope)?;
+                if cli.json {
+                    writeln!(
+                        out,
+                        "{}",
+                        json!({"schema":1,"workspace_proposal_plan":proof})
+                    )
+                } else {
+                    writeln!(
+                        out,
+                        "Workspace {} against {}: {} carried components, {} conflicts. No intent prepared.",
+                        proof.workspace_name,
+                        proof.published_snapshot,
+                        proof.carried_components,
+                        proof.conflicts
+                    )?;
+                    for row in proof.components {
+                        use ravel::project_workspace::WorkspaceProposalDisposition::*;
+                        let status = match row.disposition {
+                            NotSelected => "not selected",
+                            PinnedOnly => "pinned only",
+                            Unchanged => "unchanged",
+                            UpstreamOnly => "updated upstream",
+                            AlreadyPublished => "already published",
+                            Carry => "carry local Commit",
+                            Conflict => "conflicting component heads",
+                        };
+                        writeln!(out, "{}: {status}", row.name)?;
+                    }
+                    Ok(())
+                }
+            } else {
+                crate::cli_snapshot::output_intent(
+                    cli,
+                    out,
+                    &p.propose_workspace_scoped(name, reference, *expect, from, scope)?,
+                )
+            }
+        }
         WorkspaceCommand::Create { name, from } => one(cli, out, &p.create_workspace(name, from)?),
         WorkspaceCommand::Open { name } => one(cli, out, &p.select_workspace(name)?),
         WorkspaceCommand::Repin { name, expect, from } => {

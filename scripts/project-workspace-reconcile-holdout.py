@@ -14,6 +14,8 @@ parser.add_argument("codec_git", type=Path)
 parser.add_argument("codec_git_commit")
 parser.add_argument("--scoped-conflict", action="store_true",
                     help="keep a conflicting dependency checkout out of the reconciled proposal")
+parser.add_argument("--preview-plan", action="store_true",
+                    help="check the exact read-only proposal plan before preparing it")
 args = parser.parse_args()
 ravel, engine_git, codec_git = (p.resolve(strict=True) for p in
                                  [args.ravel, args.engine_git, args.codec_git])
@@ -73,7 +75,14 @@ with tempfile.TemporaryDirectory(prefix="ravel-workspace-reconcile-holdout-") as
     assert strict.returncode != 0
     command = ("project", "workspace", "propose", "work", "--expect", changed["id"],
                "--reconcile-from", old["id"])
+    failed_plan = None
     if args.scoped_conflict:
+        if args.preview_plan:
+            failed_plan = cli(project, *command, "--plan")["workspace_proposal_plan"]
+            assert failed_plan["conflicts"] == 1 and failed_plan["carried_components"] == 1
+            collision = next(row for row in failed_plan["components"] if row["name"] == "codec")
+            assert collision["disposition"] == "conflict"
+            assert collision["published_commit"] == new_codec and collision["checkout_commit"] == omitted
         for extras in [(), ("--component", "engine", "--include-dependencies")]:
             conflict = cli(project, *command, *extras, verify=False)
             assert conflict.returncode != 0
@@ -83,6 +92,21 @@ with tempfile.TemporaryDirectory(prefix="ravel-workspace-reconcile-holdout-") as
         scope = ("--component", "engine")
     else:
         scope = ()
+    plan = None
+    if args.preview_plan:
+        plan = cli(project, *command, *scope, "--plan")["workspace_proposal_plan"]
+        assert plan["workspace_name"] == "work"
+        assert plan["base_snapshot"] == old["id"] and plan["published_snapshot"] == changed["id"]
+        assert plan["carried_components"] == 1 and plan["conflicts"] == 0
+        assert not plan["publication_eligible"]
+        rows = {row["name"]: row for row in plan["components"]}
+        assert rows["engine"]["disposition"] == "carry"
+        assert rows["engine"]["checkout_commit"] == local
+        assert rows["codec"]["disposition"] == ("not_selected" if args.scoped_conflict else "pinned_only")
+        assert rows["codec"]["checkout_commit"] is None
+        assert rows["codec"]["published_commit"] == new_codec
+        assert cli(root / "engine", "show", f"commit:{local}", verify=False).returncode != 0
+        assert cli(project, "project", "snapshot", "show", "main")["snapshot"]["id"] == changed["id"]
     reconciled = cli(project, *command, *scope)["intent"]
     assert reconciled["workspace_base"] == old["id"]
     assert cli(project, "project", "snapshot", "show", "main")["snapshot"]["id"] == changed["id"]
@@ -109,6 +133,9 @@ with tempfile.TemporaryDirectory(prefix="ravel-workspace-reconcile-holdout-") as
               "original_checkout_head_untouched": True, "workspace_dirty_bytes_excluded": True,
               "retained_old_workspace_provenance": True, "ordinary_stale_proposal_refused": True,
               "exact_deep_project_verification": True}
+    if plan is not None:
+        result.update({"read_only_plan": plan, "plan_never_copied_candidate_to_owner": True,
+                       "unscoped_conflict_plan": failed_plan})
     if args.scoped_conflict:
         result.update({"unscoped_and_dependency_expansion_conflict_refused": True,
                        "unselected_writable_dependency_offline": True,
