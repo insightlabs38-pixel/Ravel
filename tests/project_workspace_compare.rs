@@ -129,7 +129,7 @@ fn pinned_workspace_comparison_separates_config_pin_and_mounted_file_changes() {
     fs::write(source.join("file"), b"published edit\n").unwrap();
     app.stage_files(vec!["file".parse().unwrap()]).unwrap();
     let new_tip = app
-        .commit_staged(&main, author, b"published".to_vec())
+        .commit_staged(&main, author.clone(), b"published".to_vec())
         .unwrap();
     let edited = capture(
         "Published",
@@ -190,10 +190,136 @@ fn pinned_workspace_comparison_separates_config_pin_and_mounted_file_changes() {
         .success()
     );
 
-    drop(app);
+    // A real changed, unavailable second owner must not be opened by an app-only
+    // comparison. A manifest can compare both old and new names of a moved mount.
+    fs::write(helper.join("file"), b"published library edit\n").unwrap();
+    lib.stage_files(vec!["file".parse().unwrap()]).unwrap();
+    let library_tip = lib
+        .commit_staged(&main, author, b"library update".to_vec())
+        .unwrap();
+    let manifest = project.manifest().unwrap();
+    let mut moved = manifest.manifest;
+    moved
+        .components
+        .iter_mut()
+        .find(|row| row.id == app_id)
+        .unwrap()
+        .mount = "apps/editor".parse().unwrap();
+    project.apply_manifest(manifest.id, moved).unwrap();
+    let wide = capture(
+        "Moved",
+        BTreeMap::from([
+            ("app".into(), ravel::selector::Revision::Commit(new_tip)),
+            ("lib".into(), ravel::selector::Revision::Commit(library_tip)),
+        ]),
+    );
     drop(lib);
-    fs::rename(&source, root.join("source-offline")).unwrap();
     fs::rename(&helper, root.join("helper-offline")).unwrap();
+    fs::write(
+        root.join("paths"),
+        b"apps/editor/file\napp/file\nlib/not-present\n",
+    )
+    .unwrap();
+    let manifest_path = root.join("paths");
+    let manifest_name = manifest_path.to_str().unwrap();
+    // A missing path under the *changed* omitted owner still needs that owner
+    // to prove missing. Keep the successful query limited to the moved app.
+    assert!(
+        !run(
+            &project_root,
+            &[
+                "project",
+                "workspace",
+                "compare",
+                "Configured",
+                "Moved",
+                "--name-only",
+                "--paths-from",
+                manifest_name
+            ]
+        )
+        .status
+        .success()
+    );
+    let mut scope = b"apps/editor/file\napp/file\n".to_vec();
+    for index in 0..2200 {
+        scope.extend(format!("apps/editor/unused/{index:04}\n").as_bytes());
+    }
+    fs::write(&manifest_path, &scope).unwrap();
+    let scoped = compare(
+        "configured",
+        "MOVED",
+        &["--name-only", "--paths-from", manifest_name],
+    );
+    assert!(scoped["files"].is_null());
+    assert_eq!(scoped["pins"].as_array().unwrap().len(), 2);
+    assert_eq!(scoped["to"]["snapshot"], wide.id.to_string());
+    assert_eq!(
+        scoped["path_diff"]["paths"],
+        serde_json::json!(["app/file", "apps/editor/file"])
+    );
+    assert_eq!(scoped["path_diff"]["payload_verified"], false);
+    assert_eq!(
+        scoped["manifest_change"]["components"][0]["fields"],
+        serde_json::json!(["mount"])
+    );
+    let equivalent = result(
+        &project_root,
+        &[
+            "project",
+            "snapshot",
+            "diff",
+            &config_only.id.to_string(),
+            &wide.id.to_string(),
+            "--name-only",
+            "--paths-from",
+            manifest_name,
+        ],
+    );
+    assert_eq!(equivalent["diff"], scoped["path_diff"]);
+    let direct = compare(
+        "Configured",
+        "Moved",
+        &["--name-only", "--path", "apps/editor"],
+    );
+    assert_eq!(
+        direct["path_diff"]["paths"],
+        serde_json::json!(["apps/editor/file"])
+    );
+    let short = (scope.len() - 1).to_string();
+    for flags in [
+        vec!["--name-only"],
+        vec!["--name-only", "--patch"],
+        vec!["--name-only", "--layout-only"],
+        vec!["--paths-from", manifest_name],
+        vec![
+            "--name-only",
+            "--path",
+            "app",
+            "--paths-from",
+            manifest_name,
+        ],
+        vec![
+            "--name-only",
+            "--paths-from",
+            manifest_name,
+            "--paths-byte-budget",
+            &short,
+        ],
+    ] {
+        let mut args = vec!["project", "workspace", "compare", "Configured", "Moved"];
+        args.extend(flags);
+        assert!(!run(&project_root, &args).status.success(), "{args:?}");
+    }
+    assert_eq!(project.workspace(None).unwrap().name, "Early");
+    assert_eq!(project.snapshot_ref(&main).unwrap(), Some(wide.id));
+    assert_eq!(
+        fs::read(source.join("file")).unwrap(),
+        b"unfinished unstaged edit\n"
+    );
+
+    drop(app);
+    fs::rename(&source, root.join("source-offline")).unwrap();
     let after = compare("Configured", "Published", &["--layout-only"]);
     assert!(after["files"].is_null());
     assert_eq!(after["pins"], change["pins"]);

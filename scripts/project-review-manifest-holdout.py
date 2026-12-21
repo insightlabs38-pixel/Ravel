@@ -15,6 +15,7 @@ p.add_argument("codec_commit")
 mode = p.add_mutually_exclusive_group()
 mode.add_argument("--offline-handoff", action="store_true")
 mode.add_argument("--history-pages", action="store_true")
+mode.add_argument("--named-workspaces", action="store_true")
 a = p.parse_args()
 binary, engine, codec_git = (x.resolve(strict=True) for x in (a.ravel, a.engine_git, a.codec_git))
 
@@ -109,6 +110,31 @@ outputs=['result.txt']
     response = call(project, *common, "--paths-from", manifest, "--paths-byte-budget",
                     str(len(literal)))["diff"]
     assert response["paths"] == sorted(expected) and response["payload_verified"] is False
+    named_receipt = None
+    if a.named_workspaces:
+        workspace = ("project", "workspace")
+        for name, pin in (("Early", old), ("Later", now)):
+            call(project, *workspace, "create", name, "--from", pin)
+        common_named = (*workspace, "compare", "early", "LATER", "--name-only")
+        named = call(project, *common_named, "--paths-from", manifest)["workspace_diff"]
+        assert named["from"]["name"] == "Early" and named["to"]["name"] == "Later"
+        assert named["files"] is None and named["path_diff"] == response
+        assert len(named["pins"]) == 2
+        manifest_id = call(project, "project", "manifest")["manifest_id"]
+        current = subprocess.check_output([binary, "--at", project, "project", "manifest"], text=True)
+        assert current.count('mount = "source/app"') == 1
+        changed_layout = root / "moved.toml"
+        changed_layout.write_text(current.replace('mount = "source/app"', 'mount = "product/editor"'),
+                                  encoding="utf-8")
+        call(project, "project", "apply", changed_layout, "--expect", manifest_id)
+        call(project, "project", "snapshot", "fork", "moved", "--from", now)
+        moved = call(project, "project", "snapshot", "create", "--ref", "moved", "--expect", now)["snapshot"]["id"]
+        call(project, *workspace, "create", "Moved", "--from", moved)
+        new_mount = [f"product/editor/{path}" for path in selected]
+        mounted = sorted(split["app"] + new_mount)
+        moved_manifest = ("\n".join(mounted) + "\n").encode()
+        named_receipt = {"selected_paths": len(picked), "both_changed_pins_retained": True,
+                         "changed_paths": len(named["path_diff"]["paths"]), "moved": moved}
     history_receipt = None
     if a.history_pages:
         history = ("project", "snapshot", "history-page")
@@ -150,6 +176,17 @@ outputs=['result.txt']
         assert [row["snapshot"] for row in thin["rows"]] == [now, old]
         assert thin["path_scope"]["paths"] == 1100
         history_receipt["omitted_owner_offline"] = True
+    if named_receipt is not None:
+        offline = call(project, *common_named, "--paths-from", "-", source=one)["workspace_diff"]
+        assert offline["path_diff"] == app_only and offline["pins"] == named["pins"]
+        projected = call(project, *workspace, "compare", "Later", "Moved", "--name-only",
+                         "--paths-from", "-", source=moved_manifest)["workspace_diff"]
+        assert projected["path_diff"]["paths"] == mounted
+        assert projected["manifest_change"]["components"][0]["fields"] == ["mount"]
+        assert not projected["pins"] and projected["path_diff"]["payload_verified"] is False
+        named_receipt.update({"omitted_changed_owner_offline": True,
+                              "offline_scoped_paths": len(offline["path_diff"]["paths"]),
+                              "moved_mount_paths": len(mounted)})
     handoff_receipt = None
     if a.offline_handoff:
         from hashlib import sha256
@@ -233,4 +270,5 @@ outputs=['result.txt']
         "one_byte_short_refused": True, "payload_verified": False,
         "offline_handoff": handoff_receipt,
         "history_pages": history_receipt,
+        **({"named_workspaces": named_receipt} if named_receipt is not None else {}),
     }, sort_keys=True))

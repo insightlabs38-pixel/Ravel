@@ -26,11 +26,23 @@ pub(super) enum WorkspaceCommand {
         from: String,
         to: String,
         /// Report the exact configuration and pin changes without reading component storage.
-        #[arg(long, conflicts_with = "patch")]
+        #[arg(long, conflicts_with_all = ["patch", "name_only"])]
         layout_only: bool,
         /// Include changed lines in the mounted file comparison.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "name_only")]
         patch: bool,
+        /// Report exact changed mounted paths without reading file bodies.
+        #[arg(long)]
+        name_only: bool,
+        /// Restrict names-only output to this literal mounted path or prefix.
+        #[arg(long = "path", requires = "name_only")]
+        paths: Vec<ravel::path::RepoPath>,
+        /// Read literal mounted path prefixes, one UTF-8 path per line.
+        #[arg(long, requires = "name_only", conflicts_with = "paths")]
+        paths_from: Option<PathBuf>,
+        /// Bound path manifest input bytes (default: 1 MiB).
+        #[arg(long, requires = "paths_from")]
+        paths_byte_budget: Option<u64>,
     },
     /// List local Project workspace views in case-insensitive name order.
     List {
@@ -307,14 +319,29 @@ pub(super) fn run(
             to,
             layout_only,
             patch,
+            name_only,
+            paths,
+            paths_from,
+            paths_byte_budget,
         } => {
             use ravel::project_diff::{WorkspaceCompareScope, WorkspaceComparison};
-            let scope = if *layout_only {
-                WorkspaceCompareScope::Layout
+            let result = if let Some(manifest) = paths_from {
+                p.compare_pinned_workspace_paths_manifest(
+                    from,
+                    to,
+                    crate::open_literal_manifest(manifest)?,
+                    paths_byte_budget.unwrap_or(1 << 20),
+                )?
+            } else if *name_only {
+                p.compare_pinned_workspace_paths(from, to, paths)?
             } else {
-                WorkspaceCompareScope::Files { patch: *patch }
+                let scope = if *layout_only {
+                    WorkspaceCompareScope::Layout
+                } else {
+                    WorkspaceCompareScope::Files { patch: *patch }
+                };
+                p.compare_pinned_workspaces(from, to, scope)?
             };
-            let result = p.compare_pinned_workspaces(from, to, scope)?;
             if cli.json {
                 #[derive(serde::Serialize)]
                 struct Output {
@@ -361,6 +388,15 @@ pub(super) fn run(
             }
             if let Some(files) = result.files {
                 crate::print_diff_rows(out, files.paths)?;
+            } else if let Some(diff) = result.path_diff {
+                writeln!(
+                    out,
+                    "  {} changed paths; file bodies were not read.",
+                    diff.paths.len()
+                )?;
+                for path in diff.paths {
+                    writeln!(out, "    {}", path.escape_debug())?;
+                }
             } else {
                 writeln!(
                     out,

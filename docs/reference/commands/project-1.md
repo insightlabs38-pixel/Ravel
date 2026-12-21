@@ -276,11 +276,24 @@ Arguments:
   <TO>    
 
 Options:
-      --at <AT>      Directory from which to resolve repository and project context
-      --layout-only  Report the exact configuration and pin changes without reading component storage
-      --json         Emit versioned JSON instead of human-readable output
-      --patch        Include changed lines in the mounted file comparison
-  -h, --help         Print help
+      --at <AT>
+          Directory from which to resolve repository and project context
+      --layout-only
+          Report the exact configuration and pin changes without reading component storage
+      --json
+          Emit versioned JSON instead of human-readable output
+      --patch
+          Include changed lines in the mounted file comparison
+      --name-only
+          Report exact changed mounted paths without reading file bodies
+      --path <PATHS>
+          Restrict names-only output to this literal mounted path or prefix
+      --paths-from <PATHS_FROM>
+          Read literal mounted path prefixes, one UTF-8 path per line
+      --paths-byte-budget <PATHS_BYTE_BUDGET>
+          Bound path manifest input bytes (default: 1 MiB)
+  -h, --help
+          Print help
 ```
 
 

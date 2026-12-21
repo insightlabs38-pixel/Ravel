@@ -123,6 +123,23 @@ open owners outside the selected mounts. The
 followed exact continuation IDs across 2,200 selected paths and skipped
 a Snapshot that changed only an omitted path.
 
+To review two named Workspace pins instead of resolving Snapshot refs
+yourself, use the same scope with `workspace compare`:
+
+```sh
+ravel project workspace compare baseline review --name-only --paths-from review-paths.txt
+```
+
+The comparison reads both workspace names in one Project transaction.
+Its pin and manifest summary still describes the full composed change.
+The path list follows both historical mount layouts and reads no file
+bodies. Unselected owners need not be online. Use `--layout-only` to skip
+all component storage, or omit `--name-only` for file-level statistics
+and optionally `--patch` for text changes. Uncommitted checkout edits
+never enter any of these comparisons. The [real Ravel and QOI holdout](../internal/development/planning/research/project/WIDE_WORKSPACE_COMPARE_RAVEL_QOI.json)
+compared 2,200 literal scopes across both layouts and repeated a
+selected comparison with the other changed owner offline.
+
 Fetched tracking refs live separately from published refs. An explicit
 fetch does not repin active workspaces or authorize a local ref update.
 For diverged work, use `project snapshot plan-tracking` to inspect a

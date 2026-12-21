@@ -71,6 +71,15 @@ pub struct WorkspaceComparison {
     pub pins: Vec<WorkspacePinDelta>,
     /// None means native files were not inspected, not that there were no changes.
     pub files: Option<SnapshotDiff>,
+    /// Names-only selection reads exact tree metadata, never Blob bodies.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path_diff: Option<SnapshotPathDiff>,
+}
+
+enum WorkspaceComparisonMode<'a> {
+    Layout,
+    Files { patch: bool },
+    Names(Option<&'a PathScope>),
 }
 
 #[derive(Debug, Serialize)]
@@ -140,7 +149,15 @@ impl Project {
         after: &SnapshotSelector,
         scope: Option<&PathScope>,
     ) -> io::Result<SnapshotPathDiff> {
-        let sel = self.snapshot_comparison(before, after)?;
+        let selection = self.snapshot_comparison(before, after)?;
+        self.diff_composition_paths(&selection, scope)
+    }
+
+    fn diff_composition_paths(
+        &self,
+        sel: &Comparison,
+        scope: Option<&PathScope>,
+    ) -> io::Result<SnapshotPathDiff> {
         let a = mounts(&sel.before, &sel.old_manifest);
         let b = mounts(&sel.after, &sel.new_manifest);
         let (old, new, _) = composition_files(&a, &b, &sel.bindings, scope)?;
@@ -172,10 +189,48 @@ impl Project {
         to: &str,
         scope: WorkspaceCompareScope,
     ) -> io::Result<WorkspaceComparison> {
+        let mode = match scope {
+            WorkspaceCompareScope::Layout => WorkspaceComparisonMode::Layout,
+            WorkspaceCompareScope::Files { patch } => WorkspaceComparisonMode::Files { patch },
+        };
+        self.compare_pinned_workspaces_at(from, to, mode)
+    }
+
+    /// Compare exact mounted names selected by literal prefixes.
+    pub fn compare_pinned_workspace_paths(
+        &self,
+        from: &str,
+        to: &str,
+        paths: &[RepoPath],
+    ) -> io::Result<WorkspaceComparison> {
+        let scope = (!paths.is_empty())
+            .then(|| PathScope::new(paths, "Workspace diff needs 1–32 literal selected paths"))
+            .transpose()?;
+        self.compare_pinned_workspaces_at(from, to, WorkspaceComparisonMode::Names(scope.as_ref()))
+    }
+
+    /// Same projection as direct selectors, with a bounded UTF-8 path manifest.
+    pub fn compare_pinned_workspace_paths_manifest(
+        &self,
+        from: &str,
+        to: &str,
+        input: impl io::BufRead,
+        manifest_bytes: u64,
+    ) -> io::Result<WorkspaceComparison> {
+        let scope = PathScope::from_manifest(input, manifest_bytes)?;
+        self.compare_pinned_workspaces_at(from, to, WorkspaceComparisonMode::Names(Some(&scope)))
+    }
+
+    fn compare_pinned_workspaces_at(
+        &self,
+        from: &str,
+        to: &str,
+        mode: WorkspaceComparisonMode<'_>,
+    ) -> io::Result<WorkspaceComparison> {
         let (before, after, selection) = self.workspace_snapshot_comparison(
             from,
             to,
-            matches!(scope, WorkspaceCompareScope::Files { .. }),
+            !matches!(mode, WorkspaceComparisonMode::Layout),
         )?;
         let endpoint = |view: crate::project_workspace::WorkspaceView, snapshot: &Snapshot| {
             WorkspaceEndpoint {
@@ -213,10 +268,13 @@ impl Project {
             .collect();
         let manifest_change = (selection.old_manifest.id != selection.new_manifest.id)
             .then(|| describe_manifest_change(&selection.old_manifest, &selection.new_manifest));
-        let files = match scope {
-            WorkspaceCompareScope::Layout => None,
-            WorkspaceCompareScope::Files { patch } => {
-                Some(self.diff_composition(&selection, patch)?)
+        let (files, path_diff) = match mode {
+            WorkspaceComparisonMode::Layout => (None, None),
+            WorkspaceComparisonMode::Files { patch } => {
+                (Some(self.diff_composition(&selection, patch)?), None)
+            }
+            WorkspaceComparisonMode::Names(scope) => {
+                (None, Some(self.diff_composition_paths(&selection, scope)?))
             }
         };
         Ok(WorkspaceComparison {
@@ -226,6 +284,7 @@ impl Project {
             manifest_change,
             pins: pin_changes,
             files,
+            path_diff,
         })
     }
 
