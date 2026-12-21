@@ -104,7 +104,7 @@ impl Repository {
         into: &Path,
         grouped: bool,
     ) -> io::Result<Materialized> {
-        self.materialize_selected(revision, into, grouped, None, None)
+        self.materialize_selected(revision, into, grouped, None)
     }
 
     /// Export link targets as inert ordinary file bytes, not symlinks.
@@ -174,7 +174,7 @@ impl Repository {
         paths: &[RepoPath],
     ) -> io::Result<Materialized> {
         let selection = selected_paths(paths)?;
-        self.materialize_selected(revision, into, true, Some(&selection), None)
+        self.materialize_selected(revision, into, true, Some(&selection))
     }
 
     #[cfg(unix)]
@@ -313,13 +313,36 @@ impl Repository {
         if self.info().id != verified.repository || self.info().root != verified.root {
             return Err(invalid("verified export belongs to a different binding"));
         }
-        self.materialize_selected(
-            &Revision::Commit(verified.commit),
-            into,
-            true,
-            None,
-            Some(verified.tree),
-        )
+        let found = self.inspect_revision(&Revision::Commit(verified.commit))?;
+        if found.commit.root != verified.tree {
+            return Err(invalid("preverified export does not identify this tree"));
+        }
+        // Every component is checked as a separate manifest. A link cannot
+        // resolve in a neighboring mount just because both are in this Project.
+        // The caller publishes the whole Project from its private stage.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let mut manifest = Manifest::collect_with_links(
+                verified.tree,
+                None,
+                |id| self.pool().get_metadata(id, Kind::Tree),
+                true,
+            )?;
+            let links =
+                linked_export::prepare_links(&mut manifest, None, &BTreeSet::new(), |_| {
+                    self.pool()
+                })?;
+            let receipt = self.write_materialized(found.id, manifest, into, true)?;
+            if !links.is_empty() {
+                linked_export::publish_links(into, &links)?;
+            }
+            Ok(receipt)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let manifest = Manifest::collect(self, verified.tree, None)?;
+            self.write_materialized(found.id, manifest, into, true)
+        }
     }
 
     fn materialize_selected(
@@ -328,21 +351,14 @@ impl Repository {
         into: &Path,
         grouped: bool,
         selection: Option<&BTreeSet<String>>,
-        verified_tree: Option<ObjectId>,
     ) -> io::Result<Materialized> {
         let found = self.inspect_revision(revision)?;
         let manifest = Manifest::collect(self, found.commit.root, selection)?;
-        if let Some(tree) = verified_tree {
-            if tree != found.commit.root {
-                return Err(invalid("preverified export does not identify this tree"));
-            }
-        } else {
-            // Standalone exports have not had Project-wide deep preflight.
-            let mut verified = HashSet::new();
-            for &(mode, id) in manifest.entries.values() {
-                if mode != Mode::Directory && verified.insert(id) {
-                    self.pool().verify_blob(id)?;
-                }
+        // A standalone export has not had Project-wide deep preflight.
+        let mut verified = HashSet::new();
+        for &(mode, id) in manifest.entries.values() {
+            if mode != Mode::Directory && verified.insert(id) {
+                self.pool().verify_blob(id)?;
             }
         }
         self.write_materialized(found.id, manifest, into, grouped)
