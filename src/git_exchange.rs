@@ -427,7 +427,9 @@ mod linked;
 mod partial;
 mod reftable;
 mod shallow;
-pub use linked::{import_detached_linked_worktree, import_linked_worktree};
+pub use linked::{
+    import_detached_linked_worktree, import_linked_worktree, import_reftable_linked_worktree,
+};
 pub use partial::{
     GitPartialOptions, import_local_partial, import_local_partial_with_donors,
     import_pinned_ref_set_with_donors,

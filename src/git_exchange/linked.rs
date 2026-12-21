@@ -130,6 +130,64 @@ pub(super) fn import_detached_with_limits(
     })
 }
 
+/// Import from an explicitly approved reftable worktree and common object
+/// store. A detached worktree is always selected by exact Commit.
+pub fn import_reftable_linked_worktree(
+    source: &Path,
+    common: &Path,
+    into: &Path,
+    branch: Option<&BranchName>,
+    commit: Option<&str>,
+    options: GitImportOptions,
+) -> io::Result<GitImport> {
+    large_stream::supported_platform()?;
+    if branch.is_some() && commit.is_some() {
+        return Err(invalid(
+            "choose a linked branch or exact detached Commit, not both",
+        ));
+    }
+    let git = open_local(common)?;
+    let common_directory = fs::canonicalize(git.git_dir())?;
+    let control = LinkedControl::for_reftable(source, &common_directory)?;
+    let table = reftable::SelectedRefs::open(common, &git)?;
+    let limits = options.limits()?;
+    let checkout = options.checkout;
+    if let Some(commit) = commit {
+        let pin = GitId::from_hex(commit.as_bytes()).map_err(git_err)?;
+        if pin.is_null() || pin.kind() != git.object_hash() || pin.to_string() != commit {
+            return Err(invalid(
+                "reftable linked import requires a complete canonical Commit ID",
+            ));
+        }
+        table.require_linked_detached(&control, source, pin)?;
+        super::direct_pin::import_pinned_with_limits(git, into, pin, limits, checkout, || {
+            table.require_linked_detached(&control, source, pin)
+        })
+        .map(|r| r.0)
+    } else {
+        let head = table.linked_branch(&control, source)?;
+        if branch.is_some_and(|wanted| wanted != &head) {
+            return Err(invalid(
+                "the linked Git reftable HEAD differs from the selected branch",
+            ));
+        }
+        reftable::import_reftable_with(
+            common,
+            git,
+            into,
+            Some(&head),
+            ImportSettings {
+                limits,
+                checkout,
+                precreated: true,
+                partial_bodies: None,
+            },
+            || table.require_linked_head(&control, source, &head),
+        )
+        .map(|r| r.0)
+    }
+}
+
 impl LinkedControl {
     pub(super) fn for_branch(
         worktree: &Path,

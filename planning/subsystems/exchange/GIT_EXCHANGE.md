@@ -1391,8 +1391,19 @@ The [real QOI round trip](../../research/exchange/GIT_LINKED_REFTABLE_QOI.json)
 fast-forwarded a linked source without touching its index, pointer
 or reftable records, and returned 937 verified objects to an
 independent bare reftable repository. Ordinary files-ref worktrees
-remain covered. SHA-1 and SHA-256 tests also refuse a detached
+remain covered. SHA-1 and SHA-256 bridge tests refuse a detached
 logical HEAD, even though the physical stub is the same.
+
+`git import LINKED --linked-common COMMON --reftable --into NEW`
+adopts the attached branch only. Add `--branch NAME` to require that
+branch. To adopt a detached worktree, add `--from-commit FULL_GIT_ID`
+instead; it must match the logical detached HEAD before and after the
+import. Only its reachable history becomes native `main`. An unpinned
+detached worktree, mismatched branch or Commit, or wrong common directory
+is refused. With `--checkout`, files come from the committed tree, not
+the linked checkout or its index. The source remains read-only.
+See [real detached SHA-1 and SHA-256 receipts](../../research/exchange/GIT_LINKED_REFTABLE_IMPORT.jsonl)
+and `scripts/git-linked-reftable-import-holdout.py`.
 
 Native symbolic links can also be [authored directly on an inactive branch](../vcs/NATIVE_LINK_RECORD.md)
 without a Git sender. The original Git ancestry and the new link's exact

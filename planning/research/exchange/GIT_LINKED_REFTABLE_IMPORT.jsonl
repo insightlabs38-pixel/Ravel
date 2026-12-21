@@ -1,0 +1,2 @@
+{"algorithm": "sha1", "dirty_body_excluded": true, "exact_detached_commit": "ffb2d2cb74a1de60819b21b939f7209aa53e91c1", "original_and_linked_controls_unchanged": true, "strict_git_objects": 934, "wrong_explicit_commit_refused": true}
+{"algorithm": "sha256", "dirty_body_excluded": true, "exact_detached_commit": "5939639ef541a70f33d6b20aab7324b30090cbc77fc25ee4a9104e97f3488d9d", "original_and_linked_controls_unchanged": true, "strict_git_objects": 11630, "wrong_explicit_commit_refused": true}

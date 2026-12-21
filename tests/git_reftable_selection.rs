@@ -396,6 +396,45 @@ fn linked_reftable_bridge_checks_the_logical_worktree_head_not_the_stub() {
             ravel(&native, &args)
         };
         assert!(!request("main", base.trim(), None).status.success());
+        let direct_import = |dest: &Path, selectors: &[&str]| {
+            let mut args = vec![
+                "--json",
+                "git",
+                "import",
+                linked.to_str().unwrap(),
+                "--linked-common",
+                source.to_str().unwrap(),
+                "--reftable",
+                "--checkout",
+                "--into",
+                dest.to_str().unwrap(),
+            ];
+            args.extend(selectors);
+            ravel(&at, &args)
+        };
+        let wrong_branch = at.join("wrong-linked-branch");
+        assert!(
+            !direct_import(&wrong_branch, &["--branch", "main"])
+                .status
+                .success()
+        );
+        assert!(!wrong_branch.exists());
+        let wrong_detached = at.join("attached-is-not-detached");
+        assert!(
+            !direct_import(&wrong_detached, &["--from-commit", head.trim()])
+                .status
+                .success()
+        );
+        assert!(!wrong_detached.exists());
+        let attached = at.join("direct-attached");
+        let direct: Value = serde_json::from_slice(&ok(direct_import(&attached, &[]))).unwrap();
+        assert_eq!(direct["import"]["head"], "linked-review");
+        assert_eq!(direct["import"]["branches"], 1);
+        assert_eq!(
+            fs::read(attached.join("pinned.txt")).unwrap(),
+            b"exact linked reftable body"
+        );
+
         let initial: Value =
             serde_json::from_slice(&ok(request("linked-review", head.trim(), None))).unwrap();
         assert_eq!(initial["bridge"]["git_tip"], head.trim());
@@ -410,6 +449,57 @@ fn linked_reftable_bridge_checks_the_logical_worktree_head_not_the_stub() {
                 .status
                 .success()
         );
+        fs::write(linked.join("pinned.txt"), b"dirty detached bytes").unwrap();
+        let detached_controls = ["HEAD", "commondir", "gitdir", "index"]
+            .map(|name| fs::read(admin.join(name)).unwrap());
+        let implicit = at.join("implicit-detached");
+        assert!(!direct_import(&implicit, &[]).status.success() && !implicit.exists());
+        let wrong_pin = at.join("wrong-detached-pin");
+        assert!(
+            !direct_import(&wrong_pin, &["--from-commit", head.trim()])
+                .status
+                .success()
+        );
+        assert!(!wrong_pin.exists());
+        let detached = at.join("direct-detached");
+        let direct: Value = serde_json::from_slice(&ok(direct_import(
+            &detached,
+            &["--from-commit", next.trim()],
+        )))
+        .unwrap();
+        assert_eq!(direct["import"]["head"], "main");
+        assert_eq!(direct["import"]["branches"], 1);
+        assert_eq!(
+            fs::read(detached.join("pinned.txt")).unwrap(),
+            b"next exact body"
+        );
+        assert_eq!(
+            fs::read(linked.join("pinned.txt")).unwrap(),
+            b"dirty detached bytes"
+        );
+        assert_eq!(
+            detached_controls,
+            ["HEAD", "commondir", "gitdir", "index"]
+                .map(|name| fs::read(admin.join(name)).unwrap())
+        );
+        let roundtrip = at.join("direct-reftable-return");
+        ok(ravel(
+            &detached,
+            &[
+                "git",
+                "export",
+                "--algorithm",
+                algorithm,
+                "--reftable",
+                "--into",
+                roundtrip.to_str().unwrap(),
+            ],
+        ));
+        assert_eq!(
+            git(&roundtrip, &["rev-parse", "refs/heads/main"]),
+            next.as_bytes()
+        );
+        git(&roundtrip, &["fsck", "--strict"]);
         git(&linked, &["checkout", "linked-review"]);
         let controls = ["HEAD", "commondir", "gitdir", "index"]
             .map(|name| fs::read(admin.join(name)).unwrap());

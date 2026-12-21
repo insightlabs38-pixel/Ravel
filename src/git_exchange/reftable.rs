@@ -304,11 +304,10 @@ impl SelectedRefs {
         })
     }
 
-    pub(super) fn require_linked_head(
+    fn check_linked_context(
         &self,
         linked: &linked::LinkedControl,
         worktree: &Path,
-        branch: &BranchName,
     ) -> io::Result<()> {
         if !linked.uses_reftable()
             || !linked
@@ -320,16 +319,91 @@ impl SelectedRefs {
             ));
         }
         self.check_context()?;
-        linked.recheck(worktree, &self.admin)?;
-        // The file HEAD is only a discovery stub in this profile. Read
-        // the authoritative symbolic ref from the bounded administrative
-        // directory instead of treating the stub as a branch name.
+        linked.recheck(worktree, &self.admin)
+    }
+
+    pub(super) fn linked_branch(
+        &self,
+        linked: &linked::LinkedControl,
+        worktree: &Path,
+    ) -> io::Result<BranchName> {
+        self.check_linked_context(linked, worktree)?;
+        // The physical HEAD is a discovery stub; only the trusted Git
+        // executable reads this worktree's authoritative logical ref.
         let current = attached(&self.exe, &linked.administrative)?;
-        linked.recheck(worktree, &self.admin)?;
-        self.check_context()?;
-        if &current != branch {
+        self.check_linked_context(linked, worktree)?;
+        Ok(current)
+    }
+
+    pub(super) fn require_linked_head(
+        &self,
+        linked: &linked::LinkedControl,
+        worktree: &Path,
+        branch: &BranchName,
+    ) -> io::Result<()> {
+        if &self.linked_branch(linked, worktree)? != branch {
             return Err(changed(
                 "the linked Git reftable HEAD differs from the selected branch",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn require_linked_detached(
+        &self,
+        linked: &linked::LinkedControl,
+        worktree: &Path,
+        expected: GitId,
+    ) -> io::Result<()> {
+        let detached = || {
+            let status = large_stream::local_git(&self.exe, &linked.administrative)
+                .args(["symbolic-ref", "--no-recurse", "--quiet", "HEAD"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()?;
+            match status.code() {
+                Some(1) => Ok(()), // Git reserves 1 for a nonsymbolic ref.
+                Some(0) => Err(changed(
+                    "the linked reftable worktree is attached, not detached",
+                )),
+                _ => Err(invalid(
+                    "trusted Git could not classify the linked reftable HEAD",
+                )),
+            }
+        };
+        self.check_linked_context(linked, worktree)?;
+        detached()?;
+        let current = scalar(
+            &self.exe,
+            &linked.administrative,
+            &["rev-parse", "--verify", "HEAD"],
+        )?;
+        detached()?;
+        let mut replacement = Capture::open(
+            &self.exe,
+            &self.admin,
+            &[
+                "for-each-ref",
+                "--count=1",
+                "--format=%(refname)",
+                "refs/replace",
+            ],
+        )?;
+        let mut record = Vec::new();
+        (&mut replacement.pipe)
+            .take(MAX_RECORD_BYTES + 1)
+            .read_to_end(&mut record)?;
+        if !record.is_empty() {
+            return Err(invalid(
+                "Git replacement refs are unavailable for exact reftable import",
+            ));
+        }
+        replacement.finish()?;
+        self.check_linked_context(linked, worktree)?;
+        if current != expected.to_string() {
+            return Err(changed(
+                "linked reftable worktree is not detached at the exact requested Commit",
             ));
         }
         Ok(())

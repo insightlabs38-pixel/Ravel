@@ -439,7 +439,7 @@ enum GitCommand {
         #[arg(long)]
         branch: Option<ravel::refs::BranchName>,
         /// Import the exact complete Git Commit ID as native main, independent of source refs.
-        #[arg(long, conflicts_with_all = ["branch", "complete_donor", "reftable"])]
+        #[arg(long, conflicts_with_all = ["branch", "complete_donor"])]
         from_commit: Option<String>,
         /// Restore a manifest of exact local Git branch and tag object IDs.
         #[arg(long, conflicts_with_all = ["branch", "from_commit", "linked_common", "complete_donor", "reftable"])]
@@ -460,7 +460,7 @@ enum GitCommand {
         #[arg(long, conflicts_with = "linked_common")]
         complete_donor: Option<PathBuf>,
         /// Read an approved local Git reftable with the trusted Git executable.
-        #[arg(long, conflicts_with_all = ["linked_common", "complete_donor"])]
+        #[arg(long, conflicts_with = "complete_donor")]
         reftable: bool,
         /// Stream oversized Blobs through trusted local Git, up to this total byte budget.
         #[arg(long)]
@@ -2241,7 +2241,28 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
                 }
             } else if let Some(manifest) = ref_set {
                 git_exchange::import_pinned_ref_set(source, into, manifest, options)?
+            } else if *reftable && linked_common.is_some() {
+                let common = linked_common.as_ref().ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "missing approved common Git repository",
+                    )
+                })?;
+                git_exchange::import_reftable_linked_worktree(
+                    source,
+                    common,
+                    into,
+                    branch.as_ref(),
+                    from_commit.as_deref(),
+                    options,
+                )?
             } else if let Some(pin) = from_commit {
+                if *reftable {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "--from-commit with --reftable requires an explicitly linked common repository",
+                    ));
+                }
                 if let Some(common) = linked_common {
                     git_exchange::import_detached_linked_worktree(
                         source, common, into, pin, options,
