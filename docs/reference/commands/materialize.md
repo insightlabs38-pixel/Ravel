@@ -19,6 +19,7 @@ Options:
       --path <PATHS>   Select exact root-relative files or directories; repeat as needed
       --safe-links     Preserve bounded in-export symbolic links in a fresh Linux or macOS directory
       --literal-links  Export stored link target bytes as ordinary files; never create or follow links
+      --exact-case     Preserve case-distinct ordinary files in a fresh directory when the receiver can represent them
   -h, --help           Print help
 ```
 

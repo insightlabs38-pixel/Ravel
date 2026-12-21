@@ -12,7 +12,7 @@ Usage: ravel git [OPTIONS] <COMMAND>
 Commands:
   import-borrowed  Import an exact Commit from a shared Git clone using only approved local donors
   import           Import complete local SHA-1 or SHA-256 history into a new native repository
-  import-bundle    Adopt an exact branch from a complete local Git bundle, without fetching
+  import-bundle    Adopt an exact branch from complete or incremental local Git bundles, without fetching
   capture-ref-set  Write a JSON manifest of explicitly selected local Git branch and tag object IDs
   gitlinks         Show the exact independent Git submodule pins in a native revision
   edit-gitlinks    Atomically add, repin and remove exact local Gitlinks on an inactive branch
@@ -145,7 +145,7 @@ Options:
 ## `ravel git import-bundle`
 
 ```text
-Adopt an exact branch from a complete local Git bundle, without fetching
+Adopt an exact branch from complete or incremental local Git bundles, without fetching
 
 Usage: ravel git import-bundle [OPTIONS] --into <INTO> --branch <BRANCH> --expect-git <EXPECT_GIT> <SOURCE>
 
@@ -158,13 +158,15 @@ Options:
       --into <INTO>
           
       --branch <BRANCH>
-          Branch advertised by the independently received complete Git bundle
+          Branch advertised by the independently received Git bundle
       --json
           Emit versioned JSON instead of human-readable output
       --expect-git <EXPECT_GIT>
           Full independently expected Git Commit for this branch
+      --base-bundle <BASE_BUNDLES>
+          Earlier local bundle providing prerequisites; repeat in oldest-first order
       --bundle-byte-budget <BUNDLE_BYTE_BUDGET>
-          Limit stored bytes copied into private temporary storage (default: 512 MiB)
+          Limit combined stored bytes of final and base bundles (default: 512 MiB)
       --object-budget <OBJECT_BUDGET>
           Independently bound pack records and native graph verification
       --large-blob-budget <LARGE_BLOB_BUDGET>

@@ -64,6 +64,34 @@ relationships without reclaiming anything. The Runtime does not promise
 a general-purpose background collector. Do not treat removing an
 ordinary name as a safe signal to delete content files manually.
 
+When several operational names move together, use an exact
+`pipeline artifact-pin-set pins.toml` plan rather than unpinning
+one output at a time. For example, a two-package release can publish
+both new artifact names in the same Runtime transaction:
+
+```toml
+schema = 1
+
+[[pins]]
+name = "release/app"
+expected = "EXACT_PREVIOUS_APP_ARTIFACT_ID"
+artifact = "EXACT_NEW_APP_ARTIFACT_ID"
+
+[[pins]]
+name = "release/codec"
+expected = "EXACT_PREVIOUS_CODEC_ARTIFACT_ID"
+artifact = "EXACT_NEW_CODEC_ARTIFACT_ID"
+```
+
+Replace the placeholders with the complete artifact IDs. Omit
+`expected` to require an absent name, or omit `artifact` to remove
+the exactly matched name. One stale expectation or unverifiable new
+artifact rejects the entire set. The logical verification budget
+defaults to 512 MiB for all distinct new manifests together; bytes
+shared by several outputs are independently checked once. A pin
+change neither starts a deployment nor removes stored bytes or Run
+records. Use `--project` to select the enclosing Project Runtime.
+
 ## Remove a successful Run's private checkout, not its evidence
 
 On Linux with mount-identity support, `pipeline retire-capture`
@@ -124,8 +152,16 @@ task name, and artifact ID together. `pipeline artifact-lineage`
 follows retained local references back into native Runs, pins, or
 standalone deployments; `project artifact-lineage` covers the
 Project record. A lineage query reports recorded evidence, not a
-new Run or release. When comparing two releases, use the release's
-expected ID and inspect both source pins and output identities.
+new Run or release. Set `--limit` to bound a page of recorded Run
+links and pass the returned `next_runs_after` value to `--after-run`
+with the same artifact ID to continue. The cursor identifies one exact
+Run, task, and attempt, so several tasks from one Run can appear
+separately. A newer Run does not shift an existing continuation.
+Retention pins and deployment generations have separate limits;
+use `project rollout trace-artifact` for paged Project generations.
+
+When comparing two releases, use the release's expected ID and
+inspect both source pins and output identities.
 
 A release-specific backup can combine source and outputs and preserve
 their relationship. Use [local delivery](deployment.md) for

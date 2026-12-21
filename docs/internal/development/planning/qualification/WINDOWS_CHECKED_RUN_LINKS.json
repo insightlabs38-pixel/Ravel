@@ -1,0 +1,15 @@
+{
+  "source": "a1a6af166751f1e050f9ab782a4d2a7c14e5a5e8476f9ecd61d68cb60f64b682",
+  "native_windows": {
+    "platform": "Windows Server 2022 / native NTFS",
+    "job": "https://github.com/insightlabs38-pixel/Ravel/actions/runs/50822461106/job/156848288983",
+    "test": "native_windows_trusted_sources_keep_checked_links_without_broadening_declared_views",
+    "verified": "Mandatory relative file, directory, and nested file links were read from exact pinned sources, even after an owner link was removed and target bytes edited. Standalone native, serial Project, full isolated Project, and ordinary declared-only Project tasks produced the expected output bytes. The explicitly selected source link was refused by the declared-only lane and produced no output. Both independent component branches and the selected Project Snapshot were unchanged."
+  },
+  "other_exact_runs": {
+    "ordinary_ci": "https://github.com/insightlabs38-pixel/Ravel/actions/runs/50822461231",
+    "native_linux_restricted_static": "https://github.com/insightlabs38-pixel/Ravel/actions/runs/50822461126",
+    "oci": "https://github.com/insightlabs38-pixel/Ravel/actions/runs/50822461094"
+  },
+  "scope": "Trusted host only, with Windows permissions for physical link creation. This does not expand projected/cached input trust, Project release authority, or the supported writable checkout transition modes."
+}

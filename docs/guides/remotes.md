@@ -32,12 +32,41 @@ decide how to reconcile them before issuing a new push.
 Use `remote fetch --into NAME` to receive into a new inactive tracking
 branch without changing working files. `remote pull` is the separate
 guarded fast-forward worktree operation; inspect your working state
-first. `remote clone --no-checkout` creates a fresh independently
-verified history without trying to create all working entries. Add
-`--packed` when the receiving binary supports the corresponding packed
-storage format; `--reuse-pack` can copy an exact verified compatible
-pack rather than reconstructing it. These choices do not change the
-selected revision.
+first. An ordinary filesystem clone can reuse existing compact
+source packs when their complete, nonoverlapping contents cover the
+exact Blob set on the active routes and materially reduce storage.
+An unrelated pack elsewhere in the bank is not a reason to give up
+the savings. A required superset pack, loose shadow, or insufficient
+savings keeps the ordinary loose path. Use `--loose` when the
+destination must remain compatible with a reader without the packed
+layout.
+
+Use `remote clone --packed --no-checkout` for a fresh verified
+history without working files. `--packed --reuse-pack` explicitly
+requests exact pack reuse when possible instead of re-encoding it.
+All modes verify the receiving repository before it becomes visible.
+They retain the same revision and do not change the source storage.
+
+In a [matched Ravel history test](../internal/development/planning/research/exchange/ADAPTIVE_LOCAL_CLONE_EXACT_PACK.json),
+the automatic receiver used 57.4 MB of allocated pool storage instead
+of 206.9 MB, with identical working files. Small QOI and seeded
+high-entropy controls kept the same loose allocation. The QOI
+preflight added about 66 ms to the measured median.
+
+A [two-pack Ravel history holdout](../internal/development/planning/research/exchange/ADAPTIVE_LOCAL_CLONE_PACK_COVER.json)
+also left an unrelated QOI pack unmoved. The same 188.6 MB decoded
+transfer and exact working tree used 57.4 MB of allocated pool storage
+instead of 223.7 MB. Ordinary clone median was 6.38 s versus 10.63 s
+before this change, across three interleaved runs per route. The result
+does not imply that recompressing a new pack is always faster.
+
+Live native filesystem push and fetch also preserve an incoming Blob
+that the receiver already holds in a verified pack. Ravel still checks
+the source and the retained copy, charges the full logical transfer
+budget, and refuses a damaged record. In a
+[QOI workload carrying a real Ravel distribution archive](../internal/development/planning/research/exchange/LOCAL_RECEIVER_PACK_RETENTION_QOI.json),
+the receiving pool added 16 KB instead of 14.14 MB. An unrelated-pack
+control wrote the same bytes on both routes.
 
 For a Project, the corresponding operations are `remote project-push`,
 `remote project-clone`, and `remote project-fetch`. Use a recorded
@@ -45,6 +74,26 @@ Project ID plus the exact expected Snapshot on the receiving clone.
 The local remote's `main` name and the Project's local published
 `main` are separate. Fetch records an explicit tracking name and does
 not update the receiving Project's published Snapshot.
+
+For a checked working view instead of a native clone, use
+`remote project-export-workspace`. Both filesystem and S3 forms accept
+`--paths-from PATHS.txt` for a literal mounted-path manifest with one UTF-8
+path per line. Pass the expected Project and Snapshot, select an unused
+output directory, and use `--paths-byte-budget` only to change the
+admission allowance on the manifest itself:
+
+```sh
+ravel remote project-export-workspace "$PWD/exchange" --project PROJECT_ID \
+  --expect-snapshot SNAPSHOT --paths-from PATHS.txt --into "$PWD/view"
+```
+
+No refs or writable checkouts are created. The manifest receipt uses the
+same selection digest as a local Workspace export. In the
+[2,200-file filesystem and RustFS rehearsal](../internal/development/planning/research/exchange/REMOTE_WORKSPACE_PATH_MANIFEST_RUSTFS.json),
+both receivers produced the same paths and contents with the original
+owners offline. RustFS fetched 185,389 bytes of selected objects and
+about 2.44 MB of the paged catalog; it did not download the shared unselected
+large Blob.
 
 ## Configure an S3 endpoint and check its capabilities
 
@@ -84,6 +133,37 @@ operation-specific results, not a claim that all S3-compatible hosts
 have identical behavior, and not blanket AWS compatibility.
 The [evidence table](../reference/research.md) distinguishes these
 fixtures from the local filesystem measurements.
+
+## Name an offsite artifact recovery point
+
+An uploaded artifact pin backup has an immutable identity. You can
+also bind a channel name after the exact backup has been fully
+verified and uploaded. Create an unused channel by omitting the
+previous ID. To move an existing channel, assert the exact backup it
+currently names:
+
+```sh
+ravel remote s3 --endpoint "$ENDPOINT" --bucket "$BUCKET" --prefix "$PREFIX" \
+  pin-backup-push ./current-backup --expect NEW_BACKUP --channel releases/current \
+  --expect-channel KNOWN_PREVIOUS_BACKUP
+
+ravel remote s3 --endpoint "$ENDPOINT" --bucket "$BUCKET" --prefix "$PREFIX" \
+  pin-backup-channel releases/current
+```
+
+The conditional final write prevents two publishers from replacing the
+same observed channel. Prior backups remain independently recoverable
+by ID. Failed or competing updates can leave reusable immutable
+objects, but they cannot expose an incomplete channel destination.
+A channel lookup reads mutable metadata, not the backup payload and
+not a release approval. Use the independently expected exact backup
+identity when restoring, even if the friendly channel moves again.
+The [RustFS tests](../internal/development/planning/research/exchange/S3_ARTIFACT_CHANNEL_RUSTFS.json)
+exercised competing updates and process exit. An independently
+seeded [Garage mirror](../internal/development/planning/research/exchange/S3_ARTIFACT_CHANNEL_GARAGE_MIRROR.json)
+could read and recover the existing channel but correctly refused
+new channel publication. Existing immutable data does not make a
+provider safe for mutable writes.
 
 ## Pin the receiving scope
 

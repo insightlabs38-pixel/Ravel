@@ -4,7 +4,7 @@ A Project is a versioned composition of independently owned repositories.
 Use it when the combination of revisions matters, for example when a
 codec and an application must pass the same integration tests. Each
 repository keeps its own commits, branches, index, and storage binding.
-The Project thereupon has its own named refs over immutable Snapshots;
+The Project has its own named refs over immutable Snapshots;
 making a commit in a component does not publish a new Snapshot.
 
 | Record | What it identifies | What it does not do |
@@ -83,12 +83,45 @@ A Run ID from a source branch that merely had the same name is not enough.
 
 To compare two compositions, use `project snapshot compare` for pin,
 history, and effective content questions; use `project snapshot diff`
-for changed mounted files. `project snapshot history-page` returns an
-exact continuation that can be used even if the named ref later moves.
+for changed mounted files. Use names-only review when you need the
+changed paths but not text statistics or payload verification:
+
+```sh
+ravel project snapshot diff OLD_SNAPSHOT NEW_SNAPSHOT --name-only --path app/src
+```
+
+The optional path is literal and rooted at the Project mount layout, not
+at the process's working directory. You can repeat it for a small
+selection, or pass `--paths-from FILE` with one UTF-8 path per line
+(or `--paths-from -` to read standard input). The same manifest
+format works for standalone `ravel diff --name-only`.
+`--paths-byte-budget` defaults to one MiB of manifest text.
+Ravel verifies visited immutable metadata but does not open Blob bodies,
+validate omitted owners, or infer a rename from a pair of changed names.
+`project snapshot history-page` returns an exact continuation that can
+be used even if the named ref later moves.
 The scan budget limits how much ancestry is traversed on a page, while
 the row limit caps matching results. Pass an exact retained ID for a
 repeatable query. `project snapshot evidence` shows the locally recorded
 Runs, outputs, and releases related to the selected Snapshot.
+
+Use the same literal mounted-path manifest to find the Snapshots that
+changed any of those paths:
+
+```sh
+ravel project snapshot history-page main --paths-from review-paths.txt \
+  --scan 256 --limit 20
+```
+
+An exact directory path includes changes to the Tree below it. A file
+path compares the exact immutable entry, including its mode. Each page
+returns a canonical scope ID and, if there is more ancestry, the exact
+next Snapshot to use with the same manifest. A page can have no matches
+and still return a continuation. The query does not read file bodies or
+open owners outside the selected mounts. The
+[Ravel and QOI example](../internal/development/planning/research/project/WIDE_PROJECT_HISTORY_MANIFEST_RAVEL_QOI.json)
+followed exact continuation IDs across 2,200 selected paths and skipped
+a Snapshot that changed only an omitted path.
 
 Fetched tracking refs live separately from published refs. An explicit
 fetch does not repin active workspaces or authorize a local ref update.
@@ -98,7 +131,22 @@ the expected published Snapshot and expected incoming Snapshot. It can
 retain independent local changes, but reports overlapping component
 changes rather than treating the newest transfer as authoritative.
 `prepare-revert` can propose a new descendant with an ancestor's pins,
-without deleting the intervening audit history.
+without deleting the intervening audit history. To revert only an
+application while retaining a newer library and the current layout:
+
+```sh
+ravel project snapshot prepare-revert OLD_SNAPSHOT --expect CURRENT_SNAPSHOT \
+  --component app
+```
+
+Select each component by name or ID in the current manifest. Add
+`--include-dependencies` only when you intend to restore its dependency
+pins too. Ravel checks that each selected component still belongs to the
+same repository. It preserves omitted pins and never moves an owner's
+branch or edits its working files. A protected Project still requires
+a fresh successful Run for the exact proposed Snapshot before it can
+publish. Without a component selection, preparation restores all pins
+and still requires the same composition.
 
 ## Choose a workspace mode
 
@@ -116,6 +164,26 @@ The result is a fresh filesystem composition at the manifest's mount
 paths, not independently initialized repositories. Editing these files
 does not create Project changes. For portable edit exchange without
 writable checkouts, use the [exact patch and slice workflows](history.md).
+
+Use `--select` for a short list of mounted paths. To export thousands
+of independently chosen files without putting them on the command line,
+pass a UTF-8 file with one literal mounted path per line:
+
+```sh
+printf 'apps/app/README.md\ndeps/codec/qoi.h\n' > selected.txt
+ravel --at review project workspace materialize inspection \
+  --paths-from "$PWD/selected.txt" --into "$PWD/selected"
+```
+
+Ravel accepts LF and CRLF and rejects duplicate or missing paths. The
+list's byte allowance defaults to 1 MiB and can be raised with
+`--paths-byte-budget`. The receipt binds the frozen Snapshot, file count,
+and canonical selection digest without echoing every path. This is an
+exact export, not a writable sparse checkout. Omitted owners can stay
+offline; each selected file still has to pass ordinary path and object
+validation before the output directory is published. The
+[3,072-file Ravel and QOI holdout](../internal/development/planning/research/project/WORKSPACE_BULK_PATH_MANIFEST_RAVEL_QOI.json)
+checks the result independently and covers an unavailable third owner.
 
 A writable workspace instead provisions independent component repositories
 from the Snapshot. Each checkout is named separately under the selected
@@ -144,7 +212,26 @@ checks independent file bytes. See [Changes and Change Sets](changes.md)
 for preserving draft authorship or rehearsing several coordinated
 proposals together.
 
+Use `project workspace status NAME` to compare an available checkout
+head with its frozen Snapshot pin. The report distinguishes an exact
+match, a head ahead of the pin, a head behind it, and histories with
+neither tip in the other's ancestry. It does not infer the direction
+for an unprovisioned component or an unreadable history. Dirty path
+status remains separate from the direction of committed history.
+
 ### Carry committed workspace edits onto a newer Project Snapshot
+
+To see the exact pins before creating an intent, add `--plan` to the
+same proposal command. The plan distinguishes local heads to carry,
+upstream-only changes, already-published heads, competing heads, and
+components deliberately excluded from your selection. It reports
+committed checkout identities, not dirty or staged changes. It does
+not copy local Commits to their owners, verify every source body, or
+grant publication authority. Add `--paths` to list exact mounted paths
+changed by each inspected checkout relative to that checkout's pinned
+base. Paths come from committed Tree metadata, not working files, and
+the list does not verify file contents. Run ordinary proposal
+preparation and its policy checks after reviewing the plan.
 
 If a coworker already published an independent component change,
 the ordinary workspace proposal refuses a stale base. After reviewing
@@ -161,10 +248,48 @@ workspace's pin under the same Project manifest. The intent carries
 committed local edits from the selected writable checkouts and
 preserves independent changes already included in the newer Project
 tip. If both sources changed the same owner's pin to different commits,
-the command refuses before preparing anything and reports both inputs.
-Reconcile that component's histories explicitly rather than using this
-command to choose a winner. Owners omitted from the workspace are
-retained at the target Snapshot's pins.
+the ordinary command refuses before preparing anything and reports
+both inputs. Owners omitted from the workspace are retained at the
+target Snapshot's pins.
+
+When a writable workspace contains several unrelated edits, repeat
+`--component NAME_OR_UUID` to carry only the commits you intend to
+propose. The other components keep their exact pins from the target
+Snapshot, even if their working checkouts have different commits or
+are temporarily offline. Their registered Project owners must remain
+available to verify and retain those pins.
+
+```sh
+ravel --at review project workspace propose edit-app --ref main \
+  --expect NEW_SNAPSHOT --reconcile-from ORIGINAL_WORKSPACE_SNAPSHOT \
+  --component app
+```
+
+Dependencies are not pulled into this selection automatically. Add
+`--include-dependencies` when their committed checkout heads are
+part of the change. The proposal then includes the declared dependency
+closure, requires its writable checkouts, and still refuses conflicting
+selected edits by default. Omitting a conflicting component is an
+explicit scope choice that retains the published version.
+
+If you want to merge two diverged histories for the same selected
+owner, use `--merge-components` with the older Workspace Snapshot and
+your merge author identity:
+
+```sh
+ravel --at review project workspace propose edit-app --ref main \
+  --expect NEW_SNAPSHOT --reconcile-from ORIGINAL_WORKSPACE_SNAPSHOT \
+  --component app --merge-components \
+  --author-name "Reviewer" --author-email "reviewer@example.test"
+```
+
+Ravel verifies the exact native histories and uses their actual merge
+bases. A new merge Commit has the published tip as its first parent
+and the Workspace tip as its second. Neither repository branch is
+moved. If the selected heads cannot merge cleanly, Ravel reports the
+component and first conflicting path, and creates no Snapshot intent.
+A failed preparation can leave verified, unreferenced objects in an
+owner pool; it leaves both worktrees and published refs untouched.
 
 The result is still only an exact proposal. It records source workspace
 and old Snapshot provenance, does not advance either checkout or the

@@ -29,8 +29,16 @@ the filesystem happens to contain.
 `change hunks` lists exact selectable text hunks from a frozen revision.
 `change split` can derive new Changes from selected paths or supported
 hunks, and `change combine` can join frozen Changes at the same exact
-base when they reconcile. `change restack` derives a Change on a
-descendant base instead of quietly modifying the existing one.
+base when they reconcile. With `--merge-content`, an edit to a
+uniquely identified moved file follows that file. A new ordinary file can
+also follow a whole-directory move if every original leaf moved exactly
+and kept its relative path. An occupied target is a conflict, not an
+instruction to replace a file. This is narrower than similarity-based
+rename detection and applies to the detached combination, not replaying
+recorded workspace operations.
+
+`change restack` derives a Change on a descendant base instead of
+quietly modifying the existing one.
 `change source` reports checked derivation evidence. None of these
 operations is a general promise that programs with equivalent-looking
 edits behave the same.

@@ -28,6 +28,7 @@ Commands:
   artifact-lineage            Follow an exact artifact back to native Runs, pins and standalone deployments
   artifact-census             Observe the local runtime artifact store without reclaiming anything
   artifact-pin                Pin an exact verified artifact independently of its Run or deployment
+  artifact-pin-set            Atomically create, retarget, or remove independently retained outputs
   artifact-pins               Observe a page of explicit artifact retention pins
   artifact-unpin              Remove only the named, exactly matched retention pin. Keep all bytes
   backup-artifact-pins        Independently back up an explicit set of Runtime artifact pins
@@ -441,11 +442,12 @@ Arguments:
   <ID>  
 
 Options:
-      --at <AT>        Directory from which to resolve repository and project context
-      --limit <LIMIT>  [default: 20]
-      --history        Also consider inactive retained deployment generations
-      --json           Emit versioned JSON instead of human-readable output
-  -h, --help           Print help
+      --at <AT>                Directory from which to resolve repository and project context
+      --limit <LIMIT>          [default: 20]
+      --after-run <AFTER_RUN>  Continue after the exact artifact Run link returned on the previous page
+      --json                   Emit versioned JSON instead of human-readable output
+      --history                Also consider inactive retained deployment generations
+  -h, --help                   Print help
 ```
 
 
@@ -484,6 +486,30 @@ Options:
           
       --artifact-budget <ARTIFACT_BUDGET>
           Maximum logical bytes to verify. Defaults to 512 MiB
+      --json
+          Emit versioned JSON instead of human-readable output
+  -h, --help
+          Print help
+```
+
+
+## `ravel pipeline artifact-pin-set`
+
+```text
+Atomically create, retarget, or remove independently retained outputs
+
+Usage: ravel pipeline artifact-pin-set [OPTIONS] <PLAN>
+
+Arguments:
+  <PLAN>  TOML plan with exact expected and new artifact identities
+
+Options:
+      --at <AT>
+          Directory from which to resolve repository and project context
+      --project
+          
+      --artifact-budget <ARTIFACT_BUDGET>
+          Maximum aggregate logical payload bytes to verify. Defaults to 512 MiB
       --json
           Emit versioned JSON instead of human-readable output
   -h, --help

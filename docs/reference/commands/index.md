@@ -18,7 +18,7 @@ Commands:
   init              Initialize a native repository in an existing directory
   pool              Create or inspect a machine-local shared object pool
   pack              Build, inspect and reorganize verified Blob pack representations
-  add               Stage explicit root-relative files, or scan named directories
+  add               Stage exact files or recursively scan selected paths
   rm                Stage removal of clean tracked files; --cached keeps working files
   unstage           Clear selected staged additions and removals without modifying files
   commit            Commit explicitly staged files to the active branch
@@ -32,7 +32,7 @@ Commands:
   tag               List, inspect or create immutable tags. Use tag:NAME to select a revision
   show              Inspect a verified commit or tag and optionally summarize its changes
   switch            Switch branches or recover an interrupted worktree transition
-  restore           Recreate a missing tracked file without overwriting any working entry
+  restore           Recreate a missing ordinary file or checked committed link without overwriting
   blame             Attribute exact committed lines along this path's first-parent history
   log               Show first-parent history, or walk all parents of a selected revision
   link-record       Commit an exact portable symbolic link on an inactive branch

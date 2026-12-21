@@ -1,0 +1,29 @@
+{
+  "source": "c9366df0333274f8c00ec75879ea70ec8bf5765c79f942fcf6aa4b9453167d94",
+  "scope": "Ordinary files that differ only in ASCII case at the same parent. Nonordinary entries, directory spelling changes, unexpected aliases, read-only files, and cross-volume operations are not admitted.",
+  "native_windows": {
+    "platform": "Windows Server 2022 / NTFS",
+    "job": "https://github.com/insightlabs38-pixel/Ravel/actions/runs/50817743789/job/156832040551",
+    "tests": [
+      "checkout::windows_tests::windows_case_leaf_switch_binds_the_two_physical_names_and_recovers",
+      "checkout::windows_tests::windows_case_leaf_resume_does_not_replace_an_unknown_alias"
+    ],
+    "process_restarts": 12,
+    "process_cut_names": [
+      "stage-durable",
+      "applying",
+      "case-leaf-backup",
+      "case-leaf-install",
+      "before-commit",
+      "after-commit"
+    ],
+    "verified": "Both directions preserved exact names, bytes, refs, adjacent untracked data and the complete source. A separate cut after backup refused an intervening unplanned third spelling; removing that intervening entry allowed exact recovery."
+  },
+  "non_native_controls": "11 focused native Linux checkout/merge/operation controls, all-feature and core strict lints, 1 MiB CLI smoke, and MinGW all-targets compile passed. These controls are distinct from the native Windows evidence.",
+  "native_windows_append_only_reversal": {
+    "source": "195c558e71cd95abf72130b6455b345e42a4c9c566a4ca498835496255a349ed",
+    "job": "https://github.com/insightlabs38-pixel/Ravel/actions/runs/50821446177/job/156844764596",
+    "test": "checkout::windows_tests::windows_case_leaf_reversal_preserves_exact_operation_ancestry_and_spelling",
+    "verified": "Native fast-forward, exact physical spellings after Undo and Redo, cuts after Undo backup and Redo install, clean refusal after a dirty local edit, unchanged independent branch tip, checked operation links and append-only parent ancestry."
+  }
+}

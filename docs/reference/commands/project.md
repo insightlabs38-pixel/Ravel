@@ -31,6 +31,7 @@ Commands:
   check-bundle               Check every object and exact Snapshot pin without creating recovery repositories
   recover-bundle-paths       Recover exact mounted files without restoring an entire Project bundle
   inspect-release-archive    Read an offline release manifest and estimate required budgets without opening its payloads
+  compare-release-archives   Compare independently pinned offline release manifests without reading source or outputs
   restore-release-source     Recover pinned native source without requiring or verifying archived outputs
   verify-release-archive     Verify a static release archive offline and optionally restore only its native source
   export-release-outputs     Restore exact selected output files from a release content bank, without a Runtime
@@ -65,6 +66,6 @@ Options:
 ```
 
 - [Part 1: `ravel project delivery` onward](project-1.md)
-- [Part 2: `ravel project change-set review-delta` onward](project-2.md)
-- [Part 3: `ravel project export-release-outputs` onward](project-3.md)
-- [Part 4: `ravel project verify-bundle-refs` onward](project-4.md)
+- [Part 2: `ravel project change-set read-review` onward](project-2.md)
+- [Part 3: `ravel project compare-release-archives` onward](project-3.md)
+- [Part 4: `ravel project unframe-bundle` onward](project-4.md)

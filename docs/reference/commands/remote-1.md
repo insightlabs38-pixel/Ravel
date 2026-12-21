@@ -13,6 +13,7 @@ Commands:
   probe-conditional-writes  Use a disposable object to diagnose conditional write compatibility; publish nothing
   init                      Exercise both conditional write guards, then initialize a new prefix
   pin-backup-push           Publish an exact portable artifact backup without moving any remote ref
+  pin-backup-channel        Observe an offsite channel's exact backup ID without downloading it
   pin-backup-fetch          Recover an exact portable artifact backup into a new directory
   pin-backup-project        Recover exact selected files without downloading a complete artifact backup
   pin-backup-import         Restore one offsite artifact into a local Runtime pin without importing a Run
@@ -24,6 +25,7 @@ Commands:
   project-archive-push      Publish exactly one immutable Project archive without writing a remote ref
   release-push              Publish an immutable verified static release archive
   release-inspect           Inspect an exact remote release descriptor without fetching source or output parts
+  release-compare           Compare two pinned release descriptors without downloading any body parts
   release-fetch             Recover a verified static release archive into a new directory
   release-fetch-source      Restore only the native Project source of an exact release, without fetching outputs
   release-fetch-outputs     Recover exact selected release outputs without downloading their source capsule
@@ -107,16 +109,38 @@ Options:
           Directory from which to resolve repository and project context
       --expect <EXPECT>
           
-      --artifact-budget <ARTIFACT_BUDGET>
-          Logical distinct payload bytes admitted by the checked archive
+      --channel <CHANNEL>
+          Optional recovery channel to advance only after full verified upload
       --json
           Emit versioned JSON instead of human-readable output
-      --transfer-byte-budget <TRANSFER_BYTE_BUDGET>
-          Encoded pack plus manifest bytes admitted for transfer (default: 2 GiB)
+      --expect-channel <EXPECT_CHANNEL>
+          Prior exact backup ID. Omit this when creating a new channel
+      --artifact-budget <ARTIFACT_BUDGET>
+          Logical distinct payload bytes admitted by the checked archive
       --resume-read-only
           Reuse an existing exact --resume-dir without writing to it
+      --transfer-byte-budget <TRANSFER_BYTE_BUDGET>
+          Encoded pack plus manifest bytes admitted for transfer (default: 2 GiB)
   -h, --help
           Print help
+```
+
+
+## `ravel remote s3 pin-backup-channel`
+
+```text
+Observe an offsite channel's exact backup ID without downloading it
+
+Usage: ravel remote s3 --endpoint <ENDPOINT> --bucket <BUCKET> --prefix <PREFIX> pin-backup-channel [OPTIONS] <NAME>
+
+Arguments:
+  <NAME>  
+
+Options:
+      --at <AT>           Directory from which to resolve repository and project context
+      --json              Emit versioned JSON instead of human-readable output
+      --resume-read-only  Reuse an existing exact --resume-dir without writing to it
+  -h, --help              Print help
 ```
 
 
@@ -476,6 +500,26 @@ Options:
 ```
 
 
+## `ravel remote s3 release-compare`
+
+```text
+Compare two pinned release descriptors without downloading any body parts
+
+Usage: ravel remote s3 --endpoint <ENDPOINT> --bucket <BUCKET> --prefix <PREFIX> release-compare [OPTIONS] <BEFORE> <AFTER>
+
+Arguments:
+  <BEFORE>  
+  <AFTER>   
+
+Options:
+      --at <AT>            Directory from which to resolve repository and project context
+      --service <SERVICE>  Also compare exact output paths, modes, and Blob identities for this service
+      --json               Emit versioned JSON instead of human-readable output
+      --resume-read-only   Reuse an existing exact --resume-dir without writing to it
+  -h, --help               Print help
+```
+
+
 ## `ravel remote s3 release-fetch`
 
 ```text
@@ -534,7 +578,9 @@ Options:
       --json
           Emit versioned JSON instead of human-readable output
       --packed-source
-          Restore native source using independent packed repositories
+          Verify native source using independent packed repositories
+      --capsule
+          Save the original manifest and sealed source for offline comparison instead of a Project
       --resume-dir <RESUME_DIR>
           
       --resume-byte-budget <RESUME_BYTE_BUDGET>
@@ -666,48 +712,5 @@ Options:
       --resume-read-only           Reuse an existing exact --resume-dir without writing to it
       --compact-catalog            Write bounded compressed catalog pages. Implies a paged bank
   -h, --help                       Print help
-```
-
-
-## `ravel remote s3 project-clone`
-
-```text
-Restore a verified Project archive from a remote ref into a new directory
-
-Usage: ravel remote s3 --endpoint <ENDPOINT> --bucket <BUCKET> --prefix <PREFIX> project-clone [OPTIONS] --project <PROJECT> --into <INTO>
-
-Options:
-      --at <AT>
-          Directory from which to resolve repository and project context
-      --project <PROJECT>
-          
-      --branch <BRANCH>
-          [default: main]
-      --json
-          Emit versioned JSON instead of human-readable output
-      --expect-snapshot <EXPECT_SNAPSHOT>
-          Refuse before opening the archive or resume stage if the source moved
-      --into <INTO>
-          
-      --reference <REFERENCE>
-          [default: main]
-      --resume-read-only
-          Reuse an existing exact --resume-dir without writing to it
-      --resume-dir <RESUME_DIR>
-          Save and reuse checked parts in this private, exact-pinned Unix directory
-      --resume-byte-budget <RESUME_BYTE_BUDGET>
-          Limit verified part cache storage; defaults to 512 MiB
-      --byte-budget <BYTE_BUDGET>
-          Explicitly admit this many decoded Project object bytes
-      --bank <BANK>
-          Recover from this exact immutable bank without reading a remote ref
-      --packed
-          Stream verified history into independent packed repository pools
-      --pack-target-bytes <PACK_TARGET_BYTES>
-          Soft per-pack stored-data target. One wider Blob may occupy a pack by itself
-      --progress
-          Write structured transfer phases to stderr, leaving stdout for the receipt
-  -h, --help
-          Print help
 ```
 

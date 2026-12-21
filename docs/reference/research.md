@@ -19,6 +19,14 @@ density improvement.
 [Rustdoc measurements](../internal/development/planning/research/exchange/S3_WIDE_RUSTDOC_ARTIFACT.md) ·
 [Selected S3 receipt](../internal/development/planning/research/exchange/S3_PIN_BACKUP_PROJECTION_RAVEL.json).
 
+An [exact checkout comparison](../internal/development/planning/research/vcs/CHECKOUT_PROJECTION.md)
+verified both complete immutable Tree inventories while retaining only
+changed file rows. On a pinned Ravel checkout, the single-file switch
+median was 126.7 ms before and 51.6 ms after in matched native Linux debug
+runs. The 96-file case was 367.0 ms before and 339.0 ms after. The smaller
+ripgrep control also improved. These are measurements of the full
+checked switch, not a claim about release-build speed on every filesystem.
+
 Negative results also matter. Retained depth-one deltas reduced stored
 source history but increased verified read cost and lost on mixed pin
 lifetimes; they were not enabled by default.
@@ -36,7 +44,7 @@ reconstructed the complete native archive byte-for-byte and passed the
 native full checker. The CLI does not accept the original research wire format. The saved results count bytes, not duration, peak RAM or
 unverified regions outside the selected paths.
 
-The [native indexed formatter](../guides/recovery.md#use-the-ordinary-backup-for-selective-recovery)
+The [native family formatter](../guides/recovery.md#use-the-ordinary-backup-for-selective-recovery)
 uses its own checked wire format rather than the prototype's. The
 [native run](../internal/development/planning/research/exchange/PROJECT_ARCHIVE_NATIVE_FAMILIES_RIPGREP_ZLIB_NG.json)
 stored 15.40 MB compared with 37.49 MB for the ordinary compact archive.
@@ -47,18 +55,6 @@ were unavailable. Both staged conversions survived an observed interruption and 
 The whole-archive checker and one-byte-short
 selection control passed. This is a source-heavy case, not a general
 compression ratio.
-
-The [ordinary backup trial](../internal/development/planning/research/exchange/PROJECT_ARCHIVE_AUTOMATIC_SOURCE.json)
-chose the indexed representation without a separate conversion command.
-Its full native restore and narrow recovery used the ordinary reader.
-A [negative control](../internal/development/planning/research/exchange/PROJECT_ARCHIVE_AUTOMATIC_CONTROL.json)
-combined QOI with a compressed executable package and seeded entropy:
-the standard compact archive was smaller, so the same policy kept it.
-The source-heavy comparison also took 13.66–13.78 seconds to create
-automatically versus 8.77–9.84 seconds for explicit compact in two
-opposite-order local trials. This profile trades some backup creation
-time for retained space and cheaper selections. Explicit raw and
-compact backups remain available.
 
 The [mixed native trial](../internal/development/planning/research/exchange/PROJECT_ARCHIVE_NATIVE_FAMILIES_MIXED.json)
 included two actual Ravel executable revisions. The same backup stored
@@ -72,6 +68,27 @@ reproducers and controls where they exist. Re-run the harness on the exact
 source, provider, and workload you intend to compare. Loopback transfer
 is not a WAN estimate; dedicated stress inputs are not ordinary user
 latency.
+
+Ravel's family format and the upstream
+[Zstandard seekable format](https://github.com/facebook/zstd/blob/dev/contrib/seekable_format/zstd_seekable_compression_format.md)
+both use independent compressed frames and a seekable directory. The
+Ravel directory maps typed Project owners and object records, rather
+than just offsets in a continuous byte stream; the formats are not
+interchangeable. Family reassembly must still satisfy the canonical
+Project archive verifier before its contents become ordinary native
+repository state.
+
+For sealed release sources, the
+[adaptive-format trial](../internal/development/planning/research/exchange/ADAPTIVE_SEALED_RELEASE_SOURCE.json)
+reduced the encoded source from 11.59 MB to 4.51 MB on a repetitive
+historical input and from 30.32 MB to 23.30 MB on a mixed executable and
+source workload. Both used the same pinned Ravel and QOI histories.
+A seeded high-entropy control kept the compatible compact encoding and
+the same exact archive identity. In the mixed case, RustFS served three
+verified source parts; a retry reused all three, and an offline rebuild
+reproduced the exact output. The two-file selective check read about
+898 KB encoded and verified 21,605 payload bytes. These figures measure
+archive size and admitted read work, not general performance.
 
 ## Exact change tracing across histories
 
@@ -92,6 +109,34 @@ changes on `develop` and `next-stable`, distinguished the original on
 Independent Git ancestry and zero-context patch IDs corroborated both
 copies. This observed single debug run computed 77 full patch identities
 after exact path checks; it is not a portability or latency guarantee.
+
+## Declared inputs in an offline rebuild
+
+A [two-owner QOI rebuild](../internal/development/planning/research/deployment/PROJECTED_OFFLINE_RELEASE_REBUILD_QOI.json)
+verified its full archived source before starting a new isolated Run.
+The selected codec tasks needed 21,379 bytes from three mounted files.
+They reproduced the same artifact without copying an unrelated
+138,479,344-byte file into the Run's capture. The original repositories
+were offline. A full rebuild correctly reported a missing tool needed
+by a different service. The result demonstrates narrower execution
+capture, not a partial archive-verification shortcut or a speed claim.
+
+A [source-only RustFS recovery trial](../internal/development/planning/research/exchange/SEALED_RELEASE_SOURCE_RUSTFS.json)
+preserved 10,525 native source objects, including a historical 72 MiB
+file, in an 11,590,572-byte sealed source transfer. The full release
+fetch refused after an original output was removed. The source-only
+transfer recovered both verified parts; a second transfer reused both
+and downloaded no payload. A fresh offline Run reproduced the expected
+artifact exactly without recovering the missing original output. This
+does not establish that the original output was available or that
+either Run could authorize publication.
+
+The [focused Project trial](../internal/development/planning/research/ci/FOCUSED_OFFLINE_PROJECT_RAVEL_QOI_ZLIB.json)
+built the same QOI artifact from an exact Ravel, QOI, and zlib-ng
+Snapshot. It captured 19,011 bytes from two declared paths while the
+unaffected zlib-ng owner was offline. An ordinary full Run refused
+that unavailable composition. This is a narrower development Run,
+not evidence that the omitted repository or a full release verified.
 
 ## How to reproduce a comparison
 

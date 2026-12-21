@@ -1,0 +1,54 @@
+{
+  "candidate_binary_sha256": "c4e5e251fd947f78fa055329d60734fb3470d84efa3a8e109c54817cc1267ba5",
+  "candidate_exact_source": "ef1dfa6ce351173780917efe258a60688aebd3b644e3ade4c4becf0babb231a9",
+  "proof": {
+    "newer_compatibility_archive_old_reader": {
+      "archive_bytes": 19967121,
+      "archive_sha256": "aa0f8819894b3801cec2ce6524f5b8567436aa8236db258735adbe91d09d8722",
+      "exact_snapshot_and_selected_contents": true
+    },
+    "older_archive_new_reader": {
+      "archive_bytes": 175430523,
+      "archive_sha256": "2002d7d7a4ca30944a202aab9e6deae7729cb7b39b8d7b82078e1ce3e9de151e",
+      "exact_snapshot_and_selected_contents": true
+    }
+  },
+  "public_fallback_asset_sha256": "a1719031b44e067e0153576260e5e641796e6c9fa00de8d907d0caaaa636740f",
+  "qoi_git": "ffb2d2cb74a1de60819b21b939f7209aa53e91c1",
+  "ravel_git": "4f3229a684bb37d8e3199dda6edb552123de33da720477d13dad545b56852e1c",
+  "scope": "Pinned real Ravel and QOI histories on Linux. Anonymous checked public v0.1.0 package plus native source v0.2.0 debug comparison binary. Both original owners and their Project were offline. Does not claim all older readers can read the new automatic family-framed encoding.",
+  "selected_file_sha256": {
+    "app/README.md": "332c4714d12caf121e9fe76bb61b67e3b49a85ab464886b277695ac5d46a79f6",
+    "codec/qoi.h": "7de6fca1a285b1c20d38f2723dec8b774eb9f144edb9710800a95feeea09375a"
+  },
+  "snapshot": "9a304ad4f657a2d204fa575f5948469b61622cebf51b3375789091879af75da8",
+  "source_project_and_component_owners_offline": true,
+  "v0.1.0": {
+    "arch": "x86_64",
+    "features": [
+      "backend",
+      "s3",
+      "signing",
+      "linux-static-policy"
+    ],
+    "os": "linux",
+    "revision": "cf919224d683d58fd58673ac713cababc886e4d04d331a415bad2200b4d423e3",
+    "schema": 1,
+    "sqlite": "3.51.3",
+    "version": "0.1.0"
+  },
+  "v0.2.0": {
+    "arch": "x86_64",
+    "features": [
+      "backend",
+      "s3",
+      "signing",
+      "linux-static-policy"
+    ],
+    "os": "linux",
+    "revision": null,
+    "schema": 1,
+    "sqlite": "3.51.3",
+    "version": "0.2.0"
+  }
+}

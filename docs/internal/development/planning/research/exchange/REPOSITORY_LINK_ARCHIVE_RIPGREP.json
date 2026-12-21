@@ -1,32 +1,37 @@
 {
-    "archive_bytes": 11001000,
-    "archive_objects": 14262,
-    "checked_referent_files": [
-        "pkg/brew/ripgrep-bin.rb"
-    ],
-    "link_path": "HomebrewFormula",
-    "link_target": "pkg/brew",
-    "named_refs": [
-        {
-            "id": "22e5c2c3dd205c22e9864e0b831193c3b687ffb75ead55239cacc4a21887834d",
-            "kind": "branch",
-            "name": "main"
-        }
-    ],
-    "ordinary_checkout_refused_without_publication": true,
-    "original_native_owner_and_disposable_git_donor_offline": true,
-    "restore_profiles": {
-        "loose": {
-            "clean_typed_checkout": true,
-            "commit_count": 2381,
-            "exact_git_tip_and_strict_fsck": true
-        },
-        "packed": {
-            "clean_typed_checkout": true,
-            "commit_count": 2381,
-            "exact_git_tip_and_strict_fsck": true
-        }
+  "archive_bytes": 11001000,
+  "archive_objects": 14262,
+  "checked_referent_files": [
+    "pkg/brew/ripgrep-bin.rb"
+  ],
+  "link_path": "HomebrewFormula",
+  "link_target": "pkg/brew",
+  "named_refs": [
+    {
+      "id": "22e5c2c3dd205c22e9864e0b831193c3b687ffb75ead55239cacc4a21887834d",
+      "kind": "branch",
+      "name": "main"
+    }
+  ],
+  "ordinary_checkout_refused_without_publication": true,
+  "original_native_owner_and_disposable_git_donor_offline": true,
+  "restore_profiles": {
+    "loose": {
+      "clean_typed_checkout": true,
+      "commit_count": 2381,
+      "exact_git_tip_and_strict_fsck": true
     },
-    "source_git_tip": "3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f",
-    "source_native_commit": "22e5c2c3dd205c22e9864e0b831193c3b687ffb75ead55239cacc4a21887834d"
+    "packed": {
+      "clean_typed_checkout": true,
+      "commit_count": 2381,
+      "exact_git_tip_and_strict_fsck": true
+    }
+  },
+  "source_git_tip": "3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f",
+  "source_native_commit": "22e5c2c3dd205c22e9864e0b831193c3b687ffb75ead55239cacc4a21887834d",
+  "native_windows_independent_archive_fixture": {
+    "source": "094a5876a06eec36ec556a132671a4e3b9eca297914b693bcff73cc8343f6fbc",
+    "job": "https://github.com/insightlabs38-pixel/Ravel/actions/runs/50819029448/job/156836424318",
+    "scope": "Windows Server 2022 with mandatory native symlink creation. Packed cold restore retained the verified file and directory links, matching repository identity and exact active Commit. The original native checkout and disposable Git donor were offline. Ordinary checkout refused and left no directory."
+  }
 }

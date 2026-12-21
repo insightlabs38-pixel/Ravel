@@ -16,6 +16,7 @@ Commands:
   project-slice          Send exact editable paths from several independently pinned Project components
   capture-project-slice  Capture a Project's changed slices offline as independent native patches
   check-project-set      Verify every pinned component patch against an exact recipient Project Snapshot
+  prepare-project-set    Prepare one exact Project Snapshot from a portable patch set; do not move owner refs
   stage                  Verify and stage a patch against the exact active tip; leave files untouched
   help                   Print this message or the help of the given subcommand(s)
 
@@ -62,16 +63,29 @@ Options:
 ```text
 Create an unregistered, editable copy of selected paths from one exact revision
 
-Usage: ravel patch slice [OPTIONS] --from <FROM> --path <PATH> --into <INTO>
+Usage: ravel patch slice [OPTIONS] --from <FROM> --into <INTO>
 
 Options:
-      --at <AT>      Directory from which to resolve repository and project context
-      --from <FROM>  
-      --json         Emit versioned JSON instead of human-readable output
-      --path <PATH>  
-      --into <INTO>  
-      --portable     Include exact base metadata for capture without the original repository. Ancestor trees can reveal names outside the selection, but not their content
-  -h, --help         Print help
+      --at <AT>
+          Directory from which to resolve repository and project context
+      --from <FROM>
+          
+      --json
+          Emit versioned JSON instead of human-readable output
+      --path <PATH>
+          
+      --paths-from <PATHS_FROM>
+          Read literal repository paths, one per line; "-" reads stdin
+      --allow-missing
+          Treat an absent selected path as one reserved new file under an existing directory
+      --paths-byte-budget <PATHS_BYTE_BUDGET>
+          Maximum manifest bytes (default one MiB)
+      --into <INTO>
+          
+      --portable
+          Include exact base metadata for capture without the original repository. Ancestor trees can reveal names outside the selection, but not their content
+  -h, --help
+          Print help
 ```
 
 
@@ -103,15 +117,27 @@ Options:
 ```text
 Send exact editable paths from several independently pinned Project components
 
-Usage: ravel patch project-slice [OPTIONS] --snapshot <SNAPSHOT> --scope <SCOPE> --into <INTO>
+Usage: ravel patch project-slice [OPTIONS] --snapshot <SNAPSHOT> --into <INTO>
 
 Options:
-      --at <AT>              Directory from which to resolve repository and project context
-      --snapshot <SNAPSHOT>  
-      --json                 Emit versioned JSON instead of human-readable output
-      --scope <SCOPE>        Exact component name and relative path; repeat for more paths or components
-      --into <INTO>          
-  -h, --help                 Print help
+      --at <AT>
+          Directory from which to resolve repository and project context
+      --snapshot <SNAPSHOT>
+          
+      --json
+          Emit versioned JSON instead of human-readable output
+      --scope <SCOPE>
+          Exact component name and relative path; repeat for more paths or components
+      --paths-from <PATHS_FROM>
+          Read literal Project-mounted paths, one per line; "-" reads stdin
+      --allow-missing
+          Treat an absent selected path as one reserved new file under an existing directory
+      --paths-byte-budget <PATHS_BYTE_BUDGET>
+          Maximum manifest bytes (default one MiB)
+      --into <INTO>
+          
+  -h, --help
+          Print help
 ```
 
 
@@ -153,6 +179,42 @@ Options:
       --json                     Emit versioned JSON instead of human-readable output
       --snapshot <SNAPSHOT>      
   -h, --help                     Print help
+```
+
+
+## `ravel patch prepare-project-set`
+
+```text
+Prepare one exact Project Snapshot from a portable patch set; do not move owner refs
+
+Usage: ravel patch prepare-project-set [OPTIONS] --expect-set <EXPECT_SET> --expect <EXPECT> --message <MESSAGE> <DIRECTORY>
+
+Arguments:
+  <DIRECTORY>  
+
+Options:
+      --at <AT>
+          Directory from which to resolve repository and project context
+      --expect-set <EXPECT_SET>
+          
+      --expect <EXPECT>
+          
+      --json
+          Emit versioned JSON instead of human-readable output
+      --ref <REFERENCE>
+          [default: main]
+  -m, --message <MESSAGE>
+          
+      --author-name <AUTHOR_NAME>
+          
+      --author-email <AUTHOR_EMAIL>
+          
+      --payload-byte-budget <PAYLOAD_BYTE_BUDGET>
+          Total decoded replacement bytes across all component patches; defaults to 2 GiB
+      --retarget
+          Carry checked edits to a proven descendant with matching exact preimages
+  -h, --help
+          Print help
 ```
 
 

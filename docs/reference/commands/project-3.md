@@ -2,6 +2,93 @@
 
 [All `project` reference sections](project.md)
 
+## `ravel project compare-release-archives`
+
+```text
+Compare independently pinned offline release manifests without reading source or outputs
+
+Usage: ravel project compare-release-archives [OPTIONS] --expect-before <EXPECT_BEFORE> --expect-after <EXPECT_AFTER> <BEFORE> <AFTER>
+
+Arguments:
+  <BEFORE>  
+  <AFTER>   
+
+Options:
+      --at <AT>                        Directory from which to resolve repository and project context
+      --expect-before <EXPECT_BEFORE>  
+      --expect-after <EXPECT_AFTER>    
+      --json                           Emit versioned JSON instead of human-readable output
+      --service <SERVICE>              Also compare exact output paths, modes, and Blob identities for this service
+  -h, --help                           Print help
+```
+
+
+## `ravel project restore-release-source`
+
+```text
+Recover pinned native source without requiring or verifying archived outputs
+
+Usage: ravel project restore-release-source [OPTIONS] --expect <EXPECT> --into <INTO> <ARCHIVE>
+
+Arguments:
+  <ARCHIVE>  
+
+Options:
+      --at <AT>
+          Directory from which to resolve repository and project context
+      --expect <EXPECT>
+          
+      --into <INTO>
+          
+      --json
+          Emit versioned JSON instead of human-readable output
+      --packed-source
+          
+      --source-byte-budget <SOURCE_BYTE_BUDGET>
+          Admit this many decoded historical source object bytes (default: 2 GiB)
+      --source-wire-budget <SOURCE_WIRE_BUDGET>
+          Admit this many encoded sealed source archive bytes (default: 3 GiB)
+      --source-object-budget <SOURCE_OBJECT_BUDGET>
+          Independently admit typed source objects across all pinned repositories
+  -h, --help
+          Print help
+```
+
+
+## `ravel project verify-release-archive`
+
+```text
+Verify a static release archive offline and optionally restore only its native source
+
+Usage: ravel project verify-release-archive [OPTIONS] <ARCHIVE>
+
+Arguments:
+  <ARCHIVE>  
+
+Options:
+      --at <AT>
+          Directory from which to resolve repository and project context
+      --expect <EXPECT>
+          
+      --json
+          Emit versioned JSON instead of human-readable output
+      --restore-project <RESTORE_PROJECT>
+          
+      --packed-source
+          Stream verified source directly into packed independent repository pools
+      --artifact-budget <ARTIFACT_BUDGET>
+          Explicit logical artifact admission for a large archive
+      --source-byte-budget <SOURCE_BYTE_BUDGET>
+          Admit this many decoded historical source object bytes (default: 2 GiB)
+      --source-wire-budget <SOURCE_WIRE_BUDGET>
+          Admit this many encoded sealed source archive bytes (default: 3 GiB)
+      --source-object-budget <SOURCE_OBJECT_BUDGET>
+          Independently admit typed source objects across all pinned repositories
+  -h, --help
+          Print help
+```
+
+
 ## `ravel project export-release-outputs`
 
 ```text
@@ -115,6 +202,8 @@ Options:
           
       --plan
           Verify inputs and list requirements without executing a build
+      --target-platform <TARGET_PLATFORM>
+          Preview prerequisites for a different platform without executing on it [possible values: linux, macos, windows]
       --service <SERVICES>
           Rebuild only these exact archived services and their task dependencies
       --trusted-host
@@ -123,6 +212,8 @@ Options:
           Run each task in a Docker container instead of on the host
       --artifact-budget <ARTIFACT_BUDGET>
           
+      --source-only
+          Compare rebuilt output against the exact archived manifest without reading original output bodies
       --output-budget <OUTPUT_BUDGET>
           
       --source-byte-budget <SOURCE_BYTE_BUDGET>
@@ -133,6 +224,8 @@ Options:
           Independently admit typed source objects across all pinned repositories
       --packed-source
           Reconstruct the archived source in private packed repository pools
+      --failure-logs
+          Include bounded stdout and stderr suffixes from failed tasks; may contain sensitive output
       --max-output-differences <MAX_OUTPUT_DIFFERENCES>
           Limit detailed changed-path rows across all services (counts remain exact) [default: 128]
   -h, --help
@@ -500,6 +593,8 @@ Options:
           Explicit logical artifact bytes for this archive (independent of serving storage)
       --body-bank
           Store each verified Blob once, separate from logical paths and modes
+      --compact-source
+          Always use compatibility compact source instead of considering family framing
       --source-byte-budget <SOURCE_BYTE_BUDGET>
           Admit this many decoded historical source object bytes (default: 2 GiB)
       --source-wire-budget <SOURCE_WIRE_BUDGET>
@@ -760,78 +855,5 @@ Options:
           Bound path-discovery work before writing the new representation
   -h, --help
           Print help
-```
-
-
-## `ravel project unframe-bundle`
-
-```text
-Reconstruct and deep-check the exact canonical Project bundle
-
-Usage: ravel project unframe-bundle [OPTIONS] --into <INTO> <INPUT>
-
-Arguments:
-  <INPUT>  Existing raw or family-framed Project archive, according to the command
-
-Options:
-      --at <AT>
-          Directory from which to resolve repository and project context
-      --into <INTO>
-          Write to a new archive path without replacing an existing file
-      --byte-budget <BYTE_BUDGET>
-          Admit this many exact decoded native object bytes
-      --json
-          Emit versioned JSON instead of human-readable output
-      --object-budget <OBJECT_BUDGET>
-          Bound the number of typed records in the complete archive
-      --directory-budget <DIRECTORY_BUDGET>
-          Limit the decoded frame directory independently of payload admission
-      --reconstruction-metadata <RECONSTRUCTION_METADATA>
-          Bound retained reconstruction index and verifier metadata
-  -h, --help
-          Print help
-```
-
-
-## `ravel project bundle`
-
-```text
-Export a published Snapshot and its complete portable ancestor closure
-
-Usage: ravel project bundle [OPTIONS] --into <INTO> [SNAPSHOT]
-
-Arguments:
-  [SNAPSHOT]  [default: main]
-
-Options:
-      --at <AT>                        Directory from which to resolve repository and project context
-      --into <INTO>                    
-      --compact                        Use the original single-frame compact representation for compatibility
-      --json                           Emit versioned JSON instead of human-readable output
-      --raw                            Keep the original uncompressed wire format instead of selecting automatically
-      --byte-budget <BYTE_BUDGET>      Independently admit this many decoded native object bytes
-      --object-budget <OBJECT_BUDGET>  Maximum typed objects across the full archive (default: one million)
-  -h, --help                           Print help
-```
-
-
-## `ravel project bundle-refs`
-
-```text
-Export all or selected published refs and their exact ancestor closure
-
-Usage: ravel project bundle-refs [OPTIONS] --into <INTO>
-
-Options:
-      --at <AT>                        Directory from which to resolve repository and project context
-      --primary <PRIMARY>              [default: main]
-      --include-ref <REFS>             Exact published name to include; repeat and include the primary
-      --json                           Emit versioned JSON instead of human-readable output
-      --into <INTO>                    
-      --compact                        Use the original single-frame compact representation for compatibility
-      --raw                            Keep the original uncompressed wire format instead of selecting automatically
-      --byte-budget <BYTE_BUDGET>      Independently admit this many decoded native object bytes
-      --object-budget <OBJECT_BUDGET>  Maximum typed objects across the full archive (default: one million)
-  -h, --help                           Print help
 ```
 

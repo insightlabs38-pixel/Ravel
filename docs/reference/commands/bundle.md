@@ -184,6 +184,7 @@ Options:
       --json                           Emit versioned JSON instead of human-readable output
       --packed                         Keep the exact restored branch and tag histories in a verified Blob pack
       --checkout                       Materialize the archived active branch into the new editable repository
+      --checkout-safe-links            Preserve checked relative symbolic links in this fresh checkout
       --byte-budget <BYTE_BUDGET>      Independently admit this many decoded object bytes (default 2 GiB)
       --ref-budget <REF_BUDGET>        Independently admit this many named refs (default 8,192)
       --object-budget <OBJECT_BUDGET>  Independently admit this many typed objects (default one million)

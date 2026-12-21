@@ -2,6 +2,44 @@
 
 [All `project` reference sections](project.md)
 
+## `ravel project change-set read-review`
+
+```text
+Verify and review a portable draft without opening a user's Project
+
+Usage: ravel project change-set read-review [OPTIONS] <INPUT>
+
+Arguments:
+  <INPUT>  
+
+Options:
+      --at <AT>            Directory from which to resolve repository and project context
+      --scratch <SCRATCH>  
+      --json               Emit versioned JSON instead of human-readable output
+      --patch              
+  -h, --help               Print help
+```
+
+
+## `ravel project change-set materialize-review`
+
+```text
+Materialize exact proposed files from a verified review, without publishing
+
+Usage: ravel project change-set materialize-review [OPTIONS] --into <INTO> <INPUT>
+
+Arguments:
+  <INPUT>  
+
+Options:
+      --at <AT>            Directory from which to resolve repository and project context
+      --into <INTO>        
+      --json               Emit versioned JSON instead of human-readable output
+      --scratch <SCRATCH>  
+  -h, --help               Print help
+```
+
+
 ## `ravel project change-set review-delta`
 
 ```text
@@ -189,7 +227,7 @@ Commands:
   prepare           Record an immutable proposal without publishing a ref
   plan-tracking     Preview a three-way Project reconciliation without changing any refs
   prepare-tracking  Prepare non-conflicting incoming pins, preserving independent local changes
-  prepare-revert    Prepare a new descendant that restores one exact ancestor's component pins
+  prepare-revert    Restore an ancestor's exact selected pins without rewinding Project history
   pending           Inspect one or all pending proposals
   resume            Finish a proposal using its exact recorded component commits
   attest            Attach a successful exact-pipeline Run to a prepared Snapshot
@@ -305,7 +343,7 @@ Options:
 ## `ravel project snapshot prepare-revert`
 
 ```text
-Prepare a new descendant that restores one exact ancestor's component pins
+Restore an ancestor's exact selected pins without rewinding Project history
 
 Usage: ravel project snapshot prepare-revert [OPTIONS] --expect <EXPECT> <TARGET>
 
@@ -313,11 +351,13 @@ Arguments:
   <TARGET>  
 
 Options:
-      --at <AT>          Directory from which to resolve repository and project context
-      --ref <REFERENCE>  [default: main]
-      --expect <EXPECT>  
-      --json             Emit versioned JSON instead of human-readable output
-  -h, --help             Print help
+      --at <AT>                 Directory from which to resolve repository and project context
+      --ref <REFERENCE>         [default: main]
+      --expect <EXPECT>         
+      --json                    Emit versioned JSON instead of human-readable output
+      --component <COMPONENTS>  Revert only these components (name or UUID); keep other current pins
+      --include-dependencies    Include dependencies of the selected components in the revert
+  -h, --help                    Print help
 ```
 
 
@@ -513,6 +553,10 @@ Options:
           
       --content
           
+      --paths-from <PATHS_FROM>
+          Select any of the exact mounted paths in a UTF-8 file, one per line
+      --paths-byte-budget <PATHS_BYTE_BUDGET>
+          Maximum input bytes for the literal path manifest (default 1 MiB)
       --contains-commit <CONTAINS_COMMIT>
           Filter by an exact native Commit included in the named component's history
       --limit <LIMIT>
@@ -592,10 +636,22 @@ Arguments:
   <TO>    
 
 Options:
-      --at <AT>  Directory from which to resolve repository and project context
-      --patch    Include bounded per-line edits
-      --json     Emit versioned JSON instead of human-readable output
-  -h, --help     Print help
+      --at <AT>
+          Directory from which to resolve repository and project context
+      --patch
+          Include bounded per-line edits
+      --json
+          Emit versioned JSON instead of human-readable output
+      --name-only
+          Report changed mounted names without opening file bodies
+      --path <PATHS>
+          Select one literal mounted file or directory prefix. May be repeated
+      --paths-from <PATHS_FROM>
+          Read literal mounted paths from a UTF-8 manifest; "-" reads stdin
+      --paths-byte-budget <PATHS_BYTE_BUDGET>
+          Admit this many manifest bytes (default: 1048576)
+  -h, --help
+          Print help
 ```
 
 
@@ -720,11 +776,12 @@ Arguments:
   <ID>  
 
 Options:
-      --at <AT>        Directory from which to resolve repository and project context
-      --limit <LIMIT>  [default: 20]
-      --history        Also consider inactive retained rollout generations, within a bounded scan
-      --json           Emit versioned JSON instead of human-readable output
-  -h, --help           Print help
+      --at <AT>                Directory from which to resolve repository and project context
+      --limit <LIMIT>          [default: 20]
+      --after-run <AFTER_RUN>  Continue after the exact artifact Run link returned on the previous page
+      --json                   Emit versioned JSON instead of human-readable output
+      --history                Also consider inactive retained rollout generations, within a bounded scan
+  -h, --help                   Print help
 ```
 
 
@@ -824,71 +881,5 @@ Options:
       --expect <EXPECT>  
       --json             Emit versioned JSON instead of human-readable output
   -h, --help             Print help
-```
-
-
-## `ravel project restore-release-source`
-
-```text
-Recover pinned native source without requiring or verifying archived outputs
-
-Usage: ravel project restore-release-source [OPTIONS] --expect <EXPECT> --into <INTO> <ARCHIVE>
-
-Arguments:
-  <ARCHIVE>  
-
-Options:
-      --at <AT>
-          Directory from which to resolve repository and project context
-      --expect <EXPECT>
-          
-      --into <INTO>
-          
-      --json
-          Emit versioned JSON instead of human-readable output
-      --packed-source
-          
-      --source-byte-budget <SOURCE_BYTE_BUDGET>
-          Admit this many decoded historical source object bytes (default: 2 GiB)
-      --source-wire-budget <SOURCE_WIRE_BUDGET>
-          Admit this many encoded sealed source archive bytes (default: 3 GiB)
-      --source-object-budget <SOURCE_OBJECT_BUDGET>
-          Independently admit typed source objects across all pinned repositories
-  -h, --help
-          Print help
-```
-
-
-## `ravel project verify-release-archive`
-
-```text
-Verify a static release archive offline and optionally restore only its native source
-
-Usage: ravel project verify-release-archive [OPTIONS] <ARCHIVE>
-
-Arguments:
-  <ARCHIVE>  
-
-Options:
-      --at <AT>
-          Directory from which to resolve repository and project context
-      --expect <EXPECT>
-          
-      --json
-          Emit versioned JSON instead of human-readable output
-      --restore-project <RESTORE_PROJECT>
-          
-      --packed-source
-          Stream verified source directly into packed independent repository pools
-      --artifact-budget <ARTIFACT_BUDGET>
-          Explicit logical artifact admission for a large archive
-      --source-byte-budget <SOURCE_BYTE_BUDGET>
-          Admit this many decoded historical source object bytes (default: 2 GiB)
-      --source-wire-budget <SOURCE_WIRE_BUDGET>
-          Admit this many encoded sealed source archive bytes (default: 3 GiB)
-      --source-object-budget <SOURCE_OBJECT_BUDGET>
-          Independently admit typed source objects across all pinned repositories
-  -h, --help
-          Print help
 ```
 

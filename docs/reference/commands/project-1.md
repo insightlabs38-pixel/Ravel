@@ -424,12 +424,22 @@ Options:
           Directory from which to resolve repository and project context
       --ref <REFERENCE>
           [default: main]
-      --expect <EXPECT>
-          Exact current Snapshot at the target Project ref
       --json
           Emit versioned JSON instead of human-readable output
+      --plan
+          Explain prospective pins and competing changes without preparing an intent
+      --paths
+          List mounted paths changed in each inspected checkout relative to its exact base
+      --expect <EXPECT>
+          Exact current Snapshot at the target Project ref
       --reconcile-from <RECONCILE_FROM>
           Carry independent committed edits from this exact older workspace base
+      --merge-components
+          Prepare a native merge for competing selected components; require an older base
+      --author-name <AUTHOR_NAME>
+          Component merge author; defaults to RAVEL_AUTHOR_NAME
+      --author-email <AUTHOR_EMAIL>
+          Component merge author email; defaults to RAVEL_AUTHOR_EMAIL
       --component <COMPONENTS>
           Carry only these exact writable component names or UUIDs; others keep their published pins
       --include-dependencies
@@ -471,13 +481,24 @@ Arguments:
   [NAME]  
 
 Options:
-      --at <AT>                 Directory from which to resolve repository and project context
-      --into <INTO>             
-      --component <COMPONENTS>  
-      --json                    Emit versioned JSON instead of human-readable output
-      --include-dependencies    
-      --select <PATHS>          An exact Project mount or path beneath it. Can be repeated
-  -h, --help                    Print help
+      --at <AT>
+          Directory from which to resolve repository and project context
+      --into <INTO>
+          
+      --component <COMPONENTS>
+          
+      --json
+          Emit versioned JSON instead of human-readable output
+      --include-dependencies
+          
+      --paths-from <PATHS_FROM>
+          Read exact mounted paths, one UTF-8 path per line
+      --paths-byte-budget <PATHS_BYTE_BUDGET>
+          Bound path manifest input bytes (default: 1 MiB)
+      --select <PATHS>
+          An exact Project mount or path beneath it. Can be repeated
+  -h, --help
+          Print help
 ```
 
 
@@ -831,43 +852,5 @@ Options:
       --into <INTO>  
       --json         Emit versioned JSON instead of human-readable output
   -h, --help         Print help
-```
-
-
-## `ravel project change-set read-review`
-
-```text
-Verify and review a portable draft without opening a user's Project
-
-Usage: ravel project change-set read-review [OPTIONS] <INPUT>
-
-Arguments:
-  <INPUT>  
-
-Options:
-      --at <AT>            Directory from which to resolve repository and project context
-      --scratch <SCRATCH>  
-      --json               Emit versioned JSON instead of human-readable output
-      --patch              
-  -h, --help               Print help
-```
-
-
-## `ravel project change-set materialize-review`
-
-```text
-Materialize exact proposed files from a verified review, without publishing
-
-Usage: ravel project change-set materialize-review [OPTIONS] --into <INTO> <INPUT>
-
-Arguments:
-  <INPUT>  
-
-Options:
-      --at <AT>            Directory from which to resolve repository and project context
-      --into <INTO>        
-      --json               Emit versioned JSON instead of human-readable output
-      --scratch <SCRATCH>  
-  -h, --help               Print help
 ```
 

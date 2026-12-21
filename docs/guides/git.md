@@ -50,7 +50,7 @@ inspection paths use a trusted local Git executable. Those are distinct
 capabilities; do not assume ordinary files-ref support also proves
 reftable or linked-worktree support on that host.
 
-## Adopt one branch from a complete Git bundle
+## Adopt one branch from local Git bundles
 
 When someone sends a standalone Git bundle rather than a repository,
 choose the advertised branch and obtain its expected full Git Commit
@@ -69,11 +69,26 @@ and install its pack into a disposable repository. The usual native
 adapter verifies and imports the pinned ancestry. It does not clone
 from a URL, install the bundle's Git refs into another repository, or
 read donor configuration. It accepts complete SHA-1 or SHA-256 bundles
-in the supported wire formats. An incremental bundle with missing
-prerequisite history, or a filtered bundle, is refused. It does not
-select other advertised branches or tags on your behalf.
+in the supported wire formats. For an incremental bundle, provide its
+earlier capsules in oldest-first order:
 
-`--bundle-byte-budget` admits separately measured stored container
+```sh
+ravel git import-bundle newest.bundle --base-bundle complete-base.bundle \
+  --base-bundle prior-increment.bundle --branch main --expect-git GIT_COMMIT \
+  --into native-from-increments
+```
+
+The base bundles provide exact prerequisite objects, not branch or tag
+choices. An incomplete chain, wrong hash format, or filtered bundle is
+refused. Neither the sender nor its configured Git remote needs to be
+available. In the [offline bundle trial](../internal/development/planning/research/exchange/INCREMENTAL_GIT_BUNDLE_CHAINS.json),
+Ravel recovered all 2,381 ripgrep Commits and all 936 Commits from the
+selected Ravel history, then exported the same ordered ancestry for
+independent Git verification. The final increment was 30,645 bytes for
+ripgrep and 96,600 bytes for Ravel. These are the bytes of the last
+handoff, not the size of a complete recovery set.
+
+`--bundle-byte-budget` covers the combined measured stored container
 bytes (512 MiB by default); `--object-budget` bounds admitted pack
 records and native graph work. These are not a prediction of every
 memory use of Git's independent pack indexing. For a deliberately
@@ -92,18 +107,46 @@ and verified with the repository before the final new directory is
 published. A checkout failure does not imply that an otherwise valid
 history cannot be transported without the checkout option.
 
-Use preservation options deliberately:
+Ordinary import and disposable checking on Linux, macOS and Windows
+retain supported signature and merge-tag bytes, supported legacy message
+encodings, and exact submodule pins. A pin does not include the
+submodule's working files. The importer never reads its URL or fetches
+its Commit on your behalf. Use `--strict-metadata` to reject these records
+instead of preserving them. `git inspect` checks ordinary migration metadata;
+`--summarize-blockers` inventories the narrower metadata profile without
+preservation. Neither inspection verifies a signer's trust.
+
+A Git Tree can contain names such as `Notes.txt` and `notes.txt` that
+are distinct in history but collide on some filesystems. Fresh native
+import and bare reverse export preserve both spellings. A clean selected
+tip can still be checked out even if an older tree contains those names.
+An active checkout still rejects a tree with a portable name collision.
+
+To recover one exact historical spelling without creating a checkout:
+
+```sh
+ravel --at native materialize history --exact-case --path Notes.txt --into recovered
+```
+
+This is a fresh ordinary-file export, not an in-place operation. Add
+only the paths you need. When a whole selection contains both names, a
+destination filesystem that cannot hold both refuses the export without
+leaving a visible partial result. Link creation and nonportable device
+names still have their separate boundaries.
+
+Use the other preservation options deliberately:
 
 | Option | Intent | Boundary |
 | --- | --- | --- |
-| `--preserve-signed` | Retain the opaque bytes of supported signed Git commits and tags for exact same-format export | Does not verify the signer's key, replace Git's signature tools, or let newly written Ravel metadata reuse the signature |
-| `--preserve-encoding` | Carry an exact supported legacy encoding declaration and message bytes | Does not transcode an old message into the native platform's preferred encoding |
+| `--preserve-signed` | Explicitly retain supported signed Git commits and tags for exact same-format export, the ordinary behavior on supported hosts | Does not verify the signer's key or let newly written metadata reuse the signature |
+| `--preserve-encoding` | Explicitly carry supported legacy encoding declarations and exact message bodies, the ordinary behavior on supported hosts | Does not transcode an old message into the native platform's preferred encoding |
 | `--preserve-object-tags` | Keep annotated tags that designate other object kinds or Tags | Not every tag denotes a checkoutable commit |
-| `--preserve-gitlinks` | Keep Gitlink mode and each independent pinned Git object ID | Does not fetch submodules or make an unbound Gitlink checkoutable |
+| `--preserve-gitlinks` | Explicitly keep Gitlink mode and each pinned Git object ID, the ordinary behavior on supported hosts | Does not fetch submodules or make an unbound Gitlink checkoutable |
 | `--preserve-device-names` | Retain otherwise nonportable Windows device basenames in bare Git history | Never creates those names as working files |
 
-On Linux and macOS, add `--checkout-safe-links` to `--checkout` for
-a freshly imported tree with checked symbolic links. A link must name an
+On Linux, macOS, and Windows, add `--checkout-safe-links` to `--checkout`
+for a freshly imported tree with checked symbolic links. Windows must
+permit native link creation for the process. A link must name an
 ordinary in-tree resolution under the exact exported selection. A target
 missing from the exported selection, an unsupported chain, or a path
 outside its allowed tree is refused instead of being rewritten. For
@@ -111,6 +154,15 @@ portable inspection on a host that cannot represent the link, use
 `materialize --literal-links` in a fresh destination. It stores the
 target text in an ordinary file, which intentionally has different
 filesystem semantics from a link.
+
+For a detached export on Windows,
+`materialize --safe-links` and the corresponding
+`git materialize --safe-links` export with explicitly supplied
+Gitlink donors can preserve checked file and directory links when
+the OS permits creating them. A relative target must resolve inside
+the selected output and cannot cross to a different Gitlink owner.
+If the host refuses creation, use a fresh `--literal-links` export
+instead. Neither detached option changes a registered checkout.
 
 Native `status` and `diff` observe the link's stored target without
 opening the target file and distinguish a changed link from an ordinary
@@ -153,14 +205,72 @@ were approved. If a needed object is still missing, add the right donor
 or reject the migration. A build of only the currently visible files
 is not a backup of the missing history.
 
-For a large ordinary Blob, `--large-blob-budget` grants a total decoded
-budget for the streaming path. It does not raise unrelated branch,
-object, or multipart budgets. `--compact-blobs` and
-`--group-metadata` are physical layout choices for a new native import;
-they do not rewrite native history IDs. When exporting a large graph,
-`git export --packed` writes an indexed pack instead of creating one
-loose Git file per object. Add `--durable` if the freshly exported
-payload files need explicit flushing before publication.
+Ordinary import can stream loose Git Blobs and self-contained pack
+entries above 64 MiB without invoking Git. The default oversized-Blob
+allowance is 512 MiB in aggregate. The reader checks the complete
+compressed record and its exact Git identity. For packs it also checks
+the index and compressed entry boundaries, including the CRC when
+present. For bounded same-pack offset and reference deltas, it reconstructs
+and verifies each intermediate Blob on private scratch storage rather than
+allocating a buffer the size of the reconstructed file.
+
+Pack layouts outside the native reader's admission, including delta
+bases not available within that pack, still require
+`--large-blob-budget` and a trusted local Git executable. The option can
+raise the aggregate allowance without changing unrelated decoded-byte,
+ref or object limits. Bare export streams oversized native Blobs without
+calling Git; choose the matching `--algorithm` for an exact reverse
+migration.
+
+Ordinary imports start loose and use compact Blob packs and grouped history
+metadata as the graph grows. Pass `--loose` to retain the original
+layout, or select `--compact-blobs` or `--group-metadata` explicitly
+when testing one representation. These choices do not rewrite native
+history IDs. For a large bare export, the same hosts choose an indexed Git
+pack using the verified graph size. Small exports stay loose. Use
+`git export --loose` to keep loose objects or `--packed` to request an
+indexed pack even for a small graph. Packs written directly by Ravel do
+not contain Git deltas. Add `--durable` if the freshly exported payload
+files need explicit flushing before publication.
+
+## Build from explicitly hydrated Git LFS inputs
+
+Ravel preserves the committed Git LFS pointer rather than substituting
+the payload into native history. A development Run can hydrate named
+ordinary files from an approved local Git LFS object directory:
+
+```sh
+ravel pipeline run-lfs pipeline.toml --from "$commit" --trusted-host \
+  --lfs-objects /path/to/git/lfs/objects --hydrate assets/model.bin
+```
+
+Here `$commit` is the full native Commit ID. Repeat `--hydrate` for
+additional paths and set `--lfs-byte-budget` for the aggregate logical
+size when necessary. The Run verifies the selected payloads against
+their pointers before launching, including when two files name the
+same payload. Unselected files retain their pointers. The registered
+checkout and Commit remain unchanged. Ravel does not run a Git filter
+or fetch from a remote to make this work.
+
+For a Project, use the exact published Snapshot and name the component
+that contains the pipeline. The hydration paths are relative to the
+composed mount tree, so they can refer to a different repository.
+
+```sh
+ravel pipeline run-lfs pipeline.toml --snapshot "$snapshot" --component app \
+  --lfs-objects /path/to/git/lfs/objects --hydrate deps/assets/model.bin \
+  --trusted-host
+```
+
+This does not update any component ref or the Project Snapshot. The
+[two-repository qualification](../internal/development/planning/research/ci/PROJECT_LFS_DEVELOPMENT_RUN_QOI_RAVEL.json)
+verified a 138 MB payload with real Git LFS and preserved the same
+unselected pointer verbatim.
+
+The operators and tools still have trusted-host authority, not a
+sandbox. The Run records the exact hydration as development evidence
+and cannot approve a protected update. The [Git LFS specification](https://github.com/git-lfs/git-lfs/blob/main/docs/spec.md)
+describes the pointer records and local object layout.
 
 ## Treat independent dependencies as pins
 
@@ -179,6 +289,23 @@ selected payloads from an explicitly supplied local store and apply the
 recorded identity and byte budget. The Project version uses paths under
 the chosen workspace's component mounts. Repairing an incomplete store
 is a separate action; neither command contacts an LFS service.
+
+A local development Run can assemble Gitlinks in more than one
+Project repository. Bind the full mounted path of each Gitlink to an
+explicit donor and name the component that supplies the pipeline:
+
+```sh
+ravel pipeline run-gitlinks pipeline.toml --snapshot "$snapshot" \
+  --component app --bind apps/front/deps/codec=/local/qoi.git \
+  --bind internal/tools/deps/reference=/local/zlib-ng.git --trusted-host
+```
+
+The recorded Git commit is selected from the named donor regardless of
+its checked-out branch or dirty files. Ravel never follows a submodule
+URL or treats a hydrated development Run as protected validation. In
+the [QOI and zlib-ng trial](../internal/development/planning/research/ci/PROJECT_GITLINK_DEVELOPMENT_RUN_QOI_ZLIB.json),
+two native owners kept separate histories; a single Snapshot supplied
+both exact donors and reproduced an independently checked output.
 
 ## Move a branch or hand off an entire Project
 

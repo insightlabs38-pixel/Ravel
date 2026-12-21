@@ -3,5 +3,22 @@
   "contract": "The existing explicit detached safe-link export can use native Windows file and directory reparse links. Link kind comes from the checked destination Tree; read back the relative target before exposing the fresh directory. Without OS permission the operation leaves no destination and offers a separately explicit literal representation.",
   "platform_reference": "https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-createsymboliclinkw",
   "scope": "Standalone detached exports plus explicit Gitlink-donor detached exports. No Windows worktree staging, checkout or protected execution with live symbolic links was enabled.",
-  "qualified": "Six native Linux link, Gitlink, literal and constrained CI regressions; strict all-feature/core lints; 1 MiB CLI sanity. MinGW Windows x64 build checked. The separate dedicated native Windows job must confirm a real file and directory link rather than treat permission refusal as success."
+  "qualified": "Six native Linux link, Gitlink, literal and constrained CI regressions; strict all-feature/core lints; 1 MiB CLI sanity. MinGW Windows x64 build checked. The separate dedicated native Windows job must confirm a real file and directory link rather than treat permission refusal as success.",
+  "native_windows": {
+    "source": "d957a3d3c0d4debfae42ff5e352d04388e80aaf61d8ad7d9b03b9a2ca7059239",
+    "job": "https://github.com/insightlabs38-pixel/Ravel/actions/runs/50807223690/job/156795949926",
+    "platform": "Native Windows Server 2022",
+    "outcome": "Mandatory real file and directory symbolic links succeeded after fresh directory publication, including Gitlink-donor scope. The selected-link-without-target and occupied-destination guards were exercised. The lane did not allow a privilege skip."
+  },
+  "native_windows_staging": {
+    "source": "3974b02e2738a54d7e7f5b88e01380acc3ad92e2d14b8b951bdb92e99f066443",
+    "job": "https://github.com/insightlabs38-pixel/Ravel/actions/runs/50813979013/job/156819064240",
+    "platform": "Native Windows Server 2022",
+    "outcome": "Mandatory worktree fixture staged a checked relative file link and recursively staged exactly two links plus two ordinary files, without traversing the directory link. It committed, observed, diffed and exported the typed targets. Direct detached file/directory and Gitlink-donor output independently passed the same job. No in-place link transitions are implied."
+  },
+  "native_windows_git_checkout": {
+    "source": "ef0891e5ec722285024912ebe3ef81d35f29463e5f95e696dd1ecaec5ecdad47",
+    "job": "https://github.com/insightlabs38-pixel/Ravel/actions/runs/50816076173/job/156826282751",
+    "outcome": "Mandatory Windows Server 2022 fixture verified fresh import both refusing ordinary mode without a partial destination and retaining checked file and directory links with explicit policy; exact native root, clean status, and reverse export matched the original Git SHA-256 tip and passed strict fsck."
+  }
 }

@@ -2,6 +2,60 @@
 
 [All `remote` reference sections](remote.md)
 
+## `ravel remote zeros3 pin-backup-seed`
+
+```text
+Prepare a new portable read-only resume seed without recovering the archive
+
+Usage: ravel remote zeros3 --program <PROGRAM> --endpoint <ENDPOINT> --bucket <BUCKET> --prefix <PREFIX> pin-backup-seed [OPTIONS] --into <INTO> <ID>
+
+Arguments:
+  <ID>  Exact independently recorded backup identity
+
+Options:
+      --at <AT>
+          Directory from which to resolve repository and project context
+      --into <INTO>
+          
+      --json
+          Emit versioned JSON instead of human-readable output
+      --resume-byte-budget <RESUME_BYTE_BUDGET>
+          Maximum checked part bytes to retain (default: 512 MiB)
+      --transfer-byte-budget <TRANSFER_BYTE_BUDGET>
+          Maximum manifest and part bytes to admit (default: 2 GiB)
+      --resume-read-only
+          Reuse an existing exact --resume-dir without writing to it
+  -h, --help
+          Print help
+```
+
+
+## `ravel remote zeros3 pin-backup-inspect`
+
+```text
+Inspect one exact backup manifest and budget requirements without requesting any parts
+
+Usage: ravel remote zeros3 --program <PROGRAM> --endpoint <ENDPOINT> --bucket <BUCKET> --prefix <PREFIX> pin-backup-inspect [OPTIONS] <ID>
+
+Arguments:
+  <ID>  
+
+Options:
+      --artifact-budget <ARTIFACT_BUDGET>
+          Logical distinct payload bytes admitted by the checked archive
+      --at <AT>
+          Directory from which to resolve repository and project context
+      --json
+          Emit versioned JSON instead of human-readable output
+      --transfer-byte-budget <TRANSFER_BYTE_BUDGET>
+          Encoded pack plus manifest bytes admitted for transfer (default: 2 GiB)
+      --resume-read-only
+          Reuse an existing exact --resume-dir without writing to it
+  -h, --help
+          Print help
+```
+
+
 ## `ravel remote zeros3 project-archive-paths`
 
 ```text
@@ -174,6 +228,26 @@ Options:
 ```
 
 
+## `ravel remote zeros3 release-compare`
+
+```text
+Compare two pinned release descriptors without downloading any body parts
+
+Usage: ravel remote zeros3 --program <PROGRAM> --endpoint <ENDPOINT> --bucket <BUCKET> --prefix <PREFIX> release-compare [OPTIONS] <BEFORE> <AFTER>
+
+Arguments:
+  <BEFORE>  
+  <AFTER>   
+
+Options:
+      --at <AT>            Directory from which to resolve repository and project context
+      --service <SERVICE>  Also compare exact output paths, modes, and Blob identities for this service
+      --json               Emit versioned JSON instead of human-readable output
+      --resume-read-only   Reuse an existing exact --resume-dir without writing to it
+  -h, --help               Print help
+```
+
+
 ## `ravel remote zeros3 release-fetch`
 
 ```text
@@ -232,15 +306,17 @@ Options:
       --json
           Emit versioned JSON instead of human-readable output
       --packed-source
-          Restore native source using independent packed repositories
+          Verify native source using independent packed repositories
+      --capsule
+          Save the original manifest and sealed source for offline comparison instead of a Project
       --resume-dir <RESUME_DIR>
           
       --resume-byte-budget <RESUME_BYTE_BUDGET>
           
-      --transfer-byte-budget <TRANSFER_BYTE_BUDGET>
-          
       --resume-read-only
           Reuse an existing exact --resume-dir without writing to it
+      --transfer-byte-budget <TRANSFER_BYTE_BUDGET>
+          
       --source-byte-budget <SOURCE_BYTE_BUDGET>
           Admit this many decoded historical source object bytes (default: 2 GiB)
       --source-wire-budget <SOURCE_WIRE_BUDGET>
@@ -581,12 +657,16 @@ Options:
           
       --select <PATHS>
           Exact mount or path under a mount; repeat to select several paths
+      --paths-from <PATHS_FROM>
+          Read a bounded UTF-8 file of literal mounted selectors, one per line
+      --paths-byte-budget <PATHS_BYTE_BUDGET>
+          Maximum input manifest bytes, default 1 MiB
+      --resume-read-only
+          Reuse an existing exact --resume-dir without writing to it
       --include-dependencies
           
       --expect-snapshot <EXPECT_SNAPSHOT>
           
-      --resume-read-only
-          Reuse an existing exact --resume-dir without writing to it
       --into <INTO>
           
   -h, --help
@@ -669,93 +749,5 @@ Options:
       --json              Emit versioned JSON instead of human-readable output
       --resume-read-only  Reuse an existing exact --resume-dir without writing to it
   -h, --help              Print help
-```
-
-
-## `ravel remote zeros3 blob-range`
-
-```text
-Read exact range bytes under an independently known, verified layout ID
-
-Usage: ravel remote zeros3 --program <PROGRAM> --endpoint <ENDPOINT> --bucket <BUCKET> --prefix <PREFIX> blob-range [OPTIONS] --expect-layout <EXPECT_LAYOUT> --offset <OFFSET> --length <LENGTH> --into <INTO> <ID>
-
-Arguments:
-  <ID>  
-
-Options:
-      --at <AT>
-          Directory from which to resolve repository and project context
-      --expect-layout <EXPECT_LAYOUT>
-          
-      --json
-          Emit versioned JSON instead of human-readable output
-      --offset <OFFSET>
-          
-      --length <LENGTH>
-          
-      --into <INTO>
-          
-      --download-budget <DOWNLOAD_BUDGET>
-          Maximum checked body bytes to read. Defaults to 64 MiB
-      --resume-read-only
-          Reuse an existing exact --resume-dir without writing to it
-      --witness <WITNESS>
-          Read smaller checked windows from an exact independently pinned witness
-      --expect-witness <EXPECT_WITNESS>
-          
-  -h, --help
-          Print help
-```
-
-
-## `ravel remote zeros3 push`
-
-```text
-Upload the exact verified closure before advancing the expected remote head
-
-Usage: ravel remote zeros3 --program <PROGRAM> --endpoint <ENDPOINT> --bucket <BUCKET> --prefix <PREFIX> push [OPTIONS]
-
-Options:
-      --at <AT>                    Directory from which to resolve repository and project context
-      --from <FROM>                [default: @]
-      --branch <BRANCH>            [default: main]
-      --json                       Emit versioned JSON instead of human-readable output
-      --expect <EXPECT>            
-      --byte-budget <BYTE_BUDGET>  Admit this many standalone repository object bytes instead of 2 GiB
-      --resume-read-only           Reuse an existing exact --resume-dir without writing to it
-  -h, --help                       Print help
-```
-
-
-## `ravel remote zeros3 fetch`
-
-```text
-Receive exact immutable objects on a new inactive branch
-
-Usage: ravel remote zeros3 --program <PROGRAM> --endpoint <ENDPOINT> --bucket <BUCKET> --prefix <PREFIX> fetch [OPTIONS] --into <INTO>
-
-Options:
-      --at <AT>
-          Directory from which to resolve repository and project context
-      --branch <BRANCH>
-          [default: main]
-      --into <INTO>
-          
-      --json
-          Emit versioned JSON instead of human-readable output
-      --base <BASE>
-          
-      --expect-head <EXPECT_HEAD>
-          Refuse if the named ref no longer points to this exact Commit
-      --resume-dir <RESUME_DIR>
-          Store verified large-Blob parts in a separate, exact-head Unix directory
-      --resume-byte-budget <RESUME_BYTE_BUDGET>
-          Limit verified part cache storage; defaults to 512 MiB
-      --resume-read-only
-          Reuse an existing exact --resume-dir without writing to it
-      --byte-budget <BYTE_BUDGET>
-          Admit this many standalone repository object bytes instead of 2 GiB
-  -h, --help
-          Print help
 ```
 

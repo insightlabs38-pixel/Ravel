@@ -69,10 +69,28 @@ can stop at its entry or aggregate path-name budget. The CLI exposes
 `--discovery-entries` and `--discovery-path-bytes`; narrow the scan before
 raising the budget when the extra paths do not belong to the commit.
 
+Use `ravel add --safe-links LINK TARGET` on Linux, macOS, or Windows
+when explicitly staging a portable symbolic link and, if needed, its
+new target file. Windows recognizes admitted relative NTFS symbolic
+links, not junctions or other reparse objects. The index captures literal link text without opening the
+target. At commit time the target must resolve within the exact tree
+being committed, not merely exist in your current working directory.
+Absolute targets, escapes and link chains are not admitted. Review
+`status` before committing, and use `unstage` to discard an unwanted
+staged link. The first typed-link stage upgrades that repository's
+on-disk index, so earlier Ravel binaries will refuse to open it.
+Add `--safe-links` to a recursive scan to include admitted links in the
+selected directories. The scanner treats each link as a leaf, even when
+its target is a directory. With `--include-deletions`, an absent tracked
+link in that scope can be staged as a deletion. The scan does not stage
+files through the link or remove anything from the worktree.
+
 `ravel rm PATH` stages a removal and removes an ordinary tracked file only
-when its working bytes are clean. Use `ravel rm --cached PATH` to stage an
-untracking operation while keeping the working file. `ravel unstage PATH`
-only clears the index row. It does not restore or remove working bytes.
+when its working bytes are clean. On Linux and macOS it can also remove
+a clean, tracked symbolic link without opening or removing its target.
+Use `ravel rm --cached PATH` to stage an untracking operation while
+keeping the working entry. `ravel unstage PATH` only clears the index
+row. It does not restore or remove working bytes.
 
 The root `.ravelignore` controls discovery of untracked paths. The status of
 already tracked paths is not hidden merely because a matching ignore rule
@@ -155,10 +173,24 @@ unexpected file. `--abort-prepared` is only for a transition whose file
 application has not started. Do not remove journal files manually to get
 past the diagnosis. A switch is not a command for discarding edits.
 
-`ravel restore PATH --from REVISION` recreates a missing tracked path. It
-does not overwrite a file, directory, or other entry already at that
-name. For a comparison against modified files, materialize the reference
-into another directory and inspect it there. For replay and explicit
+`ravel restore PATH` recreates a missing ordinary file from the active
+branch. Choose another branch with `--from BRANCH` or an exact Commit
+or tag with `--revision REVISION`. For an ordinary file, use `--from-index`
+to recover staged bytes instead of the branch version. If the file has no
+staged edit, the index view uses its committed bytes. An explicitly staged
+removal is not restored.
+
+A committed relative symbolic link can also be restored when the host
+permits checked links. Its target must resolve through ordinary paths
+inside the worktree. A directory target must contain the expected
+ordinary entries, without an unrelated addition. This recreates the
+link, not the bytes it refers to. Use a committed source for links,
+not `--from-index`. The [native restore fixture](../internal/development/planning/research/vcs/COMMITTED_CHECKED_LINK_RESTORE.json)
+exercised both physical link kinds and the refusal cases.
+
+Neither operation changes the index or overwrites an existing entry.
+To compare modified files against a reference, materialize it into a
+different directory and inspect the two copies. For replay and explicit
 conflict resolution, use [advanced history operations](history.md).
 
 ## Diagnose instead of rewriting

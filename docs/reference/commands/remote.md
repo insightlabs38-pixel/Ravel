@@ -38,6 +38,6 @@ Options:
 ```
 
 - [Part 1: `ravel remote s3` onward](remote-1.md)
-- [Part 2: `ravel remote s3 project-fetch` onward](remote-2.md)
-- [Part 3: `ravel remote zeros3 project-archive-paths` onward](remote-3.md)
-- [Part 4: `ravel remote zeros3 clone` onward](remote-4.md)
+- [Part 2: `ravel remote s3 project-clone` onward](remote-2.md)
+- [Part 3: `ravel remote zeros3 pin-backup-seed` onward](remote-3.md)
+- [Part 4: `ravel remote zeros3 blob-range` onward](remote-4.md)

@@ -16,6 +16,10 @@ An optional package is only part of a particular release when the
 published manifest lists that exact successful build. Check it before
 sharing a download URL or assuming a compiled feature is present.
 
+For `v0.2.0`, release publication requires all six profile checks and
+rejects any archive whose source, version, target, capabilities, or
+checksums disagree. The manifest describes what was actually published.
+
 Core builds cover the native CLI and local tools without compiling
 every optional provider. Full builds choose platform-appropriate
 features such as S3, native signatures, the optional Windows process
@@ -46,11 +50,40 @@ that happens to work on one machine.
   in fresh exports and used in eligible in-place history transitions.
   A portable link projection has explicit target restrictions.
 - Windows qualifies selected ordinary native checkout, archive, Git
-  bridge, and Project workflows on native runners. It does not imply
-  that in-place link transitions, Unix process tooling, or POSIX
-  file/directory replacement works the same way. Read-only file
-  handling and path aliases remain refusal conditions where Ravel
-  cannot safely apply an exact change.
+  bridge, and Project workflows. On native NTFS, tracked files can
+  become tracked subtrees, and the inverse transition can collapse
+  an exact subtree into a file. Ravel uses a handle-relative,
+  no-replace operation and the exact worktree journal. It refuses
+  unknown entries, read-only files, aliases and locked descendants
+  rather than discarding or replacing them. The
+  [native qualification](../internal/development/planning/research/vcs/WINDOWS_TOPOLOGY_QUALIFICATION.md)
+  covers resuming after process exit, not filesystem power loss.
+  Ordinary branch switches can also change a tracked file's basename
+  by ASCII case alone within the same parent. The journal verifies the
+  exact physical spelling before moving the old file and preserves any
+  unexpected third spelling instead of overwriting it. The same
+  checked pair is recoverable during native fast-forward, Undo and Redo.
+  Undo and Redo append to history. See the
+  [native process-cut record](../internal/development/planning/research/vcs/WINDOWS_CASE_LEAF_CHECKOUT.json).
+  On Windows, explicit `materialize --safe-links` can also create
+  checked file and directory links in a **fresh** destination when
+  the OS allows link creation. The
+  [native link proof](../internal/development/planning/research/exchange/WINDOWS_DETACHED_LINK_EXPORT.json)
+  covers standalone and explicitly bound Gitlink output, as well as an
+  explicit fresh checked checkout during Git import. The
+  [native archive fixture](../internal/development/planning/research/exchange/REPOSITORY_LINK_ARCHIVE_RIPGREP.json)
+  also restored checked links from an offline named-ref backup. Native
+  Windows can observe relative NTFS links in status and diff,
+  and stage them explicitly with `add --safe-links`. Recursive
+  staging treats directory links as leaves. This does not add
+  native in-place link transitions or Unix tooling.
+- On Windows, full trusted-host task sources can retain checked links
+  when the OS permits their creation. The
+  [native qualification](../internal/development/planning/qualification/WINDOWS_CHECKED_RUN_LINKS.json)
+  covers serial and full isolated Project worktrees. Declared-only
+  tasks still use ordinary selected paths and will not follow a
+  symbolic link as a substitute for a declared file. A Windows
+  development Run does not acquire protected publication authority.
 - For portable inspection of stored link text without creating a link,
   select `materialize --literal-links` from a supported fresh output
   path. A faithful bare Git history can be reviewed even when its full

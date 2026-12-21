@@ -1,0 +1,32 @@
+{
+  "revision": "aca5b8b09e1deb1b56b4eb3cf3b447c515fb4c01cddd6bd789747abfbaa136a0",
+  "command": "bash scripts/qualify-local.sh --full, then the separately ignored reftable lane",
+  "native_profile": {
+    "arch": "x86_64",
+    "features": [
+      "backend",
+      "s3",
+      "signing",
+      "linux-static-policy"
+    ],
+    "os": "linux",
+    "revision": "aca5b8b09e1deb1b56b4eb3cf3b447c515fb4c01cddd6bd789747abfbaa136a0",
+    "schema": 1,
+    "sqlite": "3.51.3",
+    "version": "0.2.0"
+  },
+  "tests": {
+    "passed_including_two_reftable_controls": 939,
+    "failed": 0,
+    "dedicated_ignores": 104
+  },
+  "integrated": [
+    "1 MiB native CLI stack",
+    "protected two-owner Project CI and exact Snapshot publication",
+    "failed update leaves last healthy static rollout after restart",
+    "protected exact fetch/reconciliation with source offline",
+    "range-verified historical release artifact, independent Runtime import and cold preview"
+  ],
+  "scope": "A native Linux x86-64 integration checkpoint. This does not claim any additional package or provider lane at this revision.",
+  "full_transcript_sha256": "e3f734831e8af5614e8ddc2f6456b1b31488a0c625a9a5ec35fe003899c154cc"
+}

@@ -12,13 +12,14 @@ Keep storage representation research separate from logical identity. Compare imm
   separately proven structural anchors instead of enabling transport-
   independent text heuristics. [Replayable result](../research/vcs/EXACT_ALIGNMENT_HOLD.md).
 
-- **Offsite indexed archives beyond selected reads.** Checked selected
-  reads from an existing S3 object now bind one provider entity and
-  independently pinned native evidence. RustFS and Garage readings
-  avoided downloading the full archive; [exact workloads and controls](../research/exchange/PROJECT_ARCHIVE_OFFSITE_PROJECTION.json).
-  A native write/publication path and whole remote verification are
-  separate questions. Qualify immutable admission, interrupted uploads,
-  recovery, and provider-specific semantics before exposing them.
+- **Offsite archive follow-up.** The native immutable publisher,
+  whole verification, and selected range retrieval are shipped.
+  [Whole verification](../research/exchange/PROJECT_ARCHIVE_OFFSITE_WHOLE.json)
+  and [selected controls](../research/exchange/PROJECT_ARCHIVE_OFFSITE_PROJECTION.json)
+  record their separate scopes. Remaining questions include optimizing
+  provider costs for widely separated frame reads and reducing temporary
+  canonical bytes during whole family-source verification. Retain the
+  independent expected identity and full archive proof in any replacement.
 
 - **Tree enumeration locality.** Decoded-tree caching within one merge correctly preserved independent mount depth and path checks. First-touch admission helped shared histories (36.1 to 28.3 ms) but retained 4.19 MB on the disjoint control and won only one of eight disjoint comparisons. Two-touch admission avoided retained decoded rows on disjoint input but still did not establish a non-regression. No default was enabled. Revisit with a cheap verified structural-overlap gate and real multi-repository ancestry traces.
 - **General shared-pool collection.** Guarded pools now compact exact duplicates, release backed-up explicit loose cohorts, and rewrite mixed packs with a caller-provided verified survivor subset. Neither an advisory census nor unguarded owners confer deletion authority. Future unified collection must fence every supported reader and writer, retain complete typed roots and recover through interrupted route changes; automatic selection and online in-place moves stay deferred.
@@ -33,8 +34,13 @@ Keep storage representation research separate from logical identity. Compare imm
 - **S3 selected-write coalescing.** A 256 KiB output buffer did not reliably improve the 63 MiB Project case and was held. Retest only with a demonstrated write-bound workload or a different filesystem/network shape. [Evidence and runnable patch](../research/exchange/S3_BOUNDED_OUTPUT_BATCH.md).
 - **Already-canonical S3 metadata hashing.** Hashing the verified canonical wire bytes avoided a second canonical encoding, but real 8,192- and 32,768-path trials did not show stable CPU or RSS improvement. Keep current verification; revisit with an independently measured allocation-bound Tree path. [Patch and raw provider evidence](../research/exchange/S3_NATIVE_METADATA_HASH.md).
 - **Linux filesystem-restricted native tasks.** The local runner returned ENOSYS for an unprivileged Landlock ABI query. Keep native host execution explicitly trusted; the optional Docker provider is independently qualified. Revisit with an enforcing runner, hard-required filesystem rights, no unintended inherited handles, and a separate networking policy. [Probe and captured result](../research/ci/LANDLOCK_HOST_PROBE.md).
-- **Windows file/directory topology.** The current Windows directory wrapper's ordinary rename is replacing and must not substitute for the native Unix no-replace topology operation. [Microsoft's handle-relative rename information](https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_rename_info) is a candidate, not qualified coverage. Require real local NTFS checks for case, reparses, occupied targets, open handles and interrupted writes; keep fresh materialization as the safe alternative.
-- **Beyond same-format signed Git commits.** Explicit signed-commit preservation now round-trips same-format histories. Signed tags, merge tags, and alternative Git ref storage remain separate compatibility work; never strip signatures or infer trust from preservation. [Qualified scope](../subsystems/exchange/GIT_EXCHANGE.md#opt-in-lossless-signed-commit-migration).
+- **Windows topology beyond ordinary files and directories.** Native NTFS now qualifies anchored no-replace transitions, including interrupted switch and append-only undo/redo for a file and subtree. This does not admit junctions or in-place symbolic link manipulation. Treat future explicit link support separately: preserve exact reparse type and selected destination authority without loading targets outside the proved tree.
+- **Beyond exact same-format Git signature material.** Signed commits and
+  annotated release tags now round-trip in their original Git object
+  format. [Signed release tag evidence](../research/exchange/GIT_SIGNED_RELEASE_TAGS.json).
+  Additional metadata combinations, cross-format behavior, and a user's
+  key-trust policy are separate questions. Never infer trust from storing
+  the original bytes.
 - **Combined small metadata reads.** Keeping a bounded exact wire buffer was correct but did not reliably speed full verification; the real ripgrep repeat regressed. Keep the admitted codec-context-only reuse. [Reproducer, held patch and raw samples](../research/storage/METADATA_WIRE_HOLDOUT.md).
 - **Prepared Project restore metadata.** Fixed SQLite readback and reusable verified manifest layouts reduced some warm CPU and memory, but the real long ext4 repeat regressed despite exact receipts. Keep the ordinary reader and revisit only after profiling its private installation cost. [Patches and four exact cohorts](../research/project/PROJECT_RESTORE_SQL.md).
 - **Exchange metadata reuse.** Retaining raw checked Gitoxide work buffers slowed real ext4 import; one-pass validation did not establish a whole-Project S3 gain despite selected-component promise. The wider receivers stay unchanged. [Exact held variants and datasets](../research/exchange/EXCHANGE_METADATA_HOLD.md).
@@ -43,6 +49,15 @@ Keep storage representation research separate from logical identity. Compare imm
 - **Verified query exclusions.** Reusing the already verified excluded closure preserved exact repo and Project ranges but delivered mixed real CLI timings. Retain the current evaluator; revisit for large metadata-resident histories only with repeatable end-to-end gains. [Proof and replayable patch](../research/vcs/RANGE_VERIFIED_EXCLUSION.md).
 - **Independent reflink workspace copies.** A same-device 8 MiB Linux probe returned `ENOTSUP` on the tested ext4 and tmpfs mounts with untouched empty targets; no production path changed. Qualify a real APFS, XFS or Btrfs host before considering a scoped private large-artifact copy: require distinct inodes and write isolation, reverify the complete destination before publication, and compare allocated blocks and full-workflow timing with buffered copies. Do not infer reflink availability from the OS name. [Kernel interface semantics](https://man7.org/linux/man-pages/man2/ficlone.2const.html), [reproducer](../../../../../scripts/local-reflink-probe.py), [exact probe rows](../research/storage/LOCAL_REFLINK_PROBE.jsonl).
 - **Overlapping verified S3 Project parts.** Fresh-only width two with streamed readback reduced actual RustFS median from 577 to 400 ms, won five of six pairs, and kept witnessed retries neutral, but cost 12.1 MiB more peak client memory versus the 8.5 MiB budget. Retain serial by default. Only revisit with bounded buffer/write ownership or on separately justified high-latency workloads; measure full native outcomes and apply the same fresh/witnessed distinction. [Replayable variants and evidence](../research/exchange/S3_SEGMENT_OVERLAP.md).
+- **Wider portable edit sets.** Deliberate retargeting can carry a checked
+  set onto a verified descendant, checking exact preimages in the same
+  independent owners and requiring fresh protection for the result.
+  Automatic replay across unrelated histories remains unqualified.
+  Evaluate replacing the 32-component detached edit-set envelope with
+  the Project membership budget only with bounded scratch and handle
+  use; test real large histories, multi-owner contention, process cuts,
+  and compatibility before changing its default.
+- **Global exact rename candidates for scoped reviews.** Literal names-only review can avoid unopened owners and subtrees because it does not classify renames. Detailed review needs global ambiguity across both endpoints. A checked, independently paged identity-to-path witness could narrow this IO without taking a rename guess or claiming Blob health; qualify global duplicate, moved mount, missing sibling and metadata overhead controls.
 - **Runtime artifact reclamation.** Explicit pins and portable pin backups now keep named outputs independently of a Run and recover without the source Runtime. The census remains advisory: cache/import manifests without an active Run can still have consumers. Destructive collection needs a Runtime-specific publication and reader fence, root accounting for all roles, and interruption-safe local reclamation. Do not promote an unobserved role into deletion authority.
 - **Complete segmented S3 receive.** A non-resumable streaming reader reached its part check at EOF and failed two existing native contract tests, including no emission from an invalid part. Preserve the whole-reader contract and existing resume behavior; do not infer clone results from successful selected exports. [Held patch and disposition](../research/exchange/S3_WHOLE_SEGMENT_STREAM_HELD.md).
 - **Artifact parent handle reuse.** Reusing adjacent verified parents did not help the 92-sibling target on the native-metered ext4 CI artifact fixture. Keep ordinary atomic output; revisit only with an observed descriptor-operation bottleneck. [Held patch and exact pairs](../research/ci/ARTIFACT_PARENT_GROUP.md).
@@ -82,20 +97,26 @@ Keep storage representation research separate from logical identity. Compare imm
   and attestation. A cached run using raw pointer files must not approve a
   hydrated build, and source exchange must never fetch implicitly.
 
-- **Staged link authoring and checkout transitions.** Native link recording
-  on an inactive branch is now available for portable committed file targets.
-  [Native link record](../subsystems/vcs/NATIVE_LINK_RECORD.md). Staging links
-  through the ordinary index still requires a schema fence; the staged table
-  and worktree journal admit only ordinary file modes. Qualify process cuts
-  before enabling in-place transitions. Windows literal export is not a
-  native symlink privilege claim.
+- **Beyond checked native links.** Checked Linux/macOS staging and the
+  supported journal transitions are shipped.
+  [Recursive stage receipt](../research/vcs/RECURSIVE_SAFE_LINKS_RIPGREP.json).
+  Native Windows can observe and stage checked relative links and
+  publish them to a detached output with link privileges. A literal
+  export is not a native symlink claim. In-place Windows link
+  transitions, arbitrary link chains, and directory spelling changes
+  still need exact interruption and replacement checks.
+  Restoring a committed checked link does not use the staged overlay.
+  To extend that operation to staged links, prove the target against the
+  exact overlay, recheck the index generation at the creation boundary,
+  and distinguish a staged removal from a missing working file.
 
 - **Duet merge follow-ups.** Recursive bases, pending status, long-text merging
   and uniquely exact ordinary-file moves now have focused native coverage.
   Linux checkout admits same-parent spelling changes with independent endpoints
   and no directory pruning. Both operation orders survive five process cuts.
-  Similarity-based moves, case-folding and in-place Windows file/directory
-  transitions remain outside the qualified path.
+  Similarity-based moves and general case-folded renames remain outside
+  the qualified merge path. Checked Windows file/directory topology has
+  separate journal tests.
 
 - **Large shared-clone primary projections.** The incremental bridge now
   safely copies only primary records into a private object view and uses
@@ -113,3 +134,34 @@ Keep storage representation research separate from logical identity. Compare imm
   traded away more compression. Revisit with a paged catalog and
   content-aware frame assignment, not a new default today.
   [Reproducer and raw receipt](../research/exchange/PROJECT_ARCHIVE_SEEKABLE_GEOMETRY.md).
+
+- **Persistent path-sparse editing.** Exact mounted-path manifests and
+  portable edit slices support an independent narrow export and checked
+  reapplication today. A persistent writable sparse checkout would also
+  need an explicit record of which committed paths were never
+  materialized. Do not infer a tracked deletion from an absent sparse
+  path. Compare an index overlay against a full workspace through
+  concurrent edits, dirty files, shape transitions, and interrupted
+  widening before considering it a default workspace mode. Compare
+  [Git's sparse directory entries](https://git-scm.com/docs/sparse-index.html)
+  to an overlay keyed by Ravel's exact pinned Tree, and
+  [Jujutsu's design for versioned sparse patterns](https://docs.jj-vcs.dev/v0.30.0/design/sparse-v2/)
+  to a selection receipt that survives rollback. For each candidate,
+  verify that explicitly staged data is visible even outside the current
+  materialized selection.
+
+- **Native executable closure evidence.** A selected platform command
+  and its committed file inputs are not a proof of all host tools.
+  In particular, a hash of a currently resolved PATH entry does not
+  prove the process used that inode or its original runtime libraries.
+  Compare sealed static executables, verified dependency artifacts and
+  OCI image identity separately. Require useful offline verification,
+  no inherited tool substitution, and no claim that a trusted host
+  runner has become a sandbox.
+
+- **Wider verified donors for sparse exchange.** Selected S3 workspaces
+  already reuse independently checked repeated large bodies. A separate
+  mechanism could admit a checked local donor across interrupted
+  sessions or different Projects. Measure dense duplicates, disjoint
+  inputs and small scopes, and retain exact output modes, receiver
+  memory bounds and atomic publication.

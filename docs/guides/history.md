@@ -83,7 +83,29 @@ Those options are not a general rule for reconciling arbitrary arrays.
 For a known pipeline definition, `merge --resolve-pipeline PATH` uses the
 typed pipeline merge instead of treating task declarations as unrelated
 text. Inspect the plan and run the merged pipeline before treating it as
-qualified.
+qualified. Independent changes to commands for distinct native host
+platforms can merge as whole argument vectors when the shared command,
+environment, and other execution fields are unchanged. A conflicting
+edit to one platform does not splice argument lists.
+
+For TOML manifests, preview changes to existing keys with
+`merge-toml-plan FILE --base BASE --ours OURS --theirs THEIRS`. On a matching pending merge, use
+`merge --resolve-toml FILE` to record a clean result. This merges exact
+value spans and preserves comments, ordering, and formatting outside
+them when one layout is unambiguous. It does not rewrite the whole
+manifest into a canonical format.
+
+Adding, removing, or renaming keys still requires ordinary resolution
+when the committed layouts disagree. Ordinary arrays and inline tables
+are single values. For arrays of tables, Ravel can align rows when all
+three versions have the same set of distinct string `name` values.
+Membership changes and unnamed or duplicate-name rows remain opaque.
+A single unambiguous row reordering can be retained; conflicting
+reorderings or edits to the same value are not guessed. A
+[ripgrep Cargo.toml rehearsal](../internal/development/planning/research/vcs/TOML_SPAN_MERGE_RIPGREP.json)
+recovered both values and a moved field's comment after Git's text
+merge reported a conflict. Validate the result normally: disjoint
+keys can still affect each other at build time.
 
 A conflict draft can be aborted before file application begins. Once a
 checked transition starts, use the documented continuation instead of
@@ -139,8 +161,12 @@ backup.
 at the current active tip. It does not erase the operation, roll back
 all side effects, or relocate other branches. `ravel op redo UNDO_ID`
 compensates for the specified undo. Both are guarded operations with
-their own resume or pre-application abort states. If the branch has
-advanced in the meantime, inspect the current history rather than
+their own resume or pre-application abort states. A tracked file
+can become a directory again, or a tracked subtree can become a file,
+when the recorded before and after trees and the current working
+files support the exact reversal. Unrelated changes remain in place;
+a local change in the affected subtree can block the reversal. If
+the branch has advanced, inspect the current history rather than
 assuming an old operation still describes a safe inverse.
 
 ## Exchange an exact edit without moving a branch
@@ -169,11 +195,68 @@ receiver preflight. If an edit changes file/directory topology, the
 sender must select and admit that complete root explicitly. A scoped
 patch must not stand in for a complete archive.
 
+### Turn an offline edit set into one Project proposal
+
+A portable Project slice carries selected paths from several component
+repositories and enough exact base metadata to capture the edits
+offline. After reviewing the returned patch set ID, the recipient can
+prepare the changes without staging in either owner checkout:
+
+```sh
+ravel --at project patch project-slice --snapshot BASE_SNAPSHOT \
+  --scope app:src/main.rs --scope codec:src/lib.rs --into ./authoring
+# Edit the captured files inside the component directories under ./authoring.
+ravel patch capture-project-slice ./authoring --expect-slice SLICE_ID \
+  --compact --into ./handoff
+ravel --at project patch prepare-project-set ./handoff \
+  --expect-set PATCH_SET_ID --expect BASE_SNAPSHOT -m "Apply the reviewed edit set"
+```
+
+For a wide selection, use `--paths-from FILE` instead of individual
+`--scope` flags. Supply one Project-mounted file or directory path per
+line. Standalone `patch slice` accepts the same manifest format, with
+paths relative to its repository rather than a Project. The original
+repositories are needed to create the slice; portable capture can work
+without them.
+
+To give the editor a precise place to add a file, include its absent path
+and pass `--allow-missing` at slice creation. Its parent must be an existing
+ordinary directory in the base. The slice proves that the name was absent
+and reserves that one file, not a subtree. For example, add
+`--scope app:src/new_module.rs --allow-missing` to the command above, then
+create `src/new_module.rs` under the app component's `files/` directory.
+You can leave a reservation unused. Outside names and case aliases are
+not admitted. A new file under an existing selected directory does not
+need its own reservation because the directory already sets the scope.
+The [two-repository holdout](../internal/development/planning/research/project/OFFLINE_ADDITIONS_RAVEL_QOI.json)
+created both additions with the owners offline and qualified the result
+against the newer Project.
+
+By default, the current published Snapshot must be the capture base.
+If the Project advanced, `prepare-project-set --retarget --expect CURRENT_ID`
+can carry the exact changes onto a verified descendant. Ravel checks that
+the original components still bind the same repository IDs and that each
+touched path still has its original preimage. Unlike a textual merge,
+this refuses overlapping changes. It retains unrelated edits, new
+components, and the current Manifest and policy. The prepared operation
+records the original Snapshot identity. Use the read-only
+`check-project-set` to check compatible preimages at another retained
+Snapshot without preparing any changes.
+
+Ravel verifies the entire selected patch set before installing component
+edits. It prepares new independent child Commits without moving owner
+branches, changing their staged files, or writing to their checkouts.
+The Project ref stays unchanged until publication. For a protected Project,
+run the required pipeline on that exact proposal, then attest and resume it
+as shown in the [integrated tutorial](tutorial.md). The
+[Ravel and QOI holdout](../internal/development/planning/research/project/PORTABLE_RETARGET_RAVEL_QOI.json)
+qualified offline changes while retaining an intervening app Commit and a
+newly added support component.
+
 For draft revisions, local reviews, or coordinated multi-repository
 changes, use the [Project and Change model](projects.md). For exact
 cross-branch content tracing, treat equivalence and replay plans as
 advisory evidence, not as authorization or proof of program behavior.
-
 
 On Linux and macOS, a checked link change can be replayed, undone, and
 redone through the exact journal when its destination remains valid in the

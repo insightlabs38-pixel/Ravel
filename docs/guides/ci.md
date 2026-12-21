@@ -66,8 +66,9 @@ narrow the pinned composition to the one selected component.
 | `needs` | Names of dependencies. The graph must be acyclic; a task cannot use undeclared execution order as a dependency. |
 | `directory` | Optional portable working directory within the task's prepared source. |
 | `timeout_seconds` | Task timeout in seconds, between 1 and 3,600; defaults to 300. |
-| `inputs` | Declared source paths for impact analysis and supported projections. Declaring inputs does not confine a normal trusted-host task. |
-| `outputs` | Exact relative output paths. A trailing slash declares an output tree. Invalid, case-aliased, and overlapping roots are refused. |
+| `inputs` | Exact paths in the pinned source or mounted Project view, used for impact analysis and supported projections. |
+| `inputs_only` | Give a fresh isolated native task only its declared source paths and verified dependency artifacts, without enabling cache reuse. |
+| `outputs` | Exact paths relative to the task's working directory. A trailing slash declares an output tree. Invalid, case-aliased, and overlapping roots are refused. |
 | `environment` | Explicit task environment strings with bounded admissible names and values. This is part of the definition, not a secret store. |
 | `image` | A supported OCI image pinned by digest. OCI pipelines require an image for every task and cannot fall back to host execution. |
 | `isolated_jobs` | Opt into parallel private checkouts for eligible providers with 2–8 workers. |
@@ -106,6 +107,32 @@ definition. Do not grant host execution merely because an exchange
 or signature independently verified the bytes. See
 [architecture and trust](../reference/architecture.md).
 
+On supported native isolated runners, set `inputs_only = true` and give
+`inputs` the exact ordinary source paths a task needs. They are relative
+to the pinned repository root or to the composed Project mount layout.
+A task with a named working directory must declare a source path that
+provides that directory. A task at the root can leave the input list
+empty when it only consumes checked dependency outputs. The task still
+runs fresh, and its Run records the exact projection. Do not treat this
+as isolation from the rest of the host.
+
+Supported Unix focused Project Runs can capture only the union of the
+selected tasks' declared inputs when every selected task uses a supported
+native projection. Omitted owners can remain offline. A focused Run
+cannot approve a protected update. A full Run still performs its normal
+Snapshot capture before narrowing each scoped task's private checkout.
+The [Ravel and QOI holdout](../internal/development/planning/research/ci/SCOPED_FRESH_NATIVE_INPUTS_RAVEL_QOI.json)
+records the exact selected bytes and independent fresh outputs.
+
+For native Windows trusted-host Runs, a complete source checkout can
+include a checked relative link within its own component. Windows must
+permit creating the links, and a pinned Task still receives its exact
+committed source rather than the owner's current checkout. Declared-only
+input views retain ordinary selected paths and do not follow links.
+The [native fixture](../internal/development/planning/qualification/WINDOWS_CHECKED_RUN_LINKS.json)
+compared exact outputs for serial, full isolated, and ordinary declared
+Project tasks; none granted protected Project release authority.
+
 ## Schedule independent tasks and charge real constraints separately
 
 Without isolated jobs, start from the provider's ordinary serial behavior.
@@ -115,13 +142,28 @@ completes with verified bytes. Two jobs accidentally producing the
 same conflicting path do not acquire a well-defined order by being
 listed consecutively in TOML.
 
-This example demonstrates two independent producers and a consumer:
+The two producer tasks have no dependency edge between them. The
+consumer waits for **both** verified outputs. Resource admission can
+still serialize the producers even though the DAG allows them to overlap.
+
+```mermaid
+flowchart LR
+    L["compile-left"] -->|left.txt| A["assemble"]
+    R["compile-right"] -->|right.txt| A
+    A --> O["result.txt"]
+```
+
+The complete definition also shows independent admission for each task's checkout:
 
 ```toml
 schema = 1
 name = "assembly"
 isolated_jobs = 3
 resource_capacity = 3
+
+[isolated_checkout]
+entries = 10000
+bytes = 67108864
 
 [[tasks]]
 name = "compile-left"
@@ -141,6 +183,16 @@ needs = ["compile-left", "compile-right"]
 argv = ["/bin/sh", "-ec", "cat left.txt right.txt > result.txt"]
 outputs = ["result.txt"]
 ```
+
+The default per-task checkout allowance is 100,000 entries and 2 GiB.
+The optional `[isolated_checkout]` table replaces those two limits for
+this exact pipeline. It charges the private source copy and the dependency
+files and directories added to it. A task stopped by checkout admission
+does not launch its program. Use declared source projections when a task
+only needs part of a large tree; raise the allowance when the full input
+is genuinely required. This is not a disk quota for the program, a cap
+on all concurrent checkouts combined, or the separate output-artifact
+budget. The scheduler's `resource_capacity` is independent of this table.
 
 On Linux and macOS, supported full-source isolated tasks preserve
 checked file and directory links from the exact pinned checkout. Each
@@ -165,6 +217,30 @@ peak compiler overlap while increasing elapsed time. The
 overlap windows and checks the verified output IDs for weighted and
 unweighted graphs. It is more informative than timing an isolated
 sleep or assuming a nominal worker count controls memory use.
+
+### Select the native program by host
+
+A task can declare a different direct argument vector on Linux, macOS,
+or Windows. Ravel uses the matching entry from `argv_by_platform`.
+When there is no matching entry, it uses `argv`. This example writes
+the same CRLF-terminated bytes with the native tools of each host.
+
+```toml
+schema = 1
+name = "portable-example"
+
+[[tasks]]
+name = "write"
+argv = ["/bin/sh", "-ec", "printf 'portable\\r\\n' > result.txt"]
+argv_by_platform.windows = ['powershell', '-NoLogo', '-NoProfile', '-NonInteractive', '-Command', "[IO.File]::WriteAllText((Join-Path (Get-Location) 'result.txt'), ('portable' + [Environment]::NewLine))"]
+outputs = ["result.txt"]
+```
+
+The committed definition identifies all declared alternatives, and the
+Run receipt records the selected host and command set. This records the
+arguments chosen for native work, not a fingerprint of every host tool.
+An override is for ordinary trusted-host execution. It does not enable
+cache reuse, OCI execution, or the restricted Linux provider.
 
 ## Inspect, stop, and qualify the right Run
 

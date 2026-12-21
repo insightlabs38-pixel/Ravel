@@ -2,6 +2,79 @@
 
 [All `project` reference sections](project.md)
 
+## `ravel project unframe-bundle`
+
+```text
+Reconstruct and deep-check the exact canonical Project bundle
+
+Usage: ravel project unframe-bundle [OPTIONS] --into <INTO> <INPUT>
+
+Arguments:
+  <INPUT>  Existing raw or family-framed Project archive, according to the command
+
+Options:
+      --at <AT>
+          Directory from which to resolve repository and project context
+      --into <INTO>
+          Write to a new archive path without replacing an existing file
+      --byte-budget <BYTE_BUDGET>
+          Admit this many exact decoded native object bytes
+      --json
+          Emit versioned JSON instead of human-readable output
+      --object-budget <OBJECT_BUDGET>
+          Bound the number of typed records in the complete archive
+      --directory-budget <DIRECTORY_BUDGET>
+          Limit the decoded frame directory independently of payload admission
+      --reconstruction-metadata <RECONSTRUCTION_METADATA>
+          Bound retained reconstruction index and verifier metadata
+  -h, --help
+          Print help
+```
+
+
+## `ravel project bundle`
+
+```text
+Export a published Snapshot and its complete portable ancestor closure
+
+Usage: ravel project bundle [OPTIONS] --into <INTO> [SNAPSHOT]
+
+Arguments:
+  [SNAPSHOT]  [default: main]
+
+Options:
+      --at <AT>                        Directory from which to resolve repository and project context
+      --into <INTO>                    
+      --compact                        Use the original single-frame compact representation for compatibility
+      --json                           Emit versioned JSON instead of human-readable output
+      --raw                            Keep the original uncompressed wire format instead of selecting automatically
+      --byte-budget <BYTE_BUDGET>      Independently admit this many decoded native object bytes
+      --object-budget <OBJECT_BUDGET>  Maximum typed objects across the full archive (default: one million)
+  -h, --help                           Print help
+```
+
+
+## `ravel project bundle-refs`
+
+```text
+Export all or selected published refs and their exact ancestor closure
+
+Usage: ravel project bundle-refs [OPTIONS] --into <INTO>
+
+Options:
+      --at <AT>                        Directory from which to resolve repository and project context
+      --primary <PRIMARY>              [default: main]
+      --include-ref <REFS>             Exact published name to include; repeat and include the primary
+      --json                           Emit versioned JSON instead of human-readable output
+      --into <INTO>                    
+      --compact                        Use the original single-frame compact representation for compatibility
+      --raw                            Keep the original uncompressed wire format instead of selecting automatically
+      --byte-budget <BYTE_BUDGET>      Independently admit this many decoded native object bytes
+      --object-budget <OBJECT_BUDGET>  Maximum typed objects across the full archive (default: one million)
+  -h, --help                           Print help
+```
+
+
 ## `ravel project verify-bundle-refs`
 
 ```text

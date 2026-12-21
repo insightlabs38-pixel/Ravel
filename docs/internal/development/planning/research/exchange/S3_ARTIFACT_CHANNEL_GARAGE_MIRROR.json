@@ -1,0 +1,22 @@
+{
+  "engine": "f73602d38098470eefb8cebc5ac665d2b966eab2dced73aa38db4d2836498cd4",
+  "provider": "Garage 2.6.0 independently verified SHA-256 c270bd65431ca32f0b0d5df23bab71e3b64a08517fdf9037968f146ed17c51c7.",
+  "scenario": "Seed only five exact immutable and channel records from the isolated RustFS fixture into a fresh Garage namespace. No real cloud service or credentials.",
+  "result": "Read and reconcile the existing exact channel without writing a new alias or payload; explicitly attempting a new named channel refused after the provider ignored the disposable conditional-write check, even though the immutable backup already existed. The previous channel remained identical and the refused name stayed absent. Recovered outputs matched the original verified sample while the original Runtime and local portable file were offline.",
+  "script": "scripts/s3-pin-channel-mirror-holdout.sh RAVEL SAMPLE GARAGE scripts/qualify-garage.sh (inside the isolated RustFS fixture).",
+  "receipt": {
+    "channel": {
+      "backup": "1aa6ce37816647c3267b99120b59ebb794d2eb9d2c0884539cc5069e54345cb6",
+      "generation": "546907c0-d9ef-4119-964f-31736fef9ef2",
+      "name": "live",
+      "payload_verified": false,
+      "remote": "2f2a936d-878d-4694-bee6-0014f624188b"
+    },
+    "exact_independent_recovery_with_source_offline": true,
+    "existing_channel_unmodified": true,
+    "mirrored_objects": 5,
+    "provider": "Garage 2.6.0",
+    "same_backup_reconcile_no_mutable_write": true,
+    "unguarded_new_channel_refused": true
+  }
+}

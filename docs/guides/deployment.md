@@ -18,6 +18,19 @@ means that the supervisor has actually prepared and accepted it. A
 desired generation can fail to activate, so inspect both fields before
 telling someone which bytes are available.
 
+A promotion request and observed serving state follow different paths.
+If the supervisor cannot activate the candidate, the last healthy
+generation can keep serving while the failed candidate remains visible.
+
+```mermaid
+flowchart LR
+    R["Verified release"] --> D["Desired generation"]
+    D --> C{"Can it activate?"}
+    C -->|yes| S["New serving generation"]
+    C -->|no| K["Keep last healthy generation"]
+    C -->|no| E["Record the activation problem"]
+```
+
 A good operational handoff records the Project Snapshot ID, exact Run,
 release or generation ID, and the observed endpoint. A new build on
 the same branch or a renamed output directory does not identify the
@@ -25,6 +38,9 @@ same release. Use `project rollout trace` to see the pinned source
 composition and artifact relationships behind a recorded generation;
 `trace-pin`, `trace-change-set`, and `trace-artifact` answer historical
 containment questions without changing the serving pointer.
+Local status reports a compatible supervisor separately from HTTP health.
+An unavailable or contested observation does not grant release authority
+or imply a deployment failure.
 
 ## Rehearse a static rollout
 
@@ -88,8 +104,8 @@ If the intended pipeline definition changes, inspect it as a new
 input rather than silently treating its path as proof of sameness.
 `follow-status` shows the recorded cursor and result;
 `unfollow` stops automatic promotion without swapping the current
-generation. A short status inspection is different from endlessly
-rerunning CI after a failed build.
+generation. Use status to inspect a recorded failure without launching
+another Run.
 
 On supported providers, an update must prepare and validate its
 generation before replacing the last healthy route. A failed build
@@ -129,7 +145,25 @@ Choose the backup matching the intended recovery:
 - `project rebuild-release-archive` tests the selected build's
   reproducibility from recovered source. It distinguishes matching
   artifact bytes from a successful execution that produced a different
-  result.
+  result. A trusted native Pipeline can record portable per-platform
+  command alternatives. The archive records the original host and command
+  set, and the rebuild receipt identifies the one actually used. The
+  [recovery guide](recovery.md) explains output comparison with either
+  the complete archive or a sealed source-only capsule.
+
+To answer whether an exact component revision reached any published
+Project ref, pending Change Set, or recorded rollout generation, run:
+
+```sh
+ravel project delivery web --commit NATIVE_COMMIT --ref main --carries
+```
+
+The report separates exact native ancestry from copied or reverted
+changes. A generation may be recorded as serving even when its local
+supervisor has stopped, so the report keeps that durable record separate
+from a live observation. It does not make an HTTP request or verify
+service availability. See the [command reference](../reference/commands/project.md)
+for retention, filters and continuation options.
 
 These mechanisms roll back application *delivery*, not database
 schema, persistent volumes, or business state. This local listener is
