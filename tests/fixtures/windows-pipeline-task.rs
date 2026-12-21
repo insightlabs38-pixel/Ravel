@@ -10,6 +10,10 @@ fn main() -> io::Result<()> {
     match env::args().nth(1).as_deref() {
         Some("write") => fs::write("result.txt", b"candidate\r\n"),
         Some("read") => io::stdout().write_all(&fs::read("result.txt")?),
+        Some("focused-copy") => {
+            let path = env::args().nth(2).ok_or_else(|| io::Error::other("missing input"))?;
+            fs::write("result.txt", fs::read(path)?)
+        }
         Some("lfs-input") => {
             let hydrated = fs::read("hydrate.bin")?;
             let pointer = fs::read("pointer.bin")?;

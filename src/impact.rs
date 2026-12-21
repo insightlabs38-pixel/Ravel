@@ -54,6 +54,50 @@ pub struct ImpactTask {
     pub trigger: Option<String>,
 }
 
+/// Bind focused work to the exact pinned plan and its prerequisite closure.
+#[cfg(any(unix, all(windows, feature = "windows-host")))]
+pub(crate) fn validate_focused_selection(
+    plan: &PipelinePlan,
+    impact: &Impact,
+    local_docker: bool,
+) -> io::Result<()> {
+    if local_docker != plan.definition.uses_oci()
+        || impact.target != plan.history.to_string()
+        || impact.pipeline != plan.pipeline.to_string()
+        || impact.tasks.len() != plan.order.len()
+        || !impact
+            .tasks
+            .iter()
+            .zip(&plan.order)
+            .all(|(task, name)| task.name == *name)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "focused Run selection does not match its pinned pipeline and provider",
+        ));
+    }
+    let selected: std::collections::BTreeSet<_> = impact
+        .tasks
+        .iter()
+        .filter(|t| t.selected)
+        .map(|t| t.name.as_str())
+        .collect();
+    if (impact.full && selected.len() != plan.order.len())
+        || plan
+            .definition
+            .tasks
+            .iter()
+            .filter(|t| selected.contains(t.name.as_str()))
+            .any(|task| !task.needs.iter().all(|dep| selected.contains(dep.as_str())))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "focused Run selection omits required tasks",
+        ));
+    }
+    Ok(())
+}
+
 /// Select only explicitly approved roots and their declared transitive
 /// dependencies. Safe task isolation needs a fresh checkout for each task.
 #[cfg(any(unix, all(windows, feature = "windows-host")))]

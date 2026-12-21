@@ -43,6 +43,7 @@ pub(super) struct ScheduleInput<'a> {
     pub id: Uuid,
     pub jobs: u8,
     pub focus: Option<&'a crate::impact::Impact>,
+    pub skip_reason: &'static str,
 }
 
 pub(super) fn schedule(
@@ -58,6 +59,7 @@ pub(super) fn schedule(
         id,
         jobs,
         focus,
+        skip_reason,
     } = input;
     let tasks = plan
         .order
@@ -128,7 +130,7 @@ pub(super) fn schedule(
                     "queued",
                     "blocked",
                     None,
-                    Some(crate::run_store::PREVIEW_SKIP_REASON),
+                    Some(skip_reason),
                 )?;
                 *status = State::Skipped;
             }

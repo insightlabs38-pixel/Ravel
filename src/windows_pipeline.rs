@@ -82,6 +82,7 @@ fn admit_windows_definition(plan: &PipelinePlan, scope: RunScope<'_>) -> io::Res
             RunScope::Full
                 | RunScope::WindowsProjectSnapshot(_)
                 | RunScope::ProposalPreview(..)
+                | RunScope::Focused(..)
                 | RunScope::GitlinkInputs(_)
                 | RunScope::LfsInputs(_)
         ) || plan
@@ -114,6 +115,24 @@ impl RunStore {
         materialize: impl FnOnce(&Path) -> io::Result<()>,
     ) -> io::Result<RunReceipt> {
         self.run_windows_scoped(plan, RunScope::LfsInputs(inputs), None, materialize)
+    }
+
+    pub fn run_windows_focused(
+        &self,
+        plan: &PipelinePlan,
+        selection: &crate::impact::Impact,
+        materialize: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> io::Result<RunReceipt> {
+        if plan.definition.isolated_jobs.is_none() {
+            return Err(bad("focused Windows Runs require isolated task checkouts"));
+        }
+        crate::impact::validate_focused_selection(plan, selection, false)?;
+        self.run_windows_scoped(
+            plan,
+            RunScope::Focused(selection, &[], None),
+            None,
+            materialize,
+        )
     }
 
     /// Run a frozen native Windows pipeline. The caller must select
@@ -249,6 +268,25 @@ impl RunStore {
         {
             return Err(io::Error::other("Run changed before Windows launch"));
         }
+        let skip_reason = if matches!(scope, RunScope::ProposalPreview(..)) {
+            crate::run_store::PREVIEW_SKIP_REASON
+        } else {
+            crate::run_store::IMPACT_SKIP_REASON
+        };
+        if scope
+            .task_selection()
+            .is_some_and(|impact| impact.tasks.iter().all(|task| !task.selected))
+        {
+            if self.cancellation_requested(id)? {
+                finish(self, id, "cancelled", Some("cancelled by request"))?;
+            } else {
+                for task in &plan.order {
+                    attempt(&db, id, task, "queued", "blocked", None, Some(skip_reason))?;
+                }
+                finish(self, id, "succeeded", None)?;
+            }
+            return self.receipt(id);
+        }
         let captured = run.join("source");
         if let Err(error) = materialize(&captured) {
             finish(self, id, "failed", Some("source materialization failed"))?;
@@ -269,6 +307,7 @@ impl RunStore {
                     id,
                     jobs,
                     focus: scope.task_selection(),
+                    skip_reason,
                 },
             );
         }

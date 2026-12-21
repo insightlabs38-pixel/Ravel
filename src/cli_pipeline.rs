@@ -1315,7 +1315,6 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
                 if !trusted_host
                     || *docker
                     || source.proposal.is_some()
-                    || focus_from.is_some()
                     || observed_from.is_some()
                     || !depfile.is_empty()
                     || *reuse
@@ -1329,36 +1328,57 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
                     ));
                 }
                 let context = Source::context(cli, source.snapshot.is_some())?;
-                let receipt = match &context {
-                    Source::Native(repo) => {
-                        if source.component.is_some() {
-                            return Err(bad("a Windows Project component requires --snapshot"));
-                        }
-                        let plan = context.plan(source)?;
-                        RunStore::open(&context.metadata(), true)?
-                            .with_artifact_byte_budget(*output_budget)
-                            .run_windows_trusted(&plan, *retry_of, |at| {
-                                repo.materialize(&Revision::Commit(plan.history), at)
-                                    .map(|_| ())
-                            })?
+                let receipt = if let Some(base) = focus_from {
+                    if matches!(&context, Source::Native(_)) && source.component.is_some() {
+                        return Err(bad("a Windows Project component requires --snapshot"));
                     }
-                    Source::Project(project) => {
-                        let selector = source
-                            .snapshot
-                            .as_ref()
-                            .ok_or_else(|| bad("a Windows Project Run requires --snapshot"))?;
-                        let component = source
-                            .component
-                            .as_deref()
-                            .ok_or_else(|| bad("a Windows Project Run requires --component"))?;
-                        RunStore::run_windows_project_snapshot_with_retry(
-                            project,
-                            selector,
-                            component,
-                            &source.path,
-                            *output_budget,
-                            *retry_of,
-                        )?
+                    if retry_of.is_some() {
+                        return Err(bad("a focused Run cannot retry a full Run"));
+                    }
+                    let plan = context.plan(source)?;
+                    let impact = context.impact(source, base, Some(plan.history))?;
+                    RunStore::open(&context.metadata(), true)?
+                        .with_artifact_byte_budget(*output_budget)
+                        .run_windows_focused(&plan, &impact, |at| match &context {
+                            Source::Native(repo) => repo
+                                .materialize(&Revision::Commit(plan.history), at)
+                                .map(|_| ()),
+                            Source::Project(project) => project
+                                .materialize_snapshot(&SnapshotSelector::Id(plan.history), at)
+                                .map(|_| ()),
+                        })?
+                } else {
+                    match &context {
+                        Source::Native(repo) => {
+                            if source.component.is_some() {
+                                return Err(bad("a Windows Project component requires --snapshot"));
+                            }
+                            let plan = context.plan(source)?;
+                            RunStore::open(&context.metadata(), true)?
+                                .with_artifact_byte_budget(*output_budget)
+                                .run_windows_trusted(&plan, *retry_of, |at| {
+                                    repo.materialize(&Revision::Commit(plan.history), at)
+                                        .map(|_| ())
+                                })?
+                        }
+                        Source::Project(project) => {
+                            let selector = source
+                                .snapshot
+                                .as_ref()
+                                .ok_or_else(|| bad("a Windows Project Run requires --snapshot"))?;
+                            let component = source
+                                .component
+                                .as_deref()
+                                .ok_or_else(|| bad("a Windows Project Run requires --component"))?;
+                            RunStore::run_windows_project_snapshot_with_retry(
+                                project,
+                                selector,
+                                component,
+                                &source.path,
+                                *output_budget,
+                                *retry_of,
+                            )?
+                        }
                     }
                 };
                 print(cli, &receipt)?;

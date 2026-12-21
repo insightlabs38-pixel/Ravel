@@ -1360,3 +1360,120 @@ fn native_windows_project_lfs_run_replaces_only_private_mounted_files() {
     );
     assert_eq!(project.snapshot_ref(&main).unwrap(), Some(snapshot));
 }
+
+#[test]
+fn native_windows_focused_project_runs_keep_exact_task_scope_and_skip_unchanged_capture() {
+    use ravel::{
+        project::{ComponentSpec, Project},
+        selector::Revision,
+    };
+    use std::collections::BTreeMap;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("project");
+    fs::create_dir(&root).unwrap();
+    let project = Project::initialize(&root, "impact").unwrap();
+    let exe = fixture(temp.path());
+    let definition = format!(
+        "schema=1\nname='windows-focus'\nisolated_jobs=2\n         [[tasks]]\nname='app'\nargv=[{exe},'focused-copy','app/input.txt']\ninputs=['app/input.txt']\noutputs=['result.txt']\n         [[tasks]]\nname='docs'\nargv=[{exe},'focused-copy','docs/input.txt']\ninputs=['docs/input.txt']\noutputs=['result.txt']\n"
+    );
+    let main = "main".parse().unwrap();
+    let mut app = None;
+    for name in ["app", "docs"] {
+        let path = temp.path().join(name);
+        fs::create_dir(&path).unwrap();
+        let repo = Repository::initialize(&path).unwrap();
+        fs::write(path.join("input.txt"), b"old").unwrap();
+        repo.stage_files(vec!["input.txt".parse().unwrap()])
+            .unwrap();
+        write_plan(&repo, &path, &definition);
+        project
+            .add_component(
+                &repo,
+                ComponentSpec {
+                    name: name.into(),
+                    mount: name.into(),
+                    role: "source".into(),
+                    requires: vec![],
+                },
+            )
+            .unwrap();
+        if name == "app" {
+            app = Some((path, repo));
+        }
+    }
+    let capture = |before, overrides: &BTreeMap<String, Revision>| {
+        let intent = project.prepare_snapshot(&main, before, overrides).unwrap();
+        project.resume_snapshot(intent.operation).unwrap().id
+    };
+    let baseline = capture(None, &BTreeMap::new());
+    let (path, repo) = app.unwrap();
+    fs::write(path.join("input.txt"), b"only changed app").unwrap();
+    repo.stage_files(vec!["input.txt".parse().unwrap()])
+        .unwrap();
+    write_plan(&repo, &path, &definition);
+    let tip = repo.inspect_revision(&Revision::Current).unwrap().id;
+    let target = capture(
+        Some(baseline),
+        &BTreeMap::from([("app".into(), Revision::Commit(tip))]),
+    );
+    let run = |base: ravel::object::ObjectId| {
+        let raw = Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .arg("--at")
+            .arg(&root)
+            .args([
+                "--json",
+                "pipeline",
+                "run",
+                "pipeline.toml",
+                "--snapshot",
+                &target.to_string(),
+                "--component",
+                "app",
+                "--focus-from",
+                &base.to_string(),
+                "--trusted-host",
+            ])
+            .output()
+            .unwrap();
+        assert!(raw.status.success(), "{raw:?}");
+        serde_json::from_slice::<Value>(&raw.stdout).unwrap()["run"].clone()
+    };
+    let selected = run(baseline);
+    assert_eq!(selected["state"], "succeeded");
+    assert_eq!(selected["full_coverage"], false);
+    let selected_id = selected["id"].as_str().unwrap().parse().unwrap();
+    let store = ravel::run_store::RunStore::open_read_only(&root.join(".ravel-project")).unwrap();
+    let artifacts = store.run_artifacts(selected_id).unwrap();
+    assert_eq!(artifacts.len(), 1);
+    assert_eq!(artifacts[0].0, "app");
+    let into = temp.path().join("export");
+    store
+        .materialize_artifact(artifacts[0].1.id.parse().unwrap(), &into)
+        .unwrap();
+    assert_eq!(
+        fs::read(into.join("result.txt")).unwrap(),
+        b"only changed app"
+    );
+    assert!(
+        selected["attempts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| { row["task"] == "docs" && row["state"] == "skipped" })
+    );
+
+    fs::rename(temp.path().join("docs"), temp.path().join("docs-offline")).unwrap();
+    let unchanged = run(target);
+    assert_eq!(unchanged["state"], "succeeded");
+    assert_eq!(unchanged["full_coverage"], false);
+    assert!(
+        unchanged["attempts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["state"] == "skipped")
+    );
+    let unchanged_id = unchanged["id"].as_str().unwrap().parse().unwrap();
+    assert!(store.run_artifacts(unchanged_id).unwrap().is_empty());
+    assert_eq!(project.snapshot_ref(&main).unwrap(), Some(target));
+}
