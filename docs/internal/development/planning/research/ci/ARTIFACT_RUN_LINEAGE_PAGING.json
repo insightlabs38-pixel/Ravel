@@ -1,0 +1,19 @@
+{
+  "experiment": "reverse artifact provenance across 300 native Runs and a later insertion",
+  "notes": "The cursor identifies one artifact's retained exact Run, task and attempt, not a global snapshot. Source rows follow the current Run page; generation and retention-pin contexts have separate limits.",
+  "platform": "native Linux x86-64",
+  "reproduce": "python3 scripts/artifact-lineage-pages-holdout.py RAVEL --runs 300",
+  "result": {
+    "artifact": "8bb9ab2df96937b7ad8a0ec43c96d62d7a3a7387550f9fba579096ce647ebac0",
+    "cache_reuse_provenance_checked": true,
+    "exact_output_sha256": "332c4714d12caf121e9fe76bb61b67e3b49a85ab464886b277695ac5d46a79f6",
+    "initial_latest_run": "5dc16877-14da-49f3-a948-5b1d7ca41131",
+    "input": "Ravel README.md",
+    "newer_run": "55b0ae0f-f23d-4fb0-95f5-41e45cb97771",
+    "newer_run_did_not_shift_continuation": true,
+    "oldest_producing_run": "e68bc3bd-8743-4d0f-b46f-15671de2a45a",
+    "output_verified_independently": true,
+    "pages": 14,
+    "stable_run_links": 300
+  }
+}

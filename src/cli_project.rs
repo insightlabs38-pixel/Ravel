@@ -376,6 +376,9 @@ pub(super) struct ArtifactLineageArgs {
     id: ObjectId,
     #[arg(long, default_value_t = 20)]
     limit: usize,
+    /// Continue after the exact artifact Run link returned on the previous page.
+    #[arg(long)]
+    after_run: Option<ravel::artifact_lineage::ArtifactRunCursor>,
     /// Also consider inactive retained rollout generations, within a bounded scan.
     #[arg(long)]
     history: bool,
@@ -1720,10 +1723,21 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
             trace.examined, trace.stats.commits
         );
     }
-    if let ProjectCommand::ArtifactLineage(ArtifactLineageArgs { id, limit, history }) = command {
+    if let ProjectCommand::ArtifactLineage(ArtifactLineageArgs {
+        id,
+        limit,
+        history,
+        after_run,
+    }) = command
+    {
         let root = Roots::discover_project(&at)?
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no enclosing Ravel Project"))?;
-        let trace = Project::open_read_only(&root)?.artifact_lineage(*id, *limit, *history)?;
+        let trace = Project::open_read_only(&root)?.artifact_lineage_page(
+            *id,
+            *limit,
+            *history,
+            after_run.as_ref(),
+        )?;
         if cli.json {
             return writeln!(out, "{}", json!({"schema":1,"artifact_lineage":trace}));
         }
@@ -1767,8 +1781,14 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
                 row.rollout, row.generation, row.service, row.desired, row.recorded_serving
             )?;
         }
-        if trace.more_run_links || trace.more_generation_rows {
-            writeln!(out, "More links may exist outside the reported bounds.")?;
+        if let Some(next) = trace.next_runs_after {
+            writeln!(out, "More Run links: continue with --after-run {next}.")?;
+        }
+        if trace.more_generation_rows {
+            writeln!(
+                out,
+                "More generation links may exist; use project rollout trace-artifact to page them."
+            )?;
         }
         return Ok(());
     }

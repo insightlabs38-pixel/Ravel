@@ -352,6 +352,9 @@ pub(super) struct StandaloneArtifactLineageArgs {
     id: ravel::object::ObjectId,
     #[arg(long, default_value_t = 20)]
     limit: usize,
+    /// Continue after the exact artifact Run link returned on the previous page.
+    #[arg(long)]
+    after_run: Option<ravel::artifact_lineage::ArtifactRunCursor>,
     /// Also consider inactive retained deployment generations.
     #[arg(long)]
     history: bool,
@@ -1911,10 +1914,15 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
                 )
             }
         }
-        PipelineCommand::ArtifactLineage(StandaloneArtifactLineageArgs { id, limit, history }) => {
+        PipelineCommand::ArtifactLineage(StandaloneArtifactLineageArgs {
+            id,
+            limit,
+            history,
+            after_run,
+        }) => {
             let context = Source::context(cli, false)?;
             let report = RunStore::open_read_only(&context.metadata())?
-                .standalone_artifact_lineage(*id, *limit, *history)?;
+                .standalone_artifact_lineage_page(*id, *limit, *history, after_run.as_ref())?;
             let mut out = io::stdout().lock();
             if cli.json {
                 return writeln!(out, "{}", json!({"schema":1,"artifact_lineage":report}));
@@ -1947,8 +1955,14 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
                     generation.recorded_last_healthy
                 )?;
             }
-            if report.more_run_links || report.more_generation_rows || report.more_retention_pins {
-                writeln!(out, "Some recorded matches exceeded the requested limit.")?;
+            if let Some(next) = report.next_runs_after {
+                writeln!(out, "More Run links: continue with --after-run {next}.")?;
+            }
+            if report.more_generation_rows || report.more_retention_pins {
+                writeln!(
+                    out,
+                    "Some generation or pin matches exceeded the requested limit."
+                )?;
             }
             writeln!(
                 out,

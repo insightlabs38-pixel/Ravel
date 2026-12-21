@@ -10,10 +10,51 @@ use crate::{
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
-use std::{collections::BTreeMap, io};
+use std::{collections::BTreeMap, fmt, io, str::FromStr};
 use uuid::Uuid;
 
 const ROLLOUT_SCAN: usize = 4096;
+
+/// An exact artifact-provenance link, not merely a Run. Multiple tasks
+/// in one Run can all produce the same verified artifact identity.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ArtifactRunCursor {
+    run: Uuid,
+    task: String,
+    attempt: u32,
+}
+
+impl FromStr for ArtifactRunCursor {
+    type Err = io::Error;
+    fn from_str(input: &str) -> io::Result<Self> {
+        let mut fields = input.split(':');
+        let run = fields
+            .next()
+            .and_then(|part| part.parse::<Uuid>().ok())
+            .filter(|id| !id.is_nil());
+        let task = fields
+            .next()
+            .filter(|name| crate::project_manifest::valid_name(name));
+        let attempt = fields
+            .next()
+            .and_then(|part| part.parse::<u32>().ok())
+            .filter(|n| *n != 0);
+        match (run, task, attempt, fields.next()) {
+            (Some(run), Some(task), Some(attempt), None) => Ok(Self {
+                run,
+                task: task.into(),
+                attempt,
+            }),
+            _ => Err(invalid("artifact run cursor must be RUN:TASK:ATTEMPT")),
+        }
+    }
+}
+
+impl fmt::Display for ArtifactRunCursor {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(out, "{}:{}:{}", self.run, self.task, self.attempt)
+    }
+}
 
 #[derive(Debug, Serialize)]
 pub struct ArtifactLineage {
@@ -23,6 +64,8 @@ pub struct ArtifactLineage {
     pub sources: Vec<ArtifactSource>,
     pub generations: Vec<ArtifactGenerationLink>,
     pub more_run_links: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_runs_after: Option<String>,
     pub more_generation_rows: bool,
     pub retention_pins: Vec<String>,
     pub more_retention_pins: bool,
@@ -104,6 +147,16 @@ impl Project {
         limit: usize,
         history: bool,
     ) -> io::Result<ArtifactLineage> {
+        self.artifact_lineage_page(id, limit, history, None)
+    }
+
+    pub fn artifact_lineage_page(
+        &self,
+        id: ObjectId,
+        limit: usize,
+        history: bool,
+        after: Option<&ArtifactRunCursor>,
+    ) -> io::Result<ArtifactLineage> {
         if !(1..=256).contains(&limit) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -118,8 +171,8 @@ impl Project {
             files,
             runs,
             source_ids,
-            more_run_links,
-        } = runtime_links(&runtime, id, limit)?;
+            next_runs_after,
+        } = runtime_links(&runtime, id, limit, after)?;
         let (retention_pins, more_retention_pins) = retention_pins(&runtime, id, limit)?;
         let (generations, more_generation_rows) =
             generation_links(&runtime, self.info().id, id, history, limit)?;
@@ -171,7 +224,8 @@ impl Project {
             runs,
             sources,
             generations,
-            more_run_links,
+            more_run_links: next_runs_after.is_some(),
+            next_runs_after,
             more_generation_rows,
             retention_pins,
             more_retention_pins,
@@ -184,10 +238,79 @@ struct RuntimeLinks {
     files: usize,
     runs: Vec<ArtifactRunLink>,
     source_ids: BTreeMap<String, String>,
-    more_run_links: bool,
+    next_runs_after: Option<String>,
 }
 
-fn runtime_links(runtime: &Connection, id: ObjectId, limit: usize) -> io::Result<RuntimeLinks> {
+type ProvenanceLink = (String, String, u32);
+
+/// Preserve the established newest-first order and the legacy no-sequence
+/// tail. Resolve the cursor against the same artifact, in this transaction.
+fn select_links(
+    runtime: &Connection,
+    id: ObjectId,
+    limit: usize,
+    after: Option<&ArtifactRunCursor>,
+) -> io::Result<Vec<ProvenanceLink>> {
+    let has_order = table(runtime, "ordered_runs")?;
+    let (sequence, join) = if has_order {
+        (
+            "COALESCE(o.sequence,0)",
+            "LEFT JOIN ordered_runs o ON o.run=p.run",
+        )
+    } else {
+        ("CAST(0 AS INTEGER)", "")
+    };
+    let anchor = after
+        .map(|cursor| {
+            let lookup = format!(
+                "SELECT {sequence} FROM artifact_provenance p {join}
+                 WHERE p.artifact=?1 AND p.run=?2 AND p.task=?3 AND p.attempt=?4"
+            );
+            let run = cursor.run.to_string();
+            let position: i64 = runtime
+                .query_row(
+                    &lookup,
+                    params![&id.0[..], run, cursor.task, cursor.attempt],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(sql_error)?
+                .ok_or_else(|| {
+                    invalid("artifact run cursor does not name a retained link for this artifact")
+                })?;
+            Ok::<_, io::Error>((position, run, cursor.task.as_str(), cursor.attempt))
+        })
+        .transpose()?;
+    let reference = anchor.as_ref();
+    let query = format!(
+        "SELECT p.run,p.task,p.attempt FROM artifact_provenance p {join}
+         WHERE p.artifact=?1 AND (?3 IS NULL OR {sequence} < ?3 OR
+              ({sequence} = ?3 AND (p.run,p.task,p.attempt) > (?4,?5,?6)))
+         ORDER BY {sequence} DESC,p.run,p.task,p.attempt LIMIT ?2"
+    );
+    let mut rows = runtime.prepare(&query).map_err(sql_error)?;
+    rows.query_map(
+        params![
+            &id.0[..],
+            limit + 1,
+            reference.map(|row| row.0),
+            reference.map(|row| row.1.as_str()),
+            reference.map(|row| row.2),
+            reference.map(|row| row.3)
+        ],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )
+    .map_err(sql_error)?
+    .collect::<rusqlite::Result<Vec<_>>>()
+    .map_err(sql_error)
+}
+
+fn runtime_links(
+    runtime: &Connection,
+    id: ObjectId,
+    limit: usize,
+    after: Option<&ArtifactRunCursor>,
+) -> io::Result<RuntimeLinks> {
     let schema = version(runtime)?;
     // A missing manifest is not equivalent to a never-used artifact.
     if !table(runtime, "artifacts")? {
@@ -214,28 +337,8 @@ fn runtime_links(runtime: &Connection, id: ObjectId, limit: usize) -> io::Result
     )?
     .entries
     .len();
-    let has_order = table(runtime, "ordered_runs")?;
-    let ordered = if has_order {
-        "SELECT p.run,p.task,p.attempt FROM artifact_provenance p
-         LEFT JOIN ordered_runs o ON o.run=p.run WHERE p.artifact=?1
-         ORDER BY o.sequence DESC,p.run,p.task,p.attempt LIMIT ?2"
-    } else {
-        "SELECT p.run,p.task,p.attempt FROM artifact_provenance p
-         WHERE p.artifact=?1 ORDER BY p.run,p.task,p.attempt LIMIT ?2"
-    };
-    let mut q = runtime.prepare(ordered).map_err(sql_error)?;
-    let links = q
-        .query_map(params![&id.0[..], limit + 1], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, u32>(2)?,
-            ))
-        })
-        .map_err(sql_error)?
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(sql_error)?;
-    let more_run_links = links.len() > limit;
+    let links = select_links(runtime, id, limit, after)?;
+    let more = links.len() > limit;
     let mut receipts = BTreeMap::new();
     let mut source_ids = BTreeMap::new();
     let mut runs = Vec::with_capacity(links.len().min(limit));
@@ -287,11 +390,19 @@ fn runtime_links(runtime: &Connection, id: ObjectId, limit: usize) -> io::Result
             reuse,
         });
     }
+    let next_runs_after = runs.last().filter(|_| more).map(|row| {
+        ArtifactRunCursor {
+            run: row.run,
+            task: row.task.clone(),
+            attempt: row.attempt,
+        }
+        .to_string()
+    });
     Ok(RuntimeLinks {
         files,
         runs,
         source_ids,
-        more_run_links,
+        next_runs_after,
     })
 }
 
@@ -322,6 +433,8 @@ pub struct StandaloneArtifactLineage {
     pub generations: Vec<StandaloneGenerationLink>,
     pub retention_pins: Vec<String>,
     pub more_run_links: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_runs_after: Option<String>,
     pub more_generation_rows: bool,
     pub more_retention_pins: bool,
     pub scanned_retained_history: bool,
@@ -348,6 +461,16 @@ impl RunStore {
         limit: usize,
         history: bool,
     ) -> io::Result<StandaloneArtifactLineage> {
+        self.standalone_artifact_lineage_page(id, limit, history, None)
+    }
+
+    pub fn standalone_artifact_lineage_page(
+        &self,
+        id: ObjectId,
+        limit: usize,
+        history: bool,
+        after: Option<&ArtifactRunCursor>,
+    ) -> io::Result<StandaloneArtifactLineage> {
         if !(1..=256).contains(&limit) {
             return Err(invalid("artifact lineage needs a 1–256 row limit"));
         }
@@ -356,9 +479,9 @@ impl RunStore {
         let RuntimeLinks {
             files,
             runs,
-            more_run_links,
+            next_runs_after,
             ..
-        } = runtime_links(&runtime, id, limit)?;
+        } = runtime_links(&runtime, id, limit, after)?;
         let (retention_pins, more_retention_pins) = retention_pins(&runtime, id, limit)?;
         let mut generations = Vec::new();
         if table(&runtime, "static_generations")? {
@@ -389,7 +512,8 @@ impl RunStore {
             runs,
             generations,
             retention_pins,
-            more_run_links,
+            more_run_links: next_runs_after.is_some(),
+            next_runs_after,
             more_generation_rows,
             more_retention_pins,
             scanned_retained_history: history,
@@ -608,4 +732,97 @@ fn table(c: &Connection, name: &str) -> io::Result<bool> {
 }
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+#[cfg(test)]
+mod run_link_pages {
+    use super::*;
+
+    fn fixture(ordered: bool) -> (Connection, ObjectId, ObjectId) {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE artifact_provenance(run TEXT NOT NULL,task TEXT NOT NULL,attempt INTEGER NOT NULL,artifact BLOB NOT NULL,PRIMARY KEY(run,task,attempt)) WITHOUT ROWID;
+             CREATE INDEX artifact_provenance_by_artifact ON artifact_provenance(artifact,run,task,attempt);",
+        ).unwrap();
+        if ordered {
+            db.execute_batch(
+                "CREATE TABLE ordered_runs(sequence INTEGER PRIMARY KEY,run TEXT NOT NULL UNIQUE);",
+            )
+            .unwrap();
+        }
+        let id = ObjectId([1; 32]);
+        let other = ObjectId([2; 32]);
+        for n in 1..=301u128 {
+            let run = Uuid::from_u128(n).to_string();
+            let which = if n == 301 { other } else { id };
+            db.execute(
+                "INSERT INTO artifact_provenance VALUES(?1,'compile',1,?2)",
+                params![run, &which.0[..]],
+            )
+            .unwrap();
+            if n % 10 == 0 {
+                db.execute(
+                    "INSERT INTO artifact_provenance VALUES(?1,'verify',1,?2)",
+                    params![run, &which.0[..]],
+                )
+                .unwrap();
+            }
+            if ordered && n > 7 {
+                db.execute("INSERT INTO ordered_runs(run) VALUES(?1)", [run])
+                    .unwrap();
+            }
+        }
+        (db, id, other)
+    }
+
+    fn cursor(link: &ProvenanceLink) -> ArtifactRunCursor {
+        format!("{}:{}:{}", link.0, link.1, link.2).parse().unwrap()
+    }
+
+    #[test]
+    fn seek_pages_walk_wide_legacy_and_ordered_histories_with_matching_tasks() {
+        for ordered in [false, true] {
+            let (db, id, other) = fixture(ordered);
+            let all = select_links(&db, id, 400, None).unwrap();
+            assert_eq!(all.len(), 330);
+            let first = if ordered { 300 } else { 1 };
+            assert_eq!(all[0].0, Uuid::from_u128(first).to_string());
+            let mut actual = Vec::new();
+            let mut after = None;
+            loop {
+                let page = select_links(&db, id, 19, after.as_ref()).unwrap();
+                let more = page.len() == 20;
+                actual.extend(page.into_iter().take(19));
+                if !more {
+                    break;
+                }
+                after = actual.last().map(cursor);
+                assert!(actual.len() < all.len());
+            }
+            assert_eq!(actual, all);
+            let unrelated = cursor(&select_links(&db, other, 1, None).unwrap()[0]);
+            assert!(select_links(&db, id, 1, Some(&unrelated)).is_err());
+        }
+    }
+
+    #[test]
+    fn new_runs_and_same_run_tasks_do_not_shift_an_ordered_cursor() {
+        let (db, id, _) = fixture(true);
+        let before = select_links(&db, id, 400, None).unwrap();
+        let first = select_links(&db, id, 1, None).unwrap();
+        assert_eq!(first[0].1, "compile");
+        assert_eq!(first[1].1, "verify");
+        let after = cursor(&first[0]);
+        let later = Uuid::from_u128(400).to_string();
+        db.execute(
+            "INSERT INTO artifact_provenance VALUES(?1,'compile',1,?2)",
+            params![later, &id.0[..]],
+        )
+        .unwrap();
+        db.execute("INSERT INTO ordered_runs(run) VALUES(?1)", [&later])
+            .unwrap();
+        let remainder = select_links(&db, id, 400, Some(&after)).unwrap();
+        assert_eq!(remainder, before[1..]);
+        assert_eq!(select_links(&db, id, 1, None).unwrap()[0].0, later);
+    }
 }

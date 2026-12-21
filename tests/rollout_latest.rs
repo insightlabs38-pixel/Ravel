@@ -346,6 +346,37 @@ fn latest_rollout_selects_exact_full_run_not_newer_cache_and_reuses_unchanged_pl
     assert_eq!(capped["more_run_links"], true);
     assert_eq!(capped["more_retention_pins"], true);
     assert_eq!(capped["more_generation_rows"], true);
+    let full_links = lineage["runs"].as_array().unwrap();
+    let mut observed = capped["runs"].as_array().unwrap().clone();
+    let mut next = capped
+        .get("next_runs_after")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    while let Some(after) = next {
+        let page = query(&["--limit", "1", "--after-run", &after]);
+        observed.extend(page["runs"].as_array().unwrap().iter().cloned());
+        assert!(
+            observed.len() <= full_links.len(),
+            "artifact Run cursor repeated a link"
+        );
+        next = page
+            .get("next_runs_after")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+    }
+    assert_eq!(&observed, full_links);
+    let missing = format!("{}:page:1", uuid::Uuid::new_v4());
+    assert!(
+        !call(&[
+            "project",
+            "artifact-lineage",
+            artifact,
+            "--after-run",
+            &missing
+        ])
+        .status
+        .success()
+    );
 
     let historical = || {
         reply(call(&[
