@@ -122,6 +122,85 @@ pub struct RepositoryArchive {
     pub selected_refs_only: bool,
 }
 
+/// Canonical declarations from the prefix, before reading or verifying any records.
+#[derive(Debug, Serialize)]
+pub struct RepositoryArchiveInspection {
+    pub repository: Uuid,
+    pub default_branch: String,
+    pub active_branch: String,
+    pub refs: Vec<NamedRef>,
+    pub selected_refs_only: bool,
+    pub declared_objects: usize,
+    pub encoded_archive_bytes: u64,
+    pub compact: bool,
+    pub payload_verified: bool,
+}
+
+fn read_archive_prefix(
+    reader: &mut impl Read,
+    refs: usize,
+    header_limit: usize,
+) -> io::Result<(Header, usize)> {
+    let mut magic = [0; MAGIC.len()];
+    reader.read_exact(&mut magic)?;
+    if magic != *MAGIC {
+        return Err(invalid("unsupported repository named-ref archive version"));
+    }
+    let length = u32::from_le_bytes(read(reader)?) as usize;
+    if !(1..=header_limit).contains(&length) {
+        return Err(invalid("repository archive header exceeds its byte limit"));
+    }
+    let mut encoded = vec![0; length];
+    reader.read_exact(&mut encoded)?;
+    let header: Header = serde_json::from_slice(&encoded).map_err(io::Error::other)?;
+    if header.refs.len() > refs {
+        return Err(invalid("repository archive exceeds its ref count budget"));
+    }
+    if serde_json::to_vec(&header).map_err(io::Error::other)? != encoded {
+        return Err(invalid("repository archive header is not canonical"));
+    }
+    header.roots()?;
+    let count = u32::from_le_bytes(read(reader)?) as usize;
+    Ok((header, count))
+}
+
+/// Inspect logical branch roles and declared count, without verifying payloads
+/// or creating scratch files. A large archive can be inspected even when it
+/// does not fit the caller's proposed restoration budget.
+pub fn inspect_refs(
+    input: &Path,
+    ref_budget: Option<usize>,
+) -> io::Result<RepositoryArchiveInspection> {
+    let admission = RepositoryArchiveBudget {
+        refs: ref_budget,
+        ..Default::default()
+    };
+    let max_refs = admission.ref_limit()?;
+    let max_header = admission.header_limit(max_refs);
+    let file = crate::io::open_regular_nofollow(input)?;
+    let encoded_archive_bytes = file.metadata()?.len();
+    let mut stream = compact::Input::from_stream(
+        file,
+        compact::Limits::with_native((MAGIC.len() + 8 + max_header) as u64),
+    )?;
+    let compact = matches!(stream, compact::Input::Compact(_));
+    let (header, declared_objects) = read_archive_prefix(&mut stream, max_refs, max_header)?;
+    if declared_objects == 0 {
+        return Err(invalid("named-ref archive declares no objects"));
+    }
+    Ok(RepositoryArchiveInspection {
+        repository: header.repository,
+        default_branch: header.default_branch,
+        active_branch: header.active_branch,
+        refs: header.refs,
+        selected_refs_only: header.selected_refs_only,
+        declared_objects,
+        encoded_archive_bytes,
+        compact,
+        payload_verified: false,
+    })
+}
+
 fn false_value(value: &bool) -> bool {
     !value
 }
@@ -640,26 +719,7 @@ fn restore_refs_layout_with_pack_rows(
         crate::io::open_regular_nofollow(input)?,
         budget.compact_limits(header_limit, object_limit)?,
     )?);
-    let mut magic = [0; MAGIC.len()];
-    reader.read_exact(&mut magic)?;
-    if magic != *MAGIC {
-        return Err(invalid("unsupported repository named-ref archive version"));
-    }
-    let length = u32::from_le_bytes(read(&mut reader)?) as usize;
-    if !(1..=header_limit).contains(&length) {
-        return Err(invalid("repository archive header exceeds its byte limit"));
-    }
-    let mut encoded = vec![0; length];
-    reader.read_exact(&mut encoded)?;
-    let header: Header = serde_json::from_slice(&encoded).map_err(io::Error::other)?;
-    if header.refs.len() > refs {
-        return Err(invalid("repository archive exceeds its ref count budget"));
-    }
-    if serde_json::to_vec(&header).map_err(io::Error::other)? != encoded {
-        return Err(invalid("repository archive header is not canonical"));
-    }
-    header.roots()?;
-    let count = u32::from_le_bytes(read(&mut reader)?) as usize;
+    let (header, count) = read_archive_prefix(&mut reader, refs, header_limit)?;
     if !(1..=object_limit).contains(&count) {
         return Err(invalid(
             "named-ref archive exceeds its admitted object count",

@@ -1,0 +1,46 @@
+{
+  "full_checked_project_objects": 6,
+  "original_sources_offline": true,
+  "project": {
+    "compact": true,
+    "encoded_archive_bytes": 24262802,
+    "named_ref_archive": true,
+    "payload_verified": false,
+    "primary_ref": "main",
+    "project": "e565ce8c-5758-4cf9-bf3a-525803da333c",
+    "refs": {
+      "main": "ff1ecc1311fcff6fd08f27bbb6ddd93886d26fa0574076dc22a7d0068fb087da"
+    },
+    "repositories": 2,
+    "snapshot": "ff1ecc1311fcff6fd08f27bbb6ddd93886d26fa0574076dc22a7d0068fb087da",
+    "snapshots": 1
+  },
+  "project_full_verify_ms": 792,
+  "project_prefix_ms": 14,
+  "repository": {
+    "active_branch": "main",
+    "compact": false,
+    "declared_objects": 3,
+    "default_branch": "main",
+    "encoded_archive_bytes": 34943173,
+    "payload_verified": false,
+    "refs": [
+      {
+        "id": "73a2d3ccd23b5a825e779ab86a8bbeb673f16ff310472c423ca841e542bb5e1b",
+        "kind": "branch",
+        "name": "main"
+      },
+      {
+        "id": "73a2d3ccd23b5a825e779ab86a8bbeb673f16ff310472c423ca841e542bb5e1b",
+        "kind": "branch",
+        "name": "recovery"
+      }
+    ],
+    "repository": "ce474f7f-a606-4f49-9cc8-ec86f4f83f2f",
+    "selected_refs_only": false
+  },
+  "repository_full_verify_ms": 279,
+  "repository_prefix_ms": 28,
+  "reproduce": "python3 scripts/native-archive-inspection-holdout.py RAVEL FIRST_REAL_EXECUTABLE SECOND_REAL_EXECUTABLE",
+  "source_logical_bytes": 69846456
+}

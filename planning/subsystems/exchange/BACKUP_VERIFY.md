@@ -238,3 +238,27 @@ and packed compact archives offline. Exact archive receipts matched.
 The active checkout matched the source, and a fresh Git reftable
 preserved every ref and passed strict verification. The large set of
 synthetic aliases deliberately makes the header very compressible.
+
+## Inspect a backup before restoring
+
+Use `ravel bundle inspect-refs BACKUP` for a native named repository
+archive or `ravel project inspect-bundle BACKUP` for a single-Snapshot
+or named-ref Project archive. Both accept ordinary and compact archives.
+The repository report includes both branch roles, exact named refs,
+whether these are a subset, and the declared object count. The Project
+report includes its primary Snapshot, named refs when present, and
+declared Snapshot and repository counts. Both report the encoded file
+size. Use `--ref-budget` to inspect an unusually wide native ref table.
+
+These commands parse only the canonical bounded prefix. They do not
+restore scratch, verify object bodies or check the final digest.
+`payload_verified: false` is intentional, even for a complete archive.
+Use the ordinary full verification before trusting the backup. This
+separation is similar to [Git bundle listing versus verification](https://git-scm.com/docs/git-bundle#_options),
+with native identity and Project-specific records.
+
+In [a real binary holdout](../../research/exchange/NATIVE_ARCHIVE_INSPECTION_RAVEL.json)
+two independently packaged Ravel executables supplied 69.85 MB of source
+data. With both original repositories offline, both prefix reports
+matched the roots later verified in independent packed restores. This
+is an admission and discovery path, not a substitute for verification.

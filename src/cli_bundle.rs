@@ -68,6 +68,13 @@ pub(super) enum BundleCommand {
         #[arg(long)]
         object_budget: Option<usize>,
     },
+    /// Inspect declared named refs, roles and counts without verifying the payload.
+    InspectRefs {
+        input: PathBuf,
+        /// Inspect wider declared ref sets than the default 8,192.
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=131_072))]
+        ref_budget: Option<u32>,
+    },
     /// Restore an archive's repository identity, branch names and tags.
     RestoreRefs {
         input: PathBuf,
@@ -130,6 +137,31 @@ fn archive_budget(
 }
 
 pub(super) fn run(cli: &crate::Cli, command: &BundleCommand) -> io::Result<()> {
+    if let BundleCommand::InspectRefs { input, ref_budget } = command {
+        let proof = ravel::repository_archive::inspect_refs(input, ref_budget.map(|n| n as usize))?;
+        let mut out = io::stdout().lock();
+        return if cli.json {
+            writeln!(
+                out,
+                "{}",
+                json!({"schema":1,"repository_archive_inspection":proof})
+            )
+        } else {
+            writeln!(
+                out,
+                "{}: {} declared refs, {} declared objects, {} archive bytes. Payload not verified.",
+                proof.repository,
+                proof.refs.len(),
+                proof.declared_objects,
+                proof.encoded_archive_bytes
+            )?;
+            writeln!(
+                out,
+                "Default: {}; active: {}.",
+                proof.default_branch, proof.active_branch
+            )
+        };
+    }
     if let BundleCommand::Restore {
         input,
         into,
@@ -383,6 +415,7 @@ pub(super) fn run(cli: &crate::Cli, command: &BundleCommand) -> io::Result<()> {
         } => crate::repository_at(cli)?.receive_bundle(input, branch, *expect_base)?,
         BundleCommand::WriteRefs { .. }
         | BundleCommand::RestoreRefs { .. }
+        | BundleCommand::InspectRefs { .. }
         | BundleCommand::VerifyRefs { .. } => unreachable!(),
         BundleCommand::Restore { input, into, .. } => ravel::bundle::restore(input, into)?,
         BundleCommand::Verify { input, scratch, .. } => {

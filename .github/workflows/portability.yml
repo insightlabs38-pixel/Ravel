@@ -30,6 +30,7 @@ on:
       - 'src/repository.rs'
       - 'src/repository_archive.rs'
       - 'tests/repository_archive.rs'
+      - 'tests/archive_inspection.rs'
       - 'tests/bundle.rs'
       - 'tests/packed_restore.rs'
       - 'src/project_workspace.rs'

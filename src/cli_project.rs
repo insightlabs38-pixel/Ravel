@@ -337,6 +337,8 @@ pub(super) enum ProjectCommand {
         #[arg(long)]
         history: bool,
     },
+    /// Inspect declared Project bundle refs, Snapshots and scope without a restore.
+    InspectBundle { archive: PathBuf },
     /// Read an offline release manifest and estimate required budgets without opening its payloads.
     InspectReleaseArchive {
         archive: PathBuf,
@@ -814,6 +816,24 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
         drop(out);
         return crate::cli_rollout::run(cli, &at, command);
     }
+    if let ProjectCommand::InspectBundle { archive } = command {
+        let proof = ravel::project_exchange::inspect_project_archive(archive)?;
+        let mut out = io::stdout().lock();
+        return if cli.json {
+            writeln!(
+                out,
+                "{}",
+                json!({"schema":1,"project_archive_inspection":proof})
+            )
+        } else {
+            writeln!(
+                out,
+                "{}: {} declared Snapshots across {} repositories, {} archive bytes. Payload not verified.",
+                proof.project, proof.snapshots, proof.repositories, proof.encoded_archive_bytes
+            )?;
+            writeln!(out, "Primary Snapshot: {}.", proof.snapshot)
+        };
+    }
     if let ProjectCommand::InspectReleaseArchive { archive, expect } = command {
         let report = ravel::release_archive::inspect_release_archive_admission(archive, *expect)?;
         if cli.json {
@@ -1201,6 +1221,7 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
         | ProjectCommand::Archive(ArchiveCommand::VerifyBundle { .. })
         | ProjectCommand::VerifyReleaseArchive { .. }
         | ProjectCommand::InspectReleaseArchive { .. }
+        | ProjectCommand::InspectBundle { .. }
         | ProjectCommand::RestoreReleaseSource { .. }
         | ProjectCommand::ExportReleaseOutputs(ProjectExportReleaseOutputsArgs { .. })
         | ProjectCommand::PreviewReleaseArchive(ProjectPreviewReleaseArchiveArgs { .. })

@@ -2239,6 +2239,93 @@ fn restore_with_layout(
     )
 }
 
+/// Describes the canonical prefix, not a checked object closure or verified backup.
+#[derive(Debug, Serialize)]
+pub struct ProjectArchiveInspection {
+    pub project: Uuid,
+    pub snapshot: String,
+    pub snapshots: usize,
+    pub repositories: usize,
+    pub encoded_archive_bytes: u64,
+    pub compact: bool,
+    pub named_ref_archive: bool,
+    pub primary_ref: Option<String>,
+    pub refs: BTreeMap<String, String>,
+    pub payload_verified: bool,
+}
+
+fn parse_archive_prefix(
+    reader: &mut impl Read,
+    expected_named: Option<bool>,
+) -> io::Result<(Selection, bool)> {
+    let mut magic = [0; MAGIC.len()];
+    reader.read_exact(&mut magic)?;
+    let named = if magic == REF_MAGIC {
+        true
+    } else if magic == MAGIC {
+        false
+    } else {
+        return Err(invalid("not a supported Project exchange bundle"));
+    };
+    if expected_named.is_some_and(|expected| expected != named) {
+        return Err(invalid("not a supported Project exchange bundle"));
+    }
+    let length = u32::from_le_bytes(read(reader)?) as usize;
+    if length == 0 || length > MAX_HEADER {
+        return Err(invalid("invalid Project bundle header length"));
+    }
+    let mut data = vec![0; length];
+    reader.read_exact(&mut data)?;
+    let wire: Header = serde_json::from_slice(&data).map_err(io::Error::other)?;
+    let selection = Selection::parse(wire, named)?;
+    crate::io::require_canonical_json(
+        &selection.header()?,
+        &data,
+        "Project bundle header is not canonical",
+    )?;
+    Ok((selection, named))
+}
+
+/// Inspect a v1 Snapshot or v2 named-ref backup without reading any
+/// repository object records or creating a restore directory.
+pub fn inspect_project_archive(input: &Path) -> io::Result<ProjectArchiveInspection> {
+    let file = crate::io::open_regular_nofollow(input)?;
+    let encoded_archive_bytes = file.metadata()?.len();
+    let mut reader = bundle::compact::Input::from_stream(
+        file,
+        bundle::compact::Limits::with_native((MAGIC.len() + 4 + MAX_HEADER) as u64),
+    )?;
+    let compact = matches!(reader, bundle::compact::Input::Compact(_));
+    let (selection, named_ref_archive) = parse_archive_prefix(&mut reader, None)?;
+    let head = selection.head()?.id;
+    let repositories = selection.roots()?.len();
+    let (primary_ref, refs) = selection.refs.map_or_else(
+        || (None, BTreeMap::new()),
+        |named| {
+            (
+                Some(named.primary.as_str().into()),
+                named
+                    .heads
+                    .into_iter()
+                    .map(|(name, id)| (name.as_str().to_owned(), id.to_string()))
+                    .collect(),
+            )
+        },
+    );
+    Ok(ProjectArchiveInspection {
+        project: selection.project,
+        snapshot: head.to_string(),
+        snapshots: selection.snapshots.len(),
+        repositories,
+        encoded_archive_bytes,
+        compact,
+        named_ref_archive,
+        primary_ref,
+        refs,
+        payload_verified: false,
+    })
+}
+
 fn restore_from(
     source: impl Read,
     into: &Path,
@@ -2249,30 +2336,7 @@ fn restore_from(
     before_ready: impl FnOnce(),
 ) -> io::Result<ProjectExchangeReceipt> {
     let mut reader = HashReader::new(source);
-    let mut magic = vec![0; MAGIC.len()];
-    reader.read_exact(&mut magic)?;
-    if magic.as_slice()
-        != if reference.is_some() {
-            MAGIC
-        } else {
-            REF_MAGIC
-        }
-    {
-        return Err(invalid("not a supported Project exchange bundle"));
-    }
-    let length = u32::from_le_bytes(read(&mut reader)?) as usize;
-    if length == 0 || length > MAX_HEADER {
-        return Err(invalid("invalid Project bundle header length"));
-    }
-    let mut data = vec![0; length];
-    reader.read_exact(&mut data)?;
-    let wire: Header = serde_json::from_slice(&data).map_err(io::Error::other)?;
-    let input = Selection::parse(wire, reference.is_none())?;
-    crate::io::require_canonical_json(
-        &input.header()?,
-        &data,
-        "Project bundle header is not canonical",
-    )?;
+    let (input, _) = parse_archive_prefix(&mut reader, Some(reference.is_none()))?;
     let expected = input.roots()?;
     let head = input.head()?;
     check_identity(input.project, head.id)?;
