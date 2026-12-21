@@ -1,7 +1,7 @@
 name: Windows process ownership research
 on:
   push:
-    branches: [develop]
+    branches: [develop, main]
     paths:
       - 'docs/internal/development/planning/research/vcs/windows-job-probe/**'
       - '.github/workflows/windows-job-ownership.yml'

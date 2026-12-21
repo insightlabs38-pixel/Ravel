@@ -29,8 +29,11 @@ or the source of an offline recovery.
 | Test a source checkout or inspect a build | [Qualification and release](reference/qualification.md) |
 | Check how the system was measured | [Empirical evidence](reference/research.md) |
 
-The [public release list](https://github.com/insightlabs38-pixel/Ravel/releases)
-shows which exact source and package profiles were published. Development
+The [verified v0.1.0 fallback release](https://github.com/insightlabs38-pixel/Ravel/releases/tag/v0.1.0)
+includes six native packages. The [release list](https://github.com/insightlabs38-pixel/Ravel/releases)
+shows the exact source and profiles published for other releases.
+This manual follows `main`, so consult the installed CLI's help when
+using the older fallback. Development
 plans, engineering records, and raw research evidence are preserved in the
 [development archive](internal/development/planning/), not used as the user
 manual.

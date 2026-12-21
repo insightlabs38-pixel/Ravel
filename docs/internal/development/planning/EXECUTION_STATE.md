@@ -5,14 +5,35 @@ implementation stops at **17:45 UTC**; then verify the selected public
 source, exact milestone evidence, and downloadable release. The final
 directive authorizes non-destructive verified promotions to `main`
 and versioned GitHub Actions releases. It does not authorize submitting
-to the organizer, and there is no video requirement. Continue sequentially
-from exact remote `develop`; preserve CI attempts and do not resume ZeroS3.
+to the organizer, and there is no video requirement. The owner authorized normal development on `main` after a verified
+promotion. Continue with one exact writer, preserve CI attempts, and keep
+ZeroS3 paused. An independent version must identify the final judged
+commit. After 17:45 UTC only an actual bug or red CI justifies a
+development correction before the 18:00 UTC end.
 
 The [public documentation](../../../README.md) is separate from this
 historical execution archive. Check the active development and release
 refs rather than assuming that the contents of this note are a live manifest.
 
 ## Exact release and portability checkpoints
+
+- [Ravel v0.1.0](https://github.com/insightlabs38-pixel/Ravel/releases/tag/v0.1.0)
+  is a verified public fallback. The immutable tag identifies
+  `cf919224d683d58fd58673ac713cababc886e4d04d331a415bad2200b4d423e3`.
+  The release reuses six successful native package artifacts; anonymous
+  API, tag, download manifest, and all package hashes agree. The Linux
+  x86-64 full static archive was independently downloaded, checked, and
+  unpacked; its executable reports the exact tagged source.
+  [Independent receipt](qualification/PUBLIC_FALLBACK_V0_1_0.json).
+- [Third manual hosted milestone](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50733218423)
+  qualified `309f2ea`: 853 passed tests including both dedicated reftable
+  cases, zero failures, the 1 MiB CLI stack guard, protected Project CI,
+  exact offline recovery, and last-healthy restart. The non-force main
+  promotion carried the complete technical manual.
+- The [technical manual](../../../README.md) contains twenty narrative
+  pages with runnable repository, Project, CI, signature, artifact, and
+  recovery walkthroughs plus an independent generated command reference.
+  Core material is public Markdown, not duplicated in a separate site.
 
 - Manual hosted [release-readiness milestone](https://github.com/insightlabs38-pixel/Ravel/actions/runs/50728437004)
   at public-docs revision `310fdc3` passed 829 tests, including both

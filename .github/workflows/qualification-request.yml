@@ -1,7 +1,7 @@
 name: Route an explicit milestone request
 on:
   push:
-    branches: [develop]
+    branches: [main]
     paths: ['.github/ravel-milestone-request.json']
 permissions:
   contents: read
