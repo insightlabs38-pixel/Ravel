@@ -94,11 +94,11 @@ Arguments:
 
 Options:
       --at <AT>                Directory from which to resolve repository and project context
-      --from <FROM>            
+      --from <FROM>            Repository revision whose committed pipeline and source to use (default: the current commit)
       --json                   Emit versioned JSON instead of human-readable output
-      --snapshot <SNAPSHOT>    
-      --proposal <PROPOSAL>    
-      --component <COMPONENT>  
+      --snapshot <SNAPSHOT>    Project Snapshot ref or ID whose pinned components to use (requires --component)
+      --proposal <PROPOSAL>    Prepared Project proposal operation ID to use (requires --component)
+      --component <COMPONENT>  Project component whose pinned source holds the pipeline file
   -h, --help                   Print help
 ```
 
@@ -115,11 +115,11 @@ Arguments:
 
 Options:
       --at <AT>                        Directory from which to resolve repository and project context
-      --from <FROM>                    
+      --from <FROM>                    Repository revision whose committed pipeline and source to use (default: the current commit)
       --json                           Emit versioned JSON instead of human-readable output
-      --snapshot <SNAPSHOT>            
-      --proposal <PROPOSAL>            
-      --component <COMPONENT>          
+      --snapshot <SNAPSHOT>            Project Snapshot ref or ID whose pinned components to use (requires --component)
+      --proposal <PROPOSAL>            Prepared Project proposal operation ID to use (requires --component)
+      --component <COMPONENT>          Project component whose pinned source holds the pipeline file
       --baseline <BASELINE>            Required for published sources; a prepared proposal always uses its recorded parent
       --observed-from <OBSERVED_FROM>  Use one fresh successful exact baseline Run as positive dependency evidence
       --depfile <TASK=OUTPUT>          Observe this declared task output as a supported compiler depfile
@@ -182,19 +182,19 @@ Options:
       --at <AT>
           Directory from which to resolve repository and project context
       --from <FROM>
-          
+          Repository revision whose committed pipeline and source to use (default: the current commit)
       --json
           Emit versioned JSON instead of human-readable output
       --snapshot <SNAPSHOT>
-          
+          Project Snapshot ref or ID whose pinned components to use (requires --component)
       --proposal <PROPOSAL>
-          
+          Prepared Project proposal operation ID to use (requires --component)
       --component <COMPONENT>
-          
+          Project component whose pinned source holds the pipeline file
       --trusted-host
-          
+          Run trusted commands directly on this host; not a sandbox
       --docker
-          
+          Use pinned Docker tasks rather than host execution
       --restricted-static
           Run a pinned local static helper with explicit Linux filesystem/socket restrictions
       --output-budget <OUTPUT_BUDGET>
@@ -263,7 +263,7 @@ Arguments:
 
 Options:
       --at <AT>          Directory from which to resolve repository and project context
-      --project          
+      --project          Select the enclosing Project's Runtime instead of the repository
       --json             Emit versioned JSON instead of human-readable output
       --ledger <LEDGER>  Inspect an independent Run ledger without opening a Project
   -h, --help             Print help
@@ -283,7 +283,7 @@ Arguments:
 
 Options:
       --at <AT>          Directory from which to resolve repository and project context
-      --project          
+      --project          Select the enclosing Project's Runtime instead of the repository
       --json             Emit versioned JSON instead of human-readable output
       --ledger <LEDGER>  Use an independent composition or preview evidence ledger
   -h, --help             Print help
@@ -301,7 +301,7 @@ Options:
       --at <AT>          Directory from which to resolve repository and project context
       --limit <LIMIT>    [default: 20]
       --json             Emit versioned JSON instead of human-readable output
-      --project          
+      --project          Select the enclosing Project's Runtime instead of the repository
       --ledger <LEDGER>  List an independent Run ledger without opening a Project
       --page             Emit the next cursor for paging through older Runs
       --before <BEFORE>  Continue from this exact Run ID, excluding it from the result
@@ -321,7 +321,7 @@ Arguments:
 
 Options:
       --at <AT>  Directory from which to resolve repository and project context
-      --project  
+      --project  Select the enclosing Project's Runtime instead of the repository
       --json     Emit versioned JSON instead of human-readable output
   -h, --help     Print help
 ```
@@ -340,10 +340,10 @@ Arguments:
 
 Options:
       --at <AT>      Directory from which to resolve repository and project context
-      --stderr       
+      --stderr       Read the task's standard error instead of standard output
       --json         Emit versioned JSON instead of human-readable output
       --tail <TAIL>  Return only the last N lines retained in this capped stream
-      --project      
+      --project      Select the enclosing Project's Runtime instead of the repository
   -h, --help         Print help
 ```
 
@@ -362,7 +362,7 @@ Options:
       --against <AGAINST>  Explain observed action changes relative to this exact Run
       --at <AT>            Directory from which to resolve repository and project context
       --json               Emit versioned JSON instead of human-readable output
-      --project            
+      --project            Select the enclosing Project's Runtime instead of the repository
   -h, --help               Print help
 ```
 
@@ -379,7 +379,7 @@ Arguments:
 
 Options:
       --at <AT>  Directory from which to resolve repository and project context
-      --project  
+      --project  Select the enclosing Project's Runtime instead of the repository
       --json     Emit versioned JSON instead of human-readable output
       --usage    Also report the observed storage of distinct outputs for this Run
   -h, --help     Print help
@@ -414,7 +414,7 @@ Usage: ravel pipeline artifact-census [OPTIONS]
 
 Options:
       --at <AT>                        Directory from which to resolve repository and project context
-      --project                        
+      --project                        Read from the enclosing Project's Runtime instead of the repository
       --deep                           Also verify exact immutable payload bytes once per distinct Blob
       --json                           Emit versioned JSON instead of human-readable output
       --verify-budget <VERIFY_BUDGET>  Maximum distinct payload bytes admitted before deep verification. Defaults to 4 GiB
@@ -647,7 +647,7 @@ Options:
       --json
           Emit versioned JSON instead of human-readable output
       --project
-          
+          Read from the enclosing Project's Runtime instead of the repository
       --artifact-budget <ARTIFACT_BUDGET>
           Maximum logical bytes to write. Defaults to 512 MiB
       --select <FILES>
@@ -700,8 +700,8 @@ Options:
       --json                         Emit versioned JSON instead of human-readable output
       --task <TASK>                  Verify this exact task's recorded output before opening the preview
       --port <PORT>                  [default: 0]
-      --project                      
-      --requests <REQUESTS>          
+      --project                      Select the enclosing Project's Runtime instead of the repository
+      --requests <REQUESTS>          Stop serving after this many requests
       --spool-budget <SPOOL_BUDGET>  Verify large assets into private scratch and stream them, within this byte budget
   -h, --help                         Print help
 ```
@@ -720,8 +720,8 @@ Options:
       --json                         Emit versioned JSON instead of human-readable output
       --spool-budget <SPOOL_BUDGET>  
       --port <PORT>                  [default: 0]
-      --project                      
-      --requests <REQUESTS>          
+      --project                      Select the enclosing Project's Runtime instead of the repository
+      --requests <REQUESTS>          Stop serving after this many requests
   -h, --help                         Print help
 ```
 
@@ -738,7 +738,7 @@ Arguments:
 
 Options:
       --at <AT>  Directory from which to resolve repository and project context
-      --project  
+      --project  Select the enclosing Project's Runtime instead of the repository
       --json     Emit versioned JSON instead of human-readable output
   -h, --help     Print help
 ```

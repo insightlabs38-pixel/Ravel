@@ -19,17 +19,17 @@ Options:
       --onto <ONTO>
           Exact revision that will become the rewritten range's parent
       --committer-name <COMMITTER_NAME>
-          
+          Committer name; defaults to the RAVEL_AUTHOR_NAME environment variable
       --committer-email <COMMITTER_EMAIL>
-          
+          Committer email; defaults to the RAVEL_AUTHOR_EMAIL environment variable
       --resolve <CHOICES>
           Resolve an exact conflict with SOURCE_ID:PATH=ours|theirs|base
       --continue
-          
+          Finish the prepared operation after every conflict has a recorded choice
       --abort
-          
+          Abandon the prepared operation before it changes any working file
       --pending
-          
+          Show the prepared operation, its conflicts and recorded choices
   -h, --help
           Print help
 ```

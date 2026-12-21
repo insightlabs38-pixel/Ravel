@@ -645,7 +645,9 @@ fn write_path_manifest(
     mut blob_writer: impl FnMut(&RepoPath, ObjectId, &mut fs::File) -> io::Result<()>,
 ) -> io::Result<(usize, usize)> {
     if matches!(destination, MaterializeRoot::Create) {
-        fs::create_dir(into)?;
+        fs::create_dir(into).map_err(|error| {
+            io::Error::new(error.kind(), format!("{}: {error}", into.display()))
+        })?;
     }
     let readable = matches!(destination, MaterializeRoot::PrivateTree { readable: true });
     let root = Dir::open_ambient_dir(into, ambient_authority())?;

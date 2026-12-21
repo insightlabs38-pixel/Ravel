@@ -53,6 +53,7 @@ pub(super) enum BackendCommand {
         name: String,
         #[arg(long)]
         trusted_docker: bool,
+        /// Stop serving after this many requests.
         #[arg(long)]
         requests: Option<usize>,
     },

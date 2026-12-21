@@ -12,6 +12,7 @@ Usage: ravel git [OPTIONS] <COMMAND>
 Commands:
   import-borrowed  Import an exact Commit from a shared Git clone using only approved local donors
   import           Import complete local SHA-1 or SHA-256 history into a new native repository
+  import-bundle    Adopt an exact branch from a complete local Git bundle, without fetching
   capture-ref-set  Write a JSON manifest of explicitly selected local Git branch and tag object IDs
   gitlinks         Show the exact independent Git submodule pins in a native revision
   edit-gitlinks    Atomically add, repin and remove exact local Gitlinks on an inactive branch
@@ -87,7 +88,7 @@ Options:
       --at <AT>
           Directory from which to resolve repository and project context
       --into <INTO>
-          
+          New native repository directory to create
       --branch <BRANCH>
           Import just this exact local branch and its ancestry, without tags
       --json
@@ -132,6 +133,40 @@ Options:
           Explicit typed object and dependency-frontier budget (default: one million)
       --progress
           Write migration phases as newline-separated JSON to stderr
+  -h, --help
+          Print help
+```
+
+
+## `ravel git import-bundle`
+
+```text
+Adopt an exact branch from a complete local Git bundle, without fetching
+
+Usage: ravel git import-bundle [OPTIONS] --into <INTO> --branch <BRANCH> --expect-git <EXPECT_GIT> <SOURCE>
+
+Arguments:
+  <SOURCE>  
+
+Options:
+      --at <AT>
+          Directory from which to resolve repository and project context
+      --into <INTO>
+          
+      --branch <BRANCH>
+          Branch advertised by the independently received complete Git bundle
+      --json
+          Emit versioned JSON instead of human-readable output
+      --expect-git <EXPECT_GIT>
+          Full independently expected Git Commit for this branch
+      --bundle-byte-budget <BUNDLE_BYTE_BUDGET>
+          Limit stored bytes copied into private temporary storage (default: 512 MiB)
+      --object-budget <OBJECT_BUDGET>
+          Independently bound pack records and native graph verification
+      --large-blob-budget <LARGE_BLOB_BUDGET>
+          Explicitly admit oversized ordinary Git Blobs in the native import
+      --checkout
+          Materialize the imported active branch in the new native repository
   -h, --help
           Print help
 ```
@@ -218,8 +253,8 @@ Options:
       --donor <DONOR>                  An independently approved local Git repository containing the new commit
       --commit <GIT_COMMIT>            The exact new Git Commit to record, never a ref or symbolic name
   -m, --message <MESSAGE>              
-      --author-name <AUTHOR_NAME>      
-      --author-email <AUTHOR_EMAIL>    
+      --author-name <AUTHOR_NAME>      Author name; defaults to the RAVEL_AUTHOR_NAME environment variable
+      --author-email <AUTHOR_EMAIL>    Author email; defaults to the RAVEL_AUTHOR_EMAIL environment variable
   -h, --help                           Print help
 ```
 
@@ -238,7 +273,7 @@ Options:
       --at <AT>
           Directory from which to resolve repository and project context
       --into <INTO>
-          
+          New directory to create; an existing path is never overwritten
       --json
           Emit versioned JSON instead of human-readable output
       --path <PATHS>

@@ -14,7 +14,7 @@ Arguments:
 
 Options:
       --at <AT>        Directory from which to resolve repository and project context
-      --into <INTO>    
+      --into <INTO>    New directory to create; an existing path is never overwritten
       --json           Emit versioned JSON instead of human-readable output
       --path <PATHS>   Select exact root-relative files or directories; repeat as needed
       --safe-links     Preserve bounded in-export symbolic links in a fresh Linux or macOS directory

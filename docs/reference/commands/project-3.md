@@ -2,6 +2,84 @@
 
 [All `project` reference sections](project.md)
 
+## `ravel project preview-rollout-backup`
+
+```text
+Serve exact older rollout output as static files, without source or a Runtime
+
+Usage: ravel project preview-rollout-backup [OPTIONS] --expect <EXPECT> --service <SERVICES> <BACKUP>
+
+Arguments:
+  <BACKUP>  
+
+Options:
+      --at <AT>
+          Directory from which to resolve repository and project context
+      --expect <EXPECT>
+          
+      --json
+          Emit versioned JSON instead of human-readable output
+      --service <SERVICES>
+          Select an exact service to serve; repeat for additional routes
+      --port <PORT>
+          [default: 0]
+      --requests <REQUESTS>
+          
+      --artifact-budget <ARTIFACT_BUDGET>
+          Logical bytes across all selected routes, default 32 MiB
+  -h, --help
+          Print help
+```
+
+
+## `ravel project rebuild-release-archive`
+
+```text
+Rebuild an independently pinned offline static release and compare its task outputs
+
+Usage: ravel project rebuild-release-archive [OPTIONS] --expect <EXPECT> <ARCHIVE>
+
+Arguments:
+  <ARCHIVE>  
+
+Options:
+      --at <AT>
+          Directory from which to resolve repository and project context
+      --expect <EXPECT>
+          
+      --component <COMPONENT>
+          Optional explicit component. Omit both selectors to find the exact archived config Blob
+      --json
+          Emit versioned JSON instead of human-readable output
+      --pipeline <PIPELINE>
+          
+      --plan
+          Verify inputs and list requirements without executing a build
+      --service <SERVICES>
+          Rebuild only these exact archived services and their task dependencies
+      --trusted-host
+          Run tasks directly on this host. An explicit trust decision, not a sandbox
+      --docker
+          Run each task in a Docker container instead of on the host
+      --artifact-budget <ARTIFACT_BUDGET>
+          
+      --output-budget <OUTPUT_BUDGET>
+          
+      --source-byte-budget <SOURCE_BYTE_BUDGET>
+          Admit this many decoded historical source object bytes (default: 2 GiB)
+      --source-wire-budget <SOURCE_WIRE_BUDGET>
+          Admit this many encoded sealed source archive bytes (default: 3 GiB)
+      --source-object-budget <SOURCE_OBJECT_BUDGET>
+          Independently admit typed source objects across all pinned repositories
+      --packed-source
+          Reconstruct the archived source in private packed repository pools
+      --max-output-differences <MAX_OUTPUT_DIFFERENCES>
+          Limit detailed changed-path rows across all services (counts remain exact) [default: 128]
+  -h, --help
+          Print help
+```
+
+
 ## `ravel project preview-proposal`
 
 ```text
@@ -19,10 +97,10 @@ Options:
       --json                           Emit versioned JSON instead of human-readable output
       --task <TASK>                    
       --focused                        Run only this output task and its declared dependencies in isolated checkouts
-      --trusted-host                   
-      --docker                         
+      --trusted-host                   Run tasks directly on this host. An explicit trust decision, not a sandbox
+      --docker                         Run each task in a Docker container instead of on the host
       --port <PORT>                    [default: 0]
-      --requests <REQUESTS>            
+      --requests <REQUESTS>            Stop serving after this many requests
       --serve-for <SERVE_FOR>          Stop admitting requests this many seconds after the preview is ready
       --evidence <EVIDENCE>            Keep the non-authoritative preview ledger in a new independent directory
       --output-budget <OUTPUT_BUDGET>  Maximum captured artifact bytes for each task
@@ -535,7 +613,7 @@ Arguments:
 
 Options:
       --at <AT>              Directory from which to resolve repository and project context
-      --requests <REQUESTS>  
+      --requests <REQUESTS>  Stop serving after this many requests
       --json                 Emit versioned JSON instead of human-readable output
   -h, --help                 Print help
 ```
@@ -556,8 +634,8 @@ Options:
       --at <AT>                 Directory from which to resolve repository and project context
       --component <COMPONENT>   
       --json                    Emit versioned JSON instead of human-readable output
-      --trusted-host            
-      --docker                  
+      --trusted-host            Run tasks directly on this host. An explicit trust decision, not a sandbox
+      --docker                  Run each task in a Docker container instead of on the host
       --trusted-docker-backend  Use the configured digest-pinned OCI backend; never auto-detect trusted execution
       --requests <REQUESTS>     Stop after this many HTTP requests and drain the current Run
       --drain-on-stdin          Drain on the first readable stdin byte or EOF; intended for a launcher-owned pipe
@@ -583,7 +661,7 @@ Options:
       --json
           Emit versioned JSON instead of human-readable output
       --requests <REQUESTS>
-          
+          Stop the foreground listener after this many requests
       --health-fallback <HEALTH_FALLBACK>
           On post-activation health failure, serve exactly this DESIRED:RECOVERY pair
       --prewarm-recovery
@@ -738,91 +816,5 @@ Options:
           Independently bound typed objects in the reconstructed target archive
   -h, --help
           Print help
-```
-
-
-## `ravel project bundle-delta-live`
-
-```text
-Export a thin increment directly from this Project's published refs
-
-Usage: ravel project bundle-delta-live [OPTIONS] --into <INTO> <BASE>
-
-Arguments:
-  <BASE>  
-
-Options:
-      --at <AT>
-          Directory from which to resolve repository and project context
-      --primary <PRIMARY>
-          [default: main]
-      --include-ref <REFS>
-          Exact published name to include; repeat and include the primary
-      --json
-          Emit versioned JSON instead of human-readable output
-      --into <INTO>
-          
-      --base-byte-budget <BASE_BYTE_BUDGET>
-          Independently admit this many decoded object bytes from the base archive
-      --target-byte-budget <TARGET_BYTE_BUDGET>
-          Independently admit this many decoded object bytes from the exact target
-      --base-object-budget <BASE_OBJECT_BUDGET>
-          Independently bound typed objects in the exact input backup
-      --target-object-budget <TARGET_OBJECT_BUDGET>
-          Independently bound typed objects in the reconstructed target archive
-  -h, --help
-          Print help
-```
-
-
-## `ravel project expand-bundle`
-
-```text
-Reconstruct an exact full backup file from its base and increment
-
-Usage: ravel project expand-bundle [OPTIONS] --into <INTO> <BASE> <DELTA>
-
-Arguments:
-  <BASE>   
-  <DELTA>  
-
-Options:
-      --at <AT>
-          Directory from which to resolve repository and project context
-      --into <INTO>
-          
-      --base-byte-budget <BASE_BYTE_BUDGET>
-          Independently admit this many decoded object bytes from the base archive
-      --json
-          Emit versioned JSON instead of human-readable output
-      --target-byte-budget <TARGET_BYTE_BUDGET>
-          Independently admit this many decoded object bytes from the exact target
-      --base-object-budget <BASE_OBJECT_BUDGET>
-          Independently bound typed objects in the exact input backup
-      --target-object-budget <TARGET_OBJECT_BUDGET>
-          Independently bound typed objects in the reconstructed target archive
-  -h, --help
-          Print help
-```
-
-
-## `ravel project verify-bundle`
-
-```text
-Deep-check a portable Project archive without keeping a restored workspace
-
-Usage: ravel project verify-bundle [OPTIONS] <INPUT>
-
-Arguments:
-  <INPUT>  
-
-Options:
-      --at <AT>                        Directory from which to resolve repository and project context
-      --scratch <SCRATCH>              
-      --byte-budget <BYTE_BUDGET>      Independently admit this many decoded native object bytes
-      --json                           Emit versioned JSON instead of human-readable output
-      --object-budget <OBJECT_BUDGET>  Maximum typed objects across the full archive (default: one million)
-      --packed                         Use independent verified Blob packs instead of loose restores
-  -h, --help                           Print help
 ```
 

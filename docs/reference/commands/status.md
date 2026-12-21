@@ -13,7 +13,7 @@ Options:
       --at <AT>
           Directory from which to resolve repository and project context
       --tracked-only
-          
+          Compare tracked paths only; skip discovering untracked files
       --ignored
           Report paths hidden by the root .ravelignore, without walking ignored directories
       --json

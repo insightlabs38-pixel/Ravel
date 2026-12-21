@@ -151,13 +151,13 @@ Select independently managed component working copies
 Usage: ravel project workspace [OPTIONS] <COMMAND>
 
 Commands:
-  create            
-  open              
-  status            
+  create            Create a named workspace view pinned to one published Snapshot
+  open              Make a named workspace view the active one
+  status            Show a workspace view's pins and each bound component's local changes
   compare           Compare the published Snapshots pinned by two workspace names
   list              List local Project workspace views in case-insensitive name order
-  repin             
-  close             
+  repin             Move a workspace view to another published Snapshot under an exact guard
+  close             Close a workspace view; no component files or Snapshots change
   provision         Provision independent writable component checkouts of one published Snapshot
   resume-provision  Resume a writable checkout provisioning claim without touching source checkouts
   move              Move a registered independent checkout root without altering its files
@@ -177,6 +177,8 @@ Options:
 ## `ravel project workspace create`
 
 ```text
+Create a named workspace view pinned to one published Snapshot
+
 Usage: ravel project workspace create [OPTIONS] <NAME>
 
 Arguments:
@@ -184,7 +186,7 @@ Arguments:
 
 Options:
       --at <AT>      Directory from which to resolve repository and project context
-      --from <FROM>  [default: main]
+      --from <FROM>  Published Snapshot ref or ID to pin [default: main]
       --json         Emit versioned JSON instead of human-readable output
   -h, --help         Print help
 ```
@@ -193,6 +195,8 @@ Options:
 ## `ravel project workspace open`
 
 ```text
+Make a named workspace view the active one
+
 Usage: ravel project workspace open [OPTIONS] <NAME>
 
 Arguments:
@@ -208,6 +212,8 @@ Options:
 ## `ravel project workspace status`
 
 ```text
+Show a workspace view's pins and each bound component's local changes
+
 Usage: ravel project workspace status [OPTIONS] [NAME]
 
 Arguments:
@@ -259,6 +265,8 @@ Options:
 ## `ravel project workspace repin`
 
 ```text
+Move a workspace view to another published Snapshot under an exact guard
+
 Usage: ravel project workspace repin [OPTIONS] --expect <EXPECT> --from <FROM> <NAME>
 
 Arguments:
@@ -266,8 +274,8 @@ Arguments:
 
 Options:
       --at <AT>          Directory from which to resolve repository and project context
-      --expect <EXPECT>  
-      --from <FROM>      
+      --expect <EXPECT>  Refuse unless the view still pins this exact Snapshot
+      --from <FROM>      Published Snapshot ref or ID to pin instead
       --json             Emit versioned JSON instead of human-readable output
   -h, --help             Print help
 ```
@@ -276,6 +284,8 @@ Options:
 ## `ravel project workspace close`
 
 ```text
+Close a workspace view; no component files or Snapshots change
+
 Usage: ravel project workspace close [OPTIONS] <NAME>
 
 Arguments:
@@ -372,11 +382,18 @@ Arguments:
   <NAME>  
 
 Options:
-      --at <AT>          Directory from which to resolve repository and project context
-      --ref <REFERENCE>  [default: main]
-      --expect <EXPECT>  
-      --json             Emit versioned JSON instead of human-readable output
-  -h, --help             Print help
+      --at <AT>
+          Directory from which to resolve repository and project context
+      --ref <REFERENCE>
+          [default: main]
+      --expect <EXPECT>
+          
+      --json
+          Emit versioned JSON instead of human-readable output
+      --reconcile-from <RECONCILE_FROM>
+          Carry independent committed edits from this exact older workspace base
+  -h, --help
+          Print help
 ```
 
 
@@ -449,8 +466,8 @@ Usage: ravel project change-set [OPTIONS] <COMMAND>
 
 Commands:
   create              Freeze exact Change revisions at a published Project Snapshot
-  show                
-  list                
+  show                Show one Change Set's frozen selections, base Snapshot and phase
+  list                List recent Change Sets and their phases
   queue-plan          Inspect exact ordered Change Set prefixes and cross-component dependencies
   queue-test          Execute one exact queue prefix in an independent, non-authoritative ledger
   queue-triage        Find observed failing and passing Change Set groups without publishing or assuming monotonicity
@@ -471,9 +488,9 @@ Commands:
   restack-plan        Review detached restack conflicts across all selected components
   prepare-restack     Prepare, but do not publish, an exact coordinated restack proposal
   restack-status      Read the persisted source and decisions of a restacked Snapshot intent
-  prepare             
-  publish             
-  abort               
+  prepare             Record an exact Change Set proposal without publishing it
+  publish             Publish the exact proposal under the destination ref's validation policy
+  abort               Abort the draft Change Set or an eligible unpublished proposal
   help                Print this message or the help of the given subcommand(s)
 
 Options:
@@ -506,6 +523,8 @@ Options:
 ## `ravel project change-set show`
 
 ```text
+Show one Change Set's frozen selections, base Snapshot and phase
+
 Usage: ravel project change-set show [OPTIONS] <CHANGE_SET>
 
 Arguments:
@@ -521,6 +540,8 @@ Options:
 ## `ravel project change-set list`
 
 ```text
+List recent Change Sets and their phases
+
 Usage: ravel project change-set list [OPTIONS]
 
 Options:
@@ -566,8 +587,8 @@ Options:
       --expect <EXPECT>        
       --pipeline <PIPELINE>    
       --component <COMPONENT>  
-      --trusted-host           
-      --docker                 
+      --trusted-host           Run tasks directly on this host. An explicit trust decision, not a sandbox
+      --docker                 Run each task in a Docker container instead of on the host
       --evidence <EVIDENCE>    
   -h, --help                   Print help
 ```
@@ -589,8 +610,8 @@ Options:
       --pipeline <PIPELINE>    
       --component <COMPONENT>  
       --task <TASK>            
-      --trusted-host           
-      --docker                 
+      --trusted-host           Run tasks directly on this host. An explicit trust decision, not a sandbox
+      --docker                 Run each task in a Docker container instead of on the host
       --verdict <VERDICT>      [default: run]
       --budget <BUDGET>        Maximum candidates, including the baseline and structural conflicts [default: 32]
       --evidence <EVIDENCE>    
@@ -617,7 +638,7 @@ Options:
       --task <TASK>                  
       --spool-budget <SPOOL_BUDGET>  [default: 33554432]
       --port <PORT>                  [default: 0]
-      --requests <REQUESTS>          
+      --requests <REQUESTS>          Stop serving after this many requests
       --serve-for <SERVE_FOR>        Stop admitting requests this many seconds after the preview is ready
   -h, --help                         Print help
 ```
@@ -863,70 +884,5 @@ Options:
       --component <COMPONENT>  
       --json                   Emit versioned JSON instead of human-readable output
   -h, --help                   Print help
-```
-
-
-## `ravel project change-set restack-plan`
-
-```text
-Review detached restack conflicts across all selected components
-
-Usage: ravel project change-set restack-plan [OPTIONS] --onto <ONTO> <CHANGE_SET>
-
-Arguments:
-  <CHANGE_SET>  
-
-Options:
-      --at <AT>      Directory from which to resolve repository and project context
-      --onto <ONTO>  
-      --json         Emit versioned JSON instead of human-readable output
-  -h, --help         Print help
-```
-
-
-## `ravel project change-set prepare-restack`
-
-```text
-Prepare, but do not publish, an exact coordinated restack proposal
-
-Usage: ravel project change-set prepare-restack [OPTIONS] --expect <EXPECT> <CHANGE_SET>
-
-Arguments:
-  <CHANGE_SET>  
-
-Options:
-      --at <AT>
-          Directory from which to resolve repository and project context
-      --ref <REFERENCE>
-          [default: main]
-      --expect <EXPECT>
-          
-      --json
-          Emit versioned JSON instead of human-readable output
-      --committer-name <COMMITTER_NAME>
-          
-      --committer-email <COMMITTER_EMAIL>
-          
-      --resolve <RESOLVE>
-          Resolve an exact conflict as COMPONENT:PATH=ours|theirs|base
-  -h, --help
-          Print help
-```
-
-
-## `ravel project change-set restack-status`
-
-```text
-Read the persisted source and decisions of a restacked Snapshot intent
-
-Usage: ravel project change-set restack-status [OPTIONS] <OPERATION>
-
-Arguments:
-  <OPERATION>  
-
-Options:
-      --at <AT>  Directory from which to resolve repository and project context
-      --json     Emit versioned JSON instead of human-readable output
-  -h, --help     Print help
 ```
 

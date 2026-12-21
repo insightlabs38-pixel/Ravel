@@ -547,7 +547,9 @@ fn import_resolved(
     // Git translation may leave isolated verified objects on failure, but
     // the destination itself never becomes ready before its exact ref set.
     if !precreated {
-        fs::create_dir(into)?;
+        fs::create_dir(into).map_err(|error| {
+            io::Error::new(error.kind(), format!("{}: {error}", into.display()))
+        })?;
     }
     let mut mapped_objects = 0;
     let mut preserved_signed_commits = 0;
@@ -1017,7 +1019,13 @@ fn open_local(path: &Path) -> io::Result<gix::Repository> {
 }
 
 fn git_directory(path: &Path) -> io::Result<PathBuf> {
-    if !fs::symlink_metadata(path)?.is_dir() {
+    let source = fs::symlink_metadata(path).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("Git source {}: {error}", path.display()),
+        )
+    })?;
+    if !source.is_dir() {
         return Err(invalid("Git source must be an ordinary local directory"));
     }
     let absolute = fs::canonicalize(path)?;

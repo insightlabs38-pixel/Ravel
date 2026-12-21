@@ -2,9 +2,76 @@
 
 [All `project` reference sections](project.md)
 
+## `ravel project change-set restack-plan`
+
+```text
+Review detached restack conflicts across all selected components
+
+Usage: ravel project change-set restack-plan [OPTIONS] --onto <ONTO> <CHANGE_SET>
+
+Arguments:
+  <CHANGE_SET>  
+
+Options:
+      --at <AT>      Directory from which to resolve repository and project context
+      --onto <ONTO>  
+      --json         Emit versioned JSON instead of human-readable output
+  -h, --help         Print help
+```
+
+
+## `ravel project change-set prepare-restack`
+
+```text
+Prepare, but do not publish, an exact coordinated restack proposal
+
+Usage: ravel project change-set prepare-restack [OPTIONS] --expect <EXPECT> <CHANGE_SET>
+
+Arguments:
+  <CHANGE_SET>  
+
+Options:
+      --at <AT>
+          Directory from which to resolve repository and project context
+      --ref <REFERENCE>
+          [default: main]
+      --expect <EXPECT>
+          
+      --json
+          Emit versioned JSON instead of human-readable output
+      --committer-name <COMMITTER_NAME>
+          
+      --committer-email <COMMITTER_EMAIL>
+          
+      --resolve <RESOLVE>
+          Resolve an exact conflict as COMPONENT:PATH=ours|theirs|base
+  -h, --help
+          Print help
+```
+
+
+## `ravel project change-set restack-status`
+
+```text
+Read the persisted source and decisions of a restacked Snapshot intent
+
+Usage: ravel project change-set restack-status [OPTIONS] <OPERATION>
+
+Arguments:
+  <OPERATION>  
+
+Options:
+      --at <AT>  Directory from which to resolve repository and project context
+      --json     Emit versioned JSON instead of human-readable output
+  -h, --help     Print help
+```
+
+
 ## `ravel project change-set prepare`
 
 ```text
+Record an exact Change Set proposal without publishing it
+
 Usage: ravel project change-set prepare [OPTIONS] <CHANGE_SET>
 
 Arguments:
@@ -12,7 +79,7 @@ Arguments:
 
 Options:
       --at <AT>          Directory from which to resolve repository and project context
-      --ref <REFERENCE>  [default: main]
+      --ref <REFERENCE>  Project ref the proposal targets [default: main]
       --json             Emit versioned JSON instead of human-readable output
   -h, --help             Print help
 ```
@@ -21,6 +88,8 @@ Options:
 ## `ravel project change-set publish`
 
 ```text
+Publish the exact proposal under the destination ref's validation policy
+
 Usage: ravel project change-set publish [OPTIONS] <CHANGE_SET>
 
 Arguments:
@@ -28,7 +97,7 @@ Arguments:
 
 Options:
       --at <AT>          Directory from which to resolve repository and project context
-      --ref <REFERENCE>  [default: main]
+      --ref <REFERENCE>  Project ref to advance [default: main]
       --json             Emit versioned JSON instead of human-readable output
   -h, --help             Print help
 ```
@@ -37,6 +106,8 @@ Options:
 ## `ravel project change-set abort`
 
 ```text
+Abort the draft Change Set or an eligible unpublished proposal
+
 Usage: ravel project change-set abort [OPTIONS] <CHANGE_SET>
 
 Arguments:
@@ -240,7 +311,7 @@ Arguments:
 
 Options:
       --at <AT>    Directory from which to resolve repository and project context
-      --run <RUN>  
+      --run <RUN>  Successful Run of the Project's required pipeline on this exact proposal
       --json       Emit versioned JSON instead of human-readable output
   -h, --help       Print help
 ```
@@ -817,87 +888,9 @@ Options:
       --port <PORT>
           [default: 0]
       --requests <REQUESTS>
-          
+          Stop serving after this many requests
       --artifact-budget <ARTIFACT_BUDGET>
           
-  -h, --help
-          Print help
-```
-
-
-## `ravel project preview-rollout-backup`
-
-```text
-Serve exact older rollout output as static files, without source or a Runtime
-
-Usage: ravel project preview-rollout-backup [OPTIONS] --expect <EXPECT> --service <SERVICES> <BACKUP>
-
-Arguments:
-  <BACKUP>  
-
-Options:
-      --at <AT>
-          Directory from which to resolve repository and project context
-      --expect <EXPECT>
-          
-      --json
-          Emit versioned JSON instead of human-readable output
-      --service <SERVICES>
-          Select an exact service to serve; repeat for additional routes
-      --port <PORT>
-          [default: 0]
-      --requests <REQUESTS>
-          
-      --artifact-budget <ARTIFACT_BUDGET>
-          Logical bytes across all selected routes, default 32 MiB
-  -h, --help
-          Print help
-```
-
-
-## `ravel project rebuild-release-archive`
-
-```text
-Rebuild an independently pinned offline static release and compare its task outputs
-
-Usage: ravel project rebuild-release-archive [OPTIONS] --expect <EXPECT> <ARCHIVE>
-
-Arguments:
-  <ARCHIVE>  
-
-Options:
-      --at <AT>
-          Directory from which to resolve repository and project context
-      --expect <EXPECT>
-          
-      --component <COMPONENT>
-          Optional explicit component. Omit both selectors to find the exact archived config Blob
-      --json
-          Emit versioned JSON instead of human-readable output
-      --pipeline <PIPELINE>
-          
-      --plan
-          Verify inputs and list requirements without executing a build
-      --service <SERVICES>
-          Rebuild only these exact archived services and their task dependencies
-      --trusted-host
-          
-      --docker
-          
-      --artifact-budget <ARTIFACT_BUDGET>
-          
-      --output-budget <OUTPUT_BUDGET>
-          
-      --source-byte-budget <SOURCE_BYTE_BUDGET>
-          Admit this many decoded historical source object bytes (default: 2 GiB)
-      --source-wire-budget <SOURCE_WIRE_BUDGET>
-          Admit this many encoded sealed source archive bytes (default: 3 GiB)
-      --source-object-budget <SOURCE_OBJECT_BUDGET>
-          Independently admit typed source objects across all pinned repositories
-      --packed-source
-          Reconstruct the archived source in private packed repository pools
-      --max-output-differences <MAX_OUTPUT_DIFFERENCES>
-          Limit detailed changed-path rows across all services (counts remain exact) [default: 128]
   -h, --help
           Print help
 ```

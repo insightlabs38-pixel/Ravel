@@ -832,6 +832,12 @@ fn open_stage_file(root: &Dir, path: &RepoPath) -> io::Result<File> {
                 ),
             ));
         }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(io::Error::new(
+                error.kind(),
+                format!("{}: not found in the working tree", path.as_str()),
+            ));
+        }
         Err(error) => return Err(error),
     };
     if !file.metadata()?.is_file() {

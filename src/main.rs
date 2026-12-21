@@ -73,6 +73,7 @@ enum RepositorySetupCommand {
     Root,
     /// Verify reachable repository metadata and Blob envelopes or bytes.
     Verify {
+        /// Also rehash every reachable Blob's bytes, not only their envelopes.
         #[arg(long)]
         deep: bool,
         /// Check one resolved Commit rather than the entire repository's retained roots.
@@ -90,6 +91,7 @@ enum RepositorySetupCommand {
     },
     /// Diagnose repository state without repairing or modifying it.
     Doctor {
+        /// Also rehash every reachable Blob's bytes, not only their envelopes.
         #[arg(long)]
         deep: bool,
         /// Report recorded CI and deployment state without starting or probing anything.
@@ -157,10 +159,13 @@ enum LocalCommand {
     },
     /// Commit explicitly staged files to the active branch.
     Commit {
+        /// The commit message.
         #[arg(short, long)]
         message: String,
+        /// Author name; defaults to the RAVEL_AUTHOR_NAME environment variable.
         #[arg(long)]
         author_name: Option<String>,
+        /// Author email; defaults to the RAVEL_AUTHOR_EMAIL environment variable.
         #[arg(long)]
         author_email: Option<String>,
         /// Logical object limit for the complete deep proof. Defaults to one million.
@@ -169,6 +174,7 @@ enum LocalCommand {
     },
     /// Compare the current commit, staged index, and working tree.
     Status {
+        /// Compare tracked paths only; skip discovering untracked files.
         #[arg(long)]
         tracked_only: bool,
         /// Report paths hidden by the root .ravelignore, without walking ignored directories.
@@ -186,10 +192,13 @@ enum LocalCommand {
     },
     /// Compare working, staged, or committed files.
     Diff {
+        /// Compare the staged index with the current commit instead of the working tree.
         #[arg(long, conflicts_with_all = ["from", "to"])]
         staged: bool,
+        /// Compare two committed revisions: the older side (requires --to).
         #[arg(long, requires = "to")]
         from: Option<ravel::selector::Revision>,
+        /// Compare two committed revisions: the newer side (requires --from).
         #[arg(long, requires = "from")]
         to: Option<ravel::selector::Revision>,
         /// Print per-file statistics without individual changed lines.
@@ -245,6 +254,7 @@ enum LocalCommand {
     Show {
         #[arg(default_value = "@")]
         revision: ravel::selector::Revision,
+        /// Also summarize the paths this commit changes against its first parent.
         #[arg(long)]
         stat: bool,
     },
@@ -253,6 +263,7 @@ enum LocalCommand {
     /// Recreate a missing tracked file without overwriting any working entry.
     Restore {
         path: ravel::path::RepoPath,
+        /// Take the committed file from this branch instead of the active one.
         #[arg(long)]
         from: Option<ravel::refs::BranchName>,
     },
@@ -271,10 +282,13 @@ enum LocalCommand {
     Log {
         #[arg(long, default_value_t = 20)]
         limit: usize,
+        /// Start from this revision instead of the current commit.
         #[arg(long)]
         from: Option<ravel::selector::Revision>,
+        /// Show only commits that change this exact path.
         #[arg(long)]
         path: Option<ravel::path::RepoPath>,
+        /// Walk every parent in topological order instead of first-parent history.
         #[arg(long)]
         all_parents: bool,
         /// Page first-parent history after inspecting this many commits, even if no rows match.
@@ -287,6 +301,7 @@ enum LocalCommand {
     Materialize {
         #[arg(default_value = "@")]
         revision: ravel::selector::Revision,
+        /// New directory to create; an existing path is never overwritten.
         #[arg(long)]
         into: PathBuf,
         /// Select exact root-relative files or directories; repeat as needed.
@@ -444,6 +459,7 @@ struct GitImportBorrowedArgs {
 #[derive(clap::Args)]
 struct GitImportArgs {
     source: PathBuf,
+    /// New native repository directory to create.
     #[arg(long)]
     into: PathBuf,
     /// Import just this exact local branch and its ancestry, without tags.
@@ -704,8 +720,10 @@ enum GitCommand {
         git_commit: String,
         #[arg(short, long)]
         message: String,
+        /// Author name; defaults to the RAVEL_AUTHOR_NAME environment variable.
         #[arg(long)]
         author_name: Option<String>,
+        /// Author email; defaults to the RAVEL_AUTHOR_EMAIL environment variable.
         #[arg(long)]
         author_email: Option<String>,
     },
@@ -714,6 +732,7 @@ enum GitCommand {
     Materialize {
         #[arg(default_value = "@")]
         revision: ravel::selector::Revision,
+        /// New directory to create; an existing path is never overwritten.
         #[arg(long)]
         into: PathBuf,
         /// Select literal exported paths, including inside explicitly bound Gitlinks.
@@ -861,16 +880,20 @@ enum OpCommand {
     /// Create a compensating commit for an eligible active-tip operation.
     Undo {
         id: uuid::Uuid,
+        /// Author name; defaults to the RAVEL_AUTHOR_NAME environment variable.
         #[arg(long)]
         author_name: Option<String>,
+        /// Author email; defaults to the RAVEL_AUTHOR_EMAIL environment variable.
         #[arg(long)]
         author_email: Option<String>,
     },
     /// Restore the prior content by compensating for the specified undo.
     Redo {
         id: uuid::Uuid,
+        /// Author name; defaults to the RAVEL_AUTHOR_NAME environment variable.
         #[arg(long)]
         author_name: Option<String>,
+        /// Author email; defaults to the RAVEL_AUTHOR_EMAIL environment variable.
         #[arg(long)]
         author_email: Option<String>,
     },
@@ -906,8 +929,10 @@ struct TagArgs {
     /// Create an annotated tag instead of a lightweight tag.
     #[arg(long, short, requires = "name")]
     message: Option<String>,
+    /// Author name; defaults to the RAVEL_AUTHOR_NAME environment variable.
     #[arg(long, requires = "message")]
     author_name: Option<String>,
+    /// Author email; defaults to the RAVEL_AUTHOR_EMAIL environment variable.
     #[arg(long, requires = "message")]
     author_email: Option<String>,
 }
@@ -995,10 +1020,13 @@ struct MergeArgs {
     /// Give the recorded resolution executable mode instead of regular mode.
     #[arg(long, requires = "resolve_file")]
     executable: bool,
+    /// Message for the merge commit.
     #[arg(short, long)]
     message: Option<String>,
+    /// Author name; defaults to the RAVEL_AUTHOR_NAME environment variable.
     #[arg(long, requires = "message")]
     author_name: Option<String>,
+    /// Author email; defaults to the RAVEL_AUTHOR_EMAIL environment variable.
     #[arg(long, requires = "message")]
     author_email: Option<String>,
 }
@@ -4010,6 +4038,8 @@ fn status(
         }
     } else if show_ignored {
         repo.workspace_status_including_ignored()?
+    } else if !tracked_only && !cli.json {
+        repo.workspace_status_grouped()?
     } else {
         repo.workspace_status(!tracked_only)?
     };

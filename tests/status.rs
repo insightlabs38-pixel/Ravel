@@ -759,3 +759,54 @@ fn human_status_keeps_staged_and_working_columns_distinct() {
     assert_eq!(tracked["staged"], "modified");
     assert_eq!(tracked["working"], "modified");
 }
+
+#[test]
+fn human_status_groups_wholly_untracked_directories_without_changing_json() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let run = |args: &[&str]| {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .current_dir(root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    run(&["init"]);
+    fs::create_dir_all(root.join("src/nested")).unwrap();
+    fs::write(root.join("src/lib.rs"), b"tracked").unwrap();
+    fs::write(root.join(".gitignore"), b"target\n").unwrap();
+    run(&["add", "src/lib.rs", ".gitignore"]);
+    run(&[
+        "commit",
+        "-m",
+        "base",
+        "--author-name",
+        "A",
+        "--author-email",
+        "a@example.test",
+    ]);
+    for n in 0..50 {
+        fs::create_dir_all(root.join(format!("target/debug/d{n}"))).unwrap();
+        fs::write(root.join(format!("target/debug/d{n}/out")), b"build").unwrap();
+    }
+    fs::write(root.join("src/new.rs"), b"new").unwrap();
+    fs::write(root.join("src/nested/a.rs"), b"a").unwrap();
+    fs::write(root.join("src/nested/b.rs"), b"b").unwrap();
+    let human = run(&["status"]);
+    let lines: Vec<_> = human.lines().collect();
+    assert_eq!(
+        lines,
+        ["?? src/nested/", "?? src/new.rs", "?? target/",],
+        "{human}"
+    );
+    // A tracked directory with a new file is never folded into one row.
+    assert!(!human.contains("?? src/\n"));
+    // Machine output keeps every exact path.
+    let json: serde_json::Value = serde_json::from_str(&run(&["--json", "status"])).unwrap();
+    assert_eq!(json["paths"].as_array().unwrap().len(), 53);
+    fs::write(root.join(".ravelignore"), b":gitignore\n").unwrap();
+    let applied = run(&["status"]);
+    assert!(!applied.contains("target"), "{applied}");
+}

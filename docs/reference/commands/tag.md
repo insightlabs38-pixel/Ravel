@@ -23,8 +23,8 @@ Options:
       --target <TARGET>                
       --object-budget <OBJECT_BUDGET>  Logical object limit for complete target verification
   -m, --message <MESSAGE>              Create an annotated tag instead of a lightweight tag
-      --author-name <AUTHOR_NAME>      
-      --author-email <AUTHOR_EMAIL>    
+      --author-name <AUTHOR_NAME>      Author name; defaults to the RAVEL_AUTHOR_NAME environment variable
+      --author-email <AUTHOR_EMAIL>    Author email; defaults to the RAVEL_AUTHOR_EMAIL environment variable
   -h, --help                           Print help
 ```
 

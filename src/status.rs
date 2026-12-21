@@ -117,6 +117,78 @@ impl Repository {
         show_ignored: bool,
         scope: Option<&PathScope>,
     ) -> io::Result<(Option<ObjectId>, Vec<PathStatus>)> {
+        let (tip, entries) = self.status_entries(branch, untracked, show_ignored, scope)?;
+        Ok((tip, status_rows(entries)))
+    }
+
+    /// Workspace status for people: a directory whose every entry is
+    /// untracked, with nothing tracked or staged beneath it, is one row
+    /// ending in `/`. The exact per-file rows stay available unchanged.
+    pub fn workspace_status_grouped(&self) -> io::Result<Vec<PathStatus>> {
+        let (_, entries) = self.status_entries(None, true, false, None)?;
+        if !entries
+            .values()
+            .any(|(staged, working)| staged.is_none() && *working == Some(Change::Untracked))
+        {
+            return Ok(status_rows(entries));
+        }
+        let mut mixed = BTreeSet::<&str>::new();
+        let mut untracked = BTreeSet::<&str>::new();
+        for (path, (staged, working)) in &entries {
+            let only_untracked = staged.is_none() && *working == Some(Change::Untracked);
+            for (cut, _) in path.as_str().match_indices('/') {
+                let directory = &path.as_str()[..cut];
+                if only_untracked {
+                    untracked.insert(directory);
+                } else {
+                    mixed.insert(directory);
+                }
+            }
+        }
+        let wholly: BTreeSet<&str> = untracked.difference(&mixed).copied().collect();
+        fn outermost<'p>(path: &'p str, wholly: &BTreeSet<&str>) -> Option<&'p str> {
+            path.match_indices('/')
+                .map(|(cut, _)| &path[..cut])
+                .find(|directory| wholly.contains(directory))
+        }
+        let mut rows = Vec::new();
+        let mut last: Option<&str> = None;
+        for (path, (staged, working)) in &entries {
+            if staged.is_none() && *working == Some(Change::Untracked) {
+                if let Some(directory) = outermost(path.as_str(), &wholly) {
+                    if last != Some(directory) {
+                        rows.push(PathStatus {
+                            path: format!("{directory}/"),
+                            staged: None,
+                            working: Some(Change::Untracked),
+                        });
+                        last = Some(directory);
+                    }
+                    continue;
+                }
+            }
+            if staged.is_some() || working.is_some() {
+                rows.push(PathStatus {
+                    path: path.as_str().to_owned(),
+                    staged: *staged,
+                    working: *working,
+                });
+            }
+        }
+        Ok(rows)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn status_entries(
+        &self,
+        branch: Option<&BranchName>,
+        untracked: bool,
+        show_ignored: bool,
+        scope: Option<&PathScope>,
+    ) -> io::Result<(
+        Option<ObjectId>,
+        BTreeMap<RepoPath, (Option<Change>, Option<Change>)>,
+    )> {
         let _worktree = self.lock_worktree(false)?;
         let mut db = database(&self.info().root.join(".ravel"), false)?;
         let tx = db.transaction().map_err(sql_error)?;
@@ -213,19 +285,7 @@ impl Repository {
                 scan_untracked::<false>(&working_root, "", 0, &mut visited, &mut entries, options)?;
             }
         }
-        Ok((
-            tip,
-            entries
-                .into_iter()
-                .filter_map(|(path, (staged, working))| {
-                    (staged.is_some() || working.is_some()).then(|| PathStatus {
-                        path: path.as_str().to_owned(),
-                        staged,
-                        working,
-                    })
-                })
-                .collect(),
-        ))
+        Ok((tip, entries))
     }
 
     pub(crate) fn commit_files_under(
@@ -463,6 +523,19 @@ fn compare_file_buffered<const STATUS_LINKS: bool>(
         (ObjectId(*digest.finalize().as_bytes()) != expected.1 || mode != expected.0)
             .then_some(Change::Modified),
     )
+}
+
+fn status_rows(entries: BTreeMap<RepoPath, (Option<Change>, Option<Change>)>) -> Vec<PathStatus> {
+    entries
+        .into_iter()
+        .filter_map(|(path, (staged, working))| {
+            (staged.is_some() || working.is_some()).then(|| PathStatus {
+                path: path.as_str().to_owned(),
+                staged,
+                working,
+            })
+        })
+        .collect()
 }
 
 #[derive(Clone, Copy)]

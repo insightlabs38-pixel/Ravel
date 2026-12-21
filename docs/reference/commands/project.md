@@ -62,6 +62,6 @@ Options:
 ```
 
 - [Part 1: `ravel project init` onward](project-1.md)
-- [Part 2: `ravel project change-set prepare` onward](project-2.md)
-- [Part 3: `ravel project preview-proposal` onward](project-3.md)
-- [Part 4: `ravel project restore` onward](project-4.md)
+- [Part 2: `ravel project change-set restack-plan` onward](project-2.md)
+- [Part 3: `ravel project preview-rollout-backup` onward](project-3.md)
+- [Part 4: `ravel project bundle-delta-live` onward](project-4.md)

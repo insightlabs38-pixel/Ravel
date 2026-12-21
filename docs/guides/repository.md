@@ -42,7 +42,10 @@ The name and email on a commit identify its author in history. They are
 not a signature or proof that a particular user was authorized to publish
 a branch. When you need proof over a selected identity, use the relevant
 [provenance workflow](../reference/architecture.md) rather than relying
-on the human-readable author field.
+on the human-readable author field. For scripted local identity,
+`RAVEL_AUTHOR_NAME` and `RAVEL_AUTHOR_EMAIL` can supply author or
+committer defaults where the command documents them. Explicit
+command options take priority.
 
 ## Stage paths deliberately
 
@@ -91,6 +94,12 @@ printf 'README.md\nsrc/settings.toml\n' | ravel status --paths-from -
 ravel diff --path src
 ravel diff --staged --stat
 ```
+
+Ordinary human status groups a directory whose visible changes are
+entirely untracked into a row ending in `/`. It does not group a
+parent that owns any tracked or staged entry. JSON, scoped, and
+explicit ignored-path status continue to report the individual
+paths so scripts can act on an exact spelling.
 
 The manifest for `--paths-from` contains UTF-8 paths, one per line; it does
 not contain glob expressions. The default manifest admission limit is

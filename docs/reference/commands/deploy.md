@@ -177,7 +177,7 @@ Arguments:
 Options:
       --at <AT>              Directory from which to resolve repository and project context
       --project              
-      --requests <REQUESTS>  
+      --requests <REQUESTS>  Stop serving after this many requests
       --json                 Emit versioned JSON instead of human-readable output
   -h, --help                 Print help
 ```

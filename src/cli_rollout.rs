@@ -202,6 +202,7 @@ pub(super) enum RolloutWrite {
     },
     Serve {
         name: String,
+        /// Stop serving after this many requests.
         #[arg(long)]
         requests: Option<usize>,
     },
@@ -212,8 +213,10 @@ pub(super) enum RolloutWrite {
         path: ravel::path::RepoPath,
         #[arg(long)]
         component: String,
+        /// Run tasks directly on this host. An explicit trust decision, not a sandbox.
         #[arg(long, conflicts_with = "docker", required_unless_present = "docker")]
         trusted_host: bool,
+        /// Run each task in a Docker container instead of on the host.
         #[arg(long)]
         docker: bool,
         /// Use the configured digest-pinned OCI backend; never auto-detect trusted execution.
@@ -233,6 +236,7 @@ pub(super) enum RolloutWrite {
         name: String,
         #[arg(long)]
         trusted_docker: bool,
+        /// Stop the foreground listener after this many requests.
         #[arg(long)]
         requests: Option<usize>,
         /// On post-activation health failure, serve exactly this DESIRED:RECOVERY pair.

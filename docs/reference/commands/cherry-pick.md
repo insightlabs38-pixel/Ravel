@@ -16,21 +16,21 @@ Options:
       --at <AT>
           Directory from which to resolve repository and project context
       --mainline <MAINLINE>
-          
+          For a merge commit, replay its delta against this parent (1 = first)
       --committer-name <COMMITTER_NAME>
-          
+          Committer name; defaults to the RAVEL_AUTHOR_NAME environment variable
       --json
           Emit versioned JSON instead of human-readable output
       --committer-email <COMMITTER_EMAIL>
-          
+          Committer email; defaults to the RAVEL_AUTHOR_EMAIL environment variable
       --resolve <CHOICES>
           Choose an exact conflicting path with PATH=ours|theirs|base; repeat for every conflict
       --continue
-          
+          Finish the prepared operation after every conflict has a recorded choice
       --abort
-          
+          Abandon the prepared operation before it changes any working file
       --pending
-          
+          Show the prepared operation, its conflicts and recorded choices
   -h, --help
           Print help
 ```

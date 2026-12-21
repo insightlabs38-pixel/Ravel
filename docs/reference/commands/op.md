@@ -69,8 +69,8 @@ Arguments:
 
 Options:
       --at <AT>                      Directory from which to resolve repository and project context
-      --author-name <AUTHOR_NAME>    
-      --author-email <AUTHOR_EMAIL>  
+      --author-name <AUTHOR_NAME>    Author name; defaults to the RAVEL_AUTHOR_NAME environment variable
+      --author-email <AUTHOR_EMAIL>  Author email; defaults to the RAVEL_AUTHOR_EMAIL environment variable
       --json                         Emit versioned JSON instead of human-readable output
   -h, --help                         Print help
 ```
@@ -88,8 +88,8 @@ Arguments:
 
 Options:
       --at <AT>                      Directory from which to resolve repository and project context
-      --author-name <AUTHOR_NAME>    
-      --author-email <AUTHOR_EMAIL>  
+      --author-name <AUTHOR_NAME>    Author name; defaults to the RAVEL_AUTHOR_NAME environment variable
+      --author-email <AUTHOR_EMAIL>  Author email; defaults to the RAVEL_AUTHOR_EMAIL environment variable
       --json                         Emit versioned JSON instead of human-readable output
   -h, --help                         Print help
 ```

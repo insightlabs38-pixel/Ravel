@@ -10,17 +10,17 @@ use std::{
 };
 #[derive(Subcommand)]
 pub(super) enum WorkspaceCommand {
+    /// Create a named workspace view pinned to one published Snapshot.
     Create {
         name: String,
+        /// Published Snapshot ref or ID to pin.
         #[arg(long, default_value = "main")]
         from: SnapshotSelector,
     },
-    Open {
-        name: String,
-    },
-    Status {
-        name: Option<String>,
-    },
+    /// Make a named workspace view the active one.
+    Open { name: String },
+    /// Show a workspace view's pins and each bound component's local changes.
+    Status { name: Option<String> },
     /// Compare the published Snapshots pinned by two workspace names.
     Compare {
         from: String,
@@ -41,16 +41,18 @@ pub(super) enum WorkspaceCommand {
         #[arg(long, requires = "limit")]
         after: Option<String>,
     },
+    /// Move a workspace view to another published Snapshot under an exact guard.
     Repin {
         name: String,
+        /// Refuse unless the view still pins this exact Snapshot.
         #[arg(long)]
         expect: ObjectId,
+        /// Published Snapshot ref or ID to pin instead.
         #[arg(long)]
         from: SnapshotSelector,
     },
-    Close {
-        name: String,
-    },
+    /// Close a workspace view; no component files or Snapshots change.
+    Close { name: String },
     /// Provision independent writable component checkouts of one published Snapshot.
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     Provision {
@@ -67,9 +69,7 @@ pub(super) enum WorkspaceCommand {
     },
     /// Resume a writable checkout provisioning claim without touching source checkouts.
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    ResumeProvision {
-        name: String,
-    },
+    ResumeProvision { name: String },
     /// Move a registered independent checkout root without altering its files.
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     Move {
@@ -79,9 +79,7 @@ pub(super) enum WorkspaceCommand {
     },
     /// Release a pending move only if the exact original root still exists.
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    CancelMove {
-        name: String,
-    },
+    CancelMove { name: String },
     /// Prepare a Snapshot from exact committed independent checkout heads.
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     Propose {

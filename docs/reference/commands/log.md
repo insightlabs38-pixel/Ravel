@@ -12,10 +12,10 @@ Usage: ravel log [OPTIONS]
 Options:
       --at <AT>                    Directory from which to resolve repository and project context
       --limit <LIMIT>              [default: 20]
-      --from <FROM>                
+      --from <FROM>                Start from this revision instead of the current commit
       --json                       Emit versioned JSON instead of human-readable output
-      --path <PATH>                
-      --all-parents                
+      --path <PATH>                Show only commits that change this exact path
+      --all-parents                Walk every parent in topological order instead of first-parent history
       --scan-budget <SCAN_BUDGET>  Page first-parent history after inspecting this many commits, even if no rows match
   -h, --help                       Print help
 ```

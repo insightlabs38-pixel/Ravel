@@ -45,7 +45,7 @@ Arguments:
 
 Options:
       --at <AT>                    Directory from which to resolve repository and project context
-      --description <DESCRIPTION>  
+      --description <DESCRIPTION>  Human description of the logical Change
       --from <FROM>                [default: @]
       --json                       Emit versioned JSON instead of human-readable output
   -h, --help                       Print help
@@ -64,13 +64,13 @@ Arguments:
 
 Options:
       --at <AT>                      Directory from which to resolve repository and project context
-      --path <PATH>                  
+      --path <PATH>                  Capture this working file into the new revision; repeat as needed
       --json                         Emit versioned JSON instead of human-readable output
-      --remove <REMOVE>              
-      --expect <EXPECT>              
-  -m, --message <MESSAGE>            
-      --author-name <AUTHOR_NAME>    
-      --author-email <AUTHOR_EMAIL>  
+      --remove <REMOVE>              Record this path as removed in the new revision; repeat as needed
+      --expect <EXPECT>              Refuse unless the Change's current revision is still this exact ID
+  -m, --message <MESSAGE>            Message for the new revision
+      --author-name <AUTHOR_NAME>    Author name; defaults to the RAVEL_AUTHOR_NAME environment variable
+      --author-email <AUTHOR_EMAIL>  Author email; defaults to the RAVEL_AUTHOR_EMAIL environment variable
   -h, --help                         Print help
 ```
 
@@ -112,8 +112,8 @@ Options:
       --path <PATH>                  
       --hunk-file <HUNK_FILE>        One changed UTF-8 file to partition by its exact hunk IDs
       --hunk <HUNK>                  Exact ID shown by change hunks; repeat to select more than one
-      --author-name <AUTHOR_NAME>    
-      --author-email <AUTHOR_EMAIL>  
+      --author-name <AUTHOR_NAME>    Author name; defaults to the RAVEL_AUTHOR_NAME environment variable
+      --author-email <AUTHOR_EMAIL>  Author email; defaults to the RAVEL_AUTHOR_EMAIL environment variable
   -h, --help                         Print help
 ```
 
@@ -134,8 +134,8 @@ Options:
       --into <INTO>                  
       --json                         Emit versioned JSON instead of human-readable output
       --merge-content                Allow the shared three-way planner to combine non-overlapping edits within a file
-      --author-name <AUTHOR_NAME>    
-      --author-email <AUTHOR_EMAIL>  
+      --author-name <AUTHOR_NAME>    Author name; defaults to the RAVEL_AUTHOR_NAME environment variable
+      --author-email <AUTHOR_EMAIL>  Author email; defaults to the RAVEL_AUTHOR_EMAIL environment variable
   -h, --help                         Print help
 ```
 
@@ -155,8 +155,8 @@ Options:
       --onto <ONTO>                  
       --into <INTO>                  
       --json                         Emit versioned JSON instead of human-readable output
-      --author-name <AUTHOR_NAME>    
-      --author-email <AUTHOR_EMAIL>  
+      --author-name <AUTHOR_NAME>    Author name; defaults to the RAVEL_AUTHOR_NAME environment variable
+      --author-email <AUTHOR_EMAIL>  Author email; defaults to the RAVEL_AUTHOR_EMAIL environment variable
   -h, --help                         Print help
 ```
 

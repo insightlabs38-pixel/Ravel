@@ -13,6 +13,7 @@ pub(super) enum ChangeCommand {
     /// Create a named logical Change at an exact base commit.
     Create {
         name: String,
+        /// Human description of the logical Change.
         #[arg(long)]
         description: String,
         #[arg(long, default_value = "@")]
@@ -21,16 +22,22 @@ pub(super) enum ChangeCommand {
     /// Capture selected worktree paths directly, without touching the index.
     Revise {
         change: String,
+        /// Capture this working file into the new revision; repeat as needed.
         #[arg(long)]
         path: Vec<RepoPath>,
+        /// Record this path as removed in the new revision; repeat as needed.
         #[arg(long)]
         remove: Vec<RepoPath>,
+        /// Refuse unless the Change's current revision is still this exact ID.
         #[arg(long)]
         expect: Option<ObjectId>,
+        /// Message for the new revision.
         #[arg(long, short)]
         message: String,
+        /// Author name; defaults to the RAVEL_AUTHOR_NAME environment variable.
         #[arg(long)]
         author_name: Option<String>,
+        /// Author email; defaults to the RAVEL_AUTHOR_EMAIL environment variable.
         #[arg(long)]
         author_email: Option<String>,
     },
@@ -53,8 +60,10 @@ pub(super) enum ChangeCommand {
         /// Exact ID shown by change hunks; repeat to select more than one.
         #[arg(long, requires = "hunk_file")]
         hunk: Vec<ObjectId>,
+        /// Author name; defaults to the RAVEL_AUTHOR_NAME environment variable.
         #[arg(long)]
         author_name: Option<String>,
+        /// Author email; defaults to the RAVEL_AUTHOR_EMAIL environment variable.
         #[arg(long)]
         author_email: Option<String>,
     },
@@ -67,8 +76,10 @@ pub(super) enum ChangeCommand {
         /// Allow the shared three-way planner to combine non-overlapping edits within a file.
         #[arg(long)]
         merge_content: bool,
+        /// Author name; defaults to the RAVEL_AUTHOR_NAME environment variable.
         #[arg(long)]
         author_name: Option<String>,
+        /// Author email; defaults to the RAVEL_AUTHOR_EMAIL environment variable.
         #[arg(long)]
         author_email: Option<String>,
     },
@@ -79,8 +90,10 @@ pub(super) enum ChangeCommand {
         onto: Revision,
         #[arg(long)]
         into: String,
+        /// Author name; defaults to the RAVEL_AUTHOR_NAME environment variable.
         #[arg(long)]
         author_name: Option<String>,
+        /// Author email; defaults to the RAVEL_AUTHOR_EMAIL environment variable.
         #[arg(long)]
         author_email: Option<String>,
     },

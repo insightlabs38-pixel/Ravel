@@ -53,6 +53,7 @@ pub(super) enum DeployCommand {
     /// Run the loopback supervisor in the foreground.
     Serve {
         name: String,
+        /// Stop serving after this many requests.
         #[arg(long)]
         requests: Option<usize>,
     },

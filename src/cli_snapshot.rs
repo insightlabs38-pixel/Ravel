@@ -66,6 +66,7 @@ pub(super) enum SnapshotCommand {
     /// Attach a successful exact-pipeline Run to a prepared Snapshot.
     Attest {
         operation: Uuid,
+        /// Successful Run of the Project's required pipeline on this exact proposal.
         #[arg(long)]
         run: Uuid,
     },

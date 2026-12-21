@@ -11,7 +11,7 @@ Usage: ravel doctor [OPTIONS]
 
 Options:
       --at <AT>           Directory from which to resolve repository and project context
-      --deep              
+      --deep              Also rehash every reachable Blob's bytes, not only their envelopes
       --json              Emit versioned JSON instead of human-readable output
       --runtime           Report recorded CI and deployment state without starting or probing anything
       --artifact-storage  Include local artifact storage and its recorded deployment roles

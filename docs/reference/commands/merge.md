@@ -50,11 +50,11 @@ Options:
       --executable
           Give the recorded resolution executable mode instead of regular mode
   -m, --message <MESSAGE>
-          
+          Message for the merge commit
       --author-name <AUTHOR_NAME>
-          
+          Author name; defaults to the RAVEL_AUTHOR_NAME environment variable
       --author-email <AUTHOR_EMAIL>
-          
+          Author email; defaults to the RAVEL_AUTHOR_EMAIL environment variable
   -h, --help
           Print help
 ```

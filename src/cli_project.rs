@@ -169,6 +169,7 @@ pub(super) struct ProjectPreviewReleaseArchiveArgs {
     services: Vec<String>,
     #[arg(long, default_value_t = 0)]
     port: u16,
+    /// Stop serving after this many requests.
     #[arg(long)]
     requests: Option<usize>,
     #[arg(long)]
@@ -232,8 +233,10 @@ pub(super) struct ProjectRebuildReleaseArchiveArgs {
     /// Rebuild only these exact archived services and their task dependencies.
     #[arg(long = "service")]
     services: Vec<String>,
+    /// Run tasks directly on this host. An explicit trust decision, not a sandbox.
     #[arg(long, conflicts_with = "docker", required_unless_present_any = ["docker", "plan"])]
     trusted_host: bool,
+    /// Run each task in a Docker container instead of on the host.
     #[arg(long)]
     docker: bool,
     #[arg(long)]
@@ -263,12 +266,15 @@ pub(super) struct ProjectPreviewProposalArgs {
     /// Run only this output task and its declared dependencies in isolated checkouts.
     #[arg(long)]
     focused: bool,
+    /// Run tasks directly on this host. An explicit trust decision, not a sandbox.
     #[arg(long, conflicts_with = "docker", required_unless_present = "docker")]
     trusted_host: bool,
+    /// Run each task in a Docker container instead of on the host.
     #[arg(long)]
     docker: bool,
     #[arg(long, default_value_t = 0)]
     port: u16,
+    /// Stop serving after this many requests.
     #[arg(long)]
     requests: Option<usize>,
     /// Stop admitting requests this many seconds after the preview is ready.
@@ -765,23 +771,29 @@ pub(super) enum ArchiveCommand {
 
 #[derive(Subcommand)]
 pub(super) enum ComponentCommand {
+    /// List the manifest's components and this machine's repository bindings.
     List,
+    /// Add a component to the manifest and bind it to a local repository.
     Add {
         name: String,
+        /// Local native repository to bind as this component on this machine.
         #[arg(long)]
         repo: PathBuf,
+        /// Relative directory where the component appears in composed Project trees.
         #[arg(long)]
         mount: String,
         #[arg(long, default_value = "source")]
         role: String,
+        /// Name of another component this one depends on; repeat as needed.
         #[arg(long)]
         requires: Vec<String>,
     },
-    Remove {
-        name: String,
-    },
+    /// Remove a component no other component requires; published Snapshots keep their pins.
+    Remove { name: String },
+    /// Rebind an existing component to a local repository on this machine.
     Bind {
         name: String,
+        /// Local native repository to bind.
         #[arg(long)]
         repo: PathBuf,
     },

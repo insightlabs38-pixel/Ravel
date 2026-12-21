@@ -11,7 +11,7 @@ Usage: ravel verify [OPTIONS]
 
 Options:
       --at <AT>                        Directory from which to resolve repository and project context
-      --deep                           
+      --deep                           Also rehash every reachable Blob's bytes, not only their envelopes
       --json                           Emit versioned JSON instead of human-readable output
       --revision <REVISION>            Check one resolved Commit rather than the entire repository's retained roots
       --tree-only                      Check the selected tree and its Blobs, not parent commits or older trees

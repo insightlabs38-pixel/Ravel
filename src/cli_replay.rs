@@ -12,19 +12,25 @@ use uuid::Uuid;
 #[command(group(clap::ArgGroup::new("replay_action").args(["source","proceed","abort","pending"]).required(true).multiple(false)))]
 pub(super) struct CherryPickArgs {
     source: Option<Revision>,
+    /// For a merge commit, replay its delta against this parent (1 = first).
     #[arg(long, requires = "source")]
     mainline: Option<usize>,
+    /// Committer name; defaults to the RAVEL_AUTHOR_NAME environment variable.
     #[arg(long, requires = "source")]
     committer_name: Option<String>,
+    /// Committer email; defaults to the RAVEL_AUTHOR_EMAIL environment variable.
     #[arg(long, requires = "source")]
     committer_email: Option<String>,
     /// Choose an exact conflicting path with PATH=ours|theirs|base; repeat for every conflict.
     #[arg(long = "resolve", requires = "source")]
     choices: Vec<String>,
+    /// Finish the prepared operation after every conflict has a recorded choice.
     #[arg(long = "continue")]
     proceed: bool,
+    /// Abandon the prepared operation before it changes any working file.
     #[arg(long)]
     abort: bool,
+    /// Show the prepared operation, its conflicts and recorded choices.
     #[arg(long)]
     pending: bool,
 }
@@ -167,8 +173,10 @@ pub(super) struct ReplayStackArgs {
     onto: Revision,
     #[arg(long)]
     into: ravel::refs::BranchName,
+    /// Committer name; defaults to the RAVEL_AUTHOR_NAME environment variable.
     #[arg(long)]
     committer_name: Option<String>,
+    /// Committer email; defaults to the RAVEL_AUTHOR_EMAIL environment variable.
     #[arg(long)]
     committer_email: Option<String>,
     /// Resolve an exact conflict with SOURCE_ID:PATH=ours|theirs|base.
@@ -274,17 +282,22 @@ pub(super) struct RebaseArgs {
     /// Exact revision that will become the rewritten range's parent.
     #[arg(long, requires = "base")]
     onto: Option<Revision>,
+    /// Committer name; defaults to the RAVEL_AUTHOR_NAME environment variable.
     #[arg(long, requires = "base")]
     committer_name: Option<String>,
+    /// Committer email; defaults to the RAVEL_AUTHOR_EMAIL environment variable.
     #[arg(long, requires = "base")]
     committer_email: Option<String>,
     /// Resolve an exact conflict with SOURCE_ID:PATH=ours|theirs|base.
     #[arg(long = "resolve", requires = "base")]
     choices: Vec<String>,
+    /// Finish the prepared operation after every conflict has a recorded choice.
     #[arg(long = "continue")]
     proceed: bool,
+    /// Abandon the prepared operation before it changes any working file.
     #[arg(long)]
     abort: bool,
+    /// Show the prepared operation, its conflicts and recorded choices.
     #[arg(long)]
     pending: bool,
 }

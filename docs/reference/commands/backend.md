@@ -164,7 +164,7 @@ Options:
       --project              
       --trusted-docker       
       --json                 Emit versioned JSON instead of human-readable output
-      --requests <REQUESTS>  
+      --requests <REQUESTS>  Stop serving after this many requests
   -h, --help                 Print help
 ```
 

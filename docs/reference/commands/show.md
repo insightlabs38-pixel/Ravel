@@ -14,7 +14,7 @@ Arguments:
 
 Options:
       --at <AT>  Directory from which to resolve repository and project context
-      --stat     
+      --stat     Also summarize the paths this commit changes against its first parent
       --json     Emit versioned JSON instead of human-readable output
   -h, --help     Print help
 ```

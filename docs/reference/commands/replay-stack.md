@@ -23,9 +23,9 @@ Options:
       --into <INTO>
           
       --committer-name <COMMITTER_NAME>
-          
+          Committer name; defaults to the RAVEL_AUTHOR_NAME environment variable
       --committer-email <COMMITTER_EMAIL>
-          
+          Committer email; defaults to the RAVEL_AUTHOR_EMAIL environment variable
       --resolve <CHOICES>
           Resolve an exact conflict with SOURCE_ID:PATH=ours|theirs|base
   -h, --help

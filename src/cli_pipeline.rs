@@ -55,6 +55,7 @@ pub(super) struct ExportArtifactArgs {
     id: ravel::object::ObjectId,
     #[arg(long)]
     into: PathBuf,
+    /// Read from the enclosing Project's Runtime instead of the repository.
     #[arg(long)]
     project: bool,
     /// Maximum logical bytes to write. Defaults to 512 MiB.
@@ -179,8 +180,10 @@ pub(super) struct RunGitlinksArgs {
 pub(super) struct RunArgs {
     #[command(flatten)]
     source: SourceArgs,
+    /// Run trusted commands directly on this host; not a sandbox.
     #[arg(long, conflicts_with = "docker")]
     trusted_host: bool,
+    /// Use pinned Docker tasks rather than host execution.
     #[arg(long)]
     docker: bool,
     /// Run a pinned local static helper with explicit Linux filesystem/socket restrictions.
@@ -272,6 +275,7 @@ pub(super) struct BisectArgs {
 
 #[derive(Args)]
 pub(super) struct ArtifactCensusArgs {
+    /// Read from the enclosing Project's Runtime instead of the repository.
     #[arg(long)]
     project: bool,
     /// Also verify exact immutable payload bytes once per distinct Blob.
@@ -353,6 +357,7 @@ pub(super) enum PipelineCommand {
     /// Inspect a durable Run and its attempts.
     Status {
         id: Uuid,
+        /// Select the enclosing Project's Runtime instead of the repository.
         #[arg(long)]
         project: bool,
         /// Inspect an independent Run ledger without opening a Project.
@@ -363,6 +368,7 @@ pub(super) enum PipelineCommand {
     Compare {
         before: Uuid,
         after: Uuid,
+        /// Select the enclosing Project's Runtime instead of the repository.
         #[arg(long)]
         project: bool,
         /// Use an independent composition or preview evidence ledger.
@@ -373,6 +379,7 @@ pub(super) enum PipelineCommand {
     List {
         #[arg(long, default_value_t = 20)]
         limit: usize,
+        /// Select the enclosing Project's Runtime instead of the repository.
         #[arg(long)]
         project: bool,
         /// List an independent Run ledger without opening a Project.
@@ -388,6 +395,7 @@ pub(super) enum PipelineCommand {
     /// Request cooperative cancellation from an active runner.
     Cancel {
         id: Uuid,
+        /// Select the enclosing Project's Runtime instead of the repository.
         #[arg(long)]
         project: bool,
     },
@@ -395,11 +403,13 @@ pub(super) enum PipelineCommand {
     Logs {
         id: Uuid,
         task: String,
+        /// Read the task's standard error instead of standard output.
         #[arg(long)]
         stderr: bool,
         /// Return only the last N lines retained in this capped stream.
         #[arg(long)]
         tail: Option<usize>,
+        /// Select the enclosing Project's Runtime instead of the repository.
         #[arg(long)]
         project: bool,
     },
@@ -409,12 +419,14 @@ pub(super) enum PipelineCommand {
         /// Explain observed action changes relative to this exact Run.
         #[arg(long)]
         against: Option<Uuid>,
+        /// Select the enclosing Project's Runtime instead of the repository.
         #[arg(long)]
         project: bool,
     },
     /// List artifact content identities and task provenance.
     Artifacts {
         id: Uuid,
+        /// Select the enclosing Project's Runtime instead of the repository.
         #[arg(long)]
         project: bool,
         /// Also report the observed storage of distinct outputs for this Run.
@@ -469,8 +481,10 @@ pub(super) enum PipelineCommand {
         task: Option<String>,
         #[arg(long, default_value_t = 0)]
         port: u16,
+        /// Select the enclosing Project's Runtime instead of the repository.
         #[arg(long)]
         project: bool,
+        /// Stop serving after this many requests.
         #[arg(long)]
         requests: Option<usize>,
         /// Verify large assets into private scratch and stream them, within this byte budget.
@@ -486,14 +500,17 @@ pub(super) enum PipelineCommand {
         spool_budget: u64,
         #[arg(long, default_value_t = 0)]
         port: u16,
+        /// Select the enclosing Project's Runtime instead of the repository.
         #[arg(long)]
         project: bool,
+        /// Stop serving after this many requests.
         #[arg(long)]
         requests: Option<usize>,
     },
     /// Mark a stopped runner interrupted; does not replay commands.
     Recover {
         id: Uuid,
+        /// Select the enclosing Project's Runtime instead of the repository.
         #[arg(long)]
         project: bool,
     },
@@ -501,12 +518,16 @@ pub(super) enum PipelineCommand {
 #[derive(Args)]
 pub(super) struct SourceArgs {
     path: RepoPath,
+    /// Repository revision whose committed pipeline and source to use (default: the current commit).
     #[arg(long, conflicts_with_all = ["snapshot","proposal"])]
     from: Option<Revision>,
+    /// Project Snapshot ref or ID whose pinned components to use (requires --component).
     #[arg(long, requires = "component")]
     snapshot: Option<SnapshotSelector>,
+    /// Prepared Project proposal operation ID to use (requires --component).
     #[arg(long, requires = "component", conflicts_with = "snapshot")]
     proposal: Option<Uuid>,
+    /// Project component whose pinned source holds the pipeline file.
     #[arg(long)]
     component: Option<String>,
 }
@@ -553,9 +574,9 @@ impl Source {
                     project.proposal_pipeline_plan(id, component, &args.path)
                 } else {
                     project.pipeline_plan(
-                        args.snapshot
-                            .as_ref()
-                            .ok_or_else(|| bad("Project pipeline needs a Snapshot"))?,
+                        args.snapshot.as_ref().ok_or_else(|| {
+                            bad("Project pipeline needs --snapshot REF or --proposal ID")
+                        })?,
                         component,
                         &args.path,
                     )
@@ -2032,8 +2053,19 @@ fn print(cli: &crate::Cli, receipt: &RunReceipt) -> io::Result<()> {
         if let Some(prior) = receipt.retry_of {
             writeln!(out, "  Retry of {prior}")?;
         }
-        for a in &receipt.attempts {
-            writeln!(out, "  {}: {}", a.task, a.state)?;
+        for attempt in &receipt.attempts {
+            write!(out, "  {}: {}", attempt.task, attempt.state)?;
+            match (
+                attempt.reason.as_deref(),
+                attempt.exit_code.filter(|&code| code != 0),
+            ) {
+                (Some(reason), Some(code)) => {
+                    writeln!(out, " (exit {code}: {})", reason.escape_debug())?
+                }
+                (Some(reason), None) => writeln!(out, " ({})", reason.escape_debug())?,
+                (None, Some(code)) => writeln!(out, " (exit {code})")?,
+                _ => writeln!(out)?,
+            }
         }
         Ok(())
     }

@@ -70,9 +70,9 @@ pub(super) enum ChangeSetCommand {
         #[arg(long, required = true)]
         select: Vec<String>,
     },
-    Show {
-        change_set: String,
-    },
+    /// Show one Change Set's frozen selections, base Snapshot and phase.
+    Show { change_set: String },
+    /// List recent Change Sets and their phases.
     List {
         #[arg(long, default_value_t = 20)]
         limit: usize,
@@ -93,9 +93,7 @@ pub(super) enum ChangeSetCommand {
     /// Find copies already landed and exact duplicate pending changes.
     Overlap(OverlapArgs),
     /// Validate structure, source pins and object closure; does not run CI.
-    Validate {
-        change_set: String,
-    },
+    Validate { change_set: String },
     /// Review the frozen file changes at their exact published Project mounts.
     Diff {
         change_set: String,
@@ -121,22 +119,23 @@ pub(super) enum ChangeSetCommand {
     /// Prepare, but do not publish, an exact coordinated restack proposal.
     PrepareRestack(PrepareRestackArgs),
     /// Read the persisted source and decisions of a restacked Snapshot intent.
-    RestackStatus {
-        operation: uuid::Uuid,
-    },
+    RestackStatus { operation: uuid::Uuid },
+    /// Record an exact Change Set proposal without publishing it.
     Prepare {
         change_set: String,
+        /// Project ref the proposal targets.
         #[arg(long = "ref", default_value = "main")]
         reference: BranchName,
     },
+    /// Publish the exact proposal under the destination ref's validation policy.
     Publish {
         change_set: String,
+        /// Project ref to advance.
         #[arg(long = "ref", default_value = "main")]
         reference: BranchName,
     },
-    Abort {
-        change_set: String,
-    },
+    /// Abort the draft Change Set or an eligible unpublished proposal.
+    Abort { change_set: String },
 }
 
 #[derive(Subcommand)]
@@ -173,8 +172,10 @@ pub(super) enum QueueCommand {
         pipeline: RepoPath,
         #[arg(long)]
         component: String,
+        /// Run tasks directly on this host. An explicit trust decision, not a sandbox.
         #[arg(long, conflicts_with = "docker", required_unless_present = "docker")]
         trusted_host: bool,
+        /// Run each task in a Docker container instead of on the host.
         #[arg(long)]
         docker: bool,
         #[arg(long)]
@@ -206,6 +207,7 @@ pub(super) enum QueueCommand {
         spool_budget: u64,
         #[arg(long, default_value_t = 0)]
         port: u16,
+        /// Stop serving after this many requests.
         #[arg(long)]
         requests: Option<usize>,
         /// Stop admitting requests this many seconds after the preview is ready.
@@ -246,8 +248,10 @@ pub(super) struct QueueTriageArgs {
     component: String,
     #[arg(long)]
     task: String,
+    /// Run tasks directly on this host. An explicit trust decision, not a sandbox.
     #[arg(long, conflicts_with = "docker", required_unless_present = "docker")]
     trusted_host: bool,
+    /// Run each task in a Docker container instead of on the host.
     #[arg(long)]
     docker: bool,
     #[arg(long, default_value = "run")]

@@ -191,7 +191,7 @@ pub(crate) fn restore_new<T>(
         Ok(_) => {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
-                "new destination already exists",
+                format!("new destination {} already exists", into.display()),
             ));
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => (),

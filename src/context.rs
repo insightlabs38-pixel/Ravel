@@ -13,7 +13,7 @@ pub struct Roots {
 impl Roots {
     /// Discover each domain independently. A project may contain several repositories.
     pub fn discover(start: &Path) -> io::Result<Self> {
-        let anchor = fs::canonicalize(start)?;
+        let anchor = resolve_start(start)?;
         if !anchor.is_dir() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -48,8 +48,14 @@ impl Roots {
     }
 }
 
+/// Name the directory a user typed when it cannot be resolved at all.
+fn resolve_start(start: &Path) -> io::Result<PathBuf> {
+    fs::canonicalize(start)
+        .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", start.display())))
+}
+
 fn discover_one(start: &Path, name: &str) -> io::Result<Option<PathBuf>> {
-    let anchor = fs::canonicalize(start)?;
+    let anchor = resolve_start(start)?;
     if !anchor.is_dir() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,

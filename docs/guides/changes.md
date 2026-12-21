@@ -118,3 +118,10 @@ edits for the selected zlib-ng histories. A nominated absent change
 had a clean two-path replay preview with no ref update. Treat the
 numbers as a record of that particular range, not a claim about all
 upstream changes or their behavior.
+
+
+The [protected developer-loop rehearsal](../../scripts/real-workflow-dogfood.sh)
+combines an imported Git directory link, an in-place merge resolution,
+a checked two-owner Project Run, exact protected publication, and a
+strict Git reverse export. It runs offline on Linux or macOS in new
+temporary directories; it does not modify an existing repository.
