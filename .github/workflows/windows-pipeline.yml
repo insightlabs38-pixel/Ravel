@@ -29,6 +29,8 @@ on:
       - 'src/main.rs'
       - 'tests/build_info.rs'
       - 'tests/windows_pipeline.rs'
+      - 'tests/gitlink_run.rs'
+      - 'src/gitlink_run.rs'
       - 'tests/fixtures/windows-pipeline-task.rs'
   workflow_dispatch:
 permissions:

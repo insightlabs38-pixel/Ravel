@@ -1,6 +1,7 @@
 # Run a native pipeline with explicitly pinned Gitlink inputs
 
-On Linux and macOS, run trusted local tasks from an exact native Commit:
+On Linux and macOS, or native Windows with the `windows-host` profile,
+run trusted local tasks from an exact native Commit:
 
 ```sh
 ravel pipeline run-gitlinks pipeline.toml --from NATIVE_COMMIT \

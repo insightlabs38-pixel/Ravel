@@ -36,7 +36,11 @@ pub(crate) enum RunScope<'a> {
     Full,
     Focused(&'a Impact, &'a [CompilerObservation]),
     Projected(ObjectId),
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        all(windows, feature = "windows-host")
+    ))]
     GitlinkInputs(&'a GitlinkInputs),
     Composition(ObjectId),
     ProposalPreview(Uuid, Option<&'a Impact>),
@@ -61,7 +65,11 @@ pub(crate) fn projected_scope(id: ObjectId) -> serde_json::Value {
     serde_json::json!({"projected_inputs": id.to_string()})
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    all(windows, feature = "windows-host")
+))]
 #[derive(Debug, Serialize)]
 pub struct GitlinkInputs {
     pub identity: String,
@@ -425,7 +433,11 @@ impl RunStore {
                 )
             }
             RunScope::Projected(id) => Some(projected_scope(id).to_string()),
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "macos",
+                all(windows, feature = "windows-host")
+            ))]
             RunScope::GitlinkInputs(inputs) => {
                 Some(serde_json::json!({"gitlink_inputs": inputs}).to_string())
             }

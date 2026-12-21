@@ -79,7 +79,10 @@ fn admit_windows_definition(plan: &PipelinePlan, scope: RunScope<'_>) -> io::Res
     if plan.definition.isolated_jobs.is_some()
         && (!matches!(
             scope,
-            RunScope::Full | RunScope::WindowsProjectSnapshot(_) | RunScope::ProposalPreview(..)
+            RunScope::Full
+                | RunScope::WindowsProjectSnapshot(_)
+                | RunScope::ProposalPreview(..)
+                | RunScope::GitlinkInputs(_)
         ) || plan
             .definition
             .tasks
@@ -94,6 +97,15 @@ fn admit_windows_definition(plan: &PipelinePlan, scope: RunScope<'_>) -> io::Res
 }
 
 impl RunStore {
+    pub(crate) fn run_gitlink_scope(
+        &self,
+        plan: &PipelinePlan,
+        inputs: &crate::run_store::GitlinkInputs,
+        materialize: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> io::Result<RunReceipt> {
+        self.run_windows_scoped(plan, RunScope::GitlinkInputs(inputs), None, materialize)
+    }
+
     /// Run a frozen native Windows pipeline. The caller must select
     /// the trusted-host provider explicitly and materialize its exact source.
     pub fn run_windows_trusted(

@@ -56,7 +56,11 @@ pub(super) struct RecoverArtifactPinArgs {
     artifact_budget: Option<u64>,
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    all(windows, feature = "windows-host")
+))]
 #[derive(Args)]
 pub(super) struct RunGitlinksArgs {
     path: RepoPath,
@@ -85,7 +89,11 @@ pub(super) struct RunGitlinksArgs {
 #[derive(Subcommand)]
 pub(super) enum PipelineCommand {
     /// Run explicitly trusted host tasks using a pinned native source with offline Gitlink donors.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        all(windows, feature = "windows-host")
+    ))]
     RunGitlinks(RunGitlinksArgs),
     /// Parse and validate a pinned pipeline without executing it.
     Validate(SourceArgs),
@@ -831,7 +839,11 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
                 write_impact_tasks(&mut out, &decision)
             }
         }
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            all(windows, feature = "windows-host")
+        ))]
         PipelineCommand::RunGitlinks(request) => {
             if !request.trusted_host {
                 return Err(io::Error::new(

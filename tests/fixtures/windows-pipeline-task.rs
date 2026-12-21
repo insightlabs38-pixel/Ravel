@@ -10,6 +10,10 @@ fn main() -> io::Result<()> {
     match env::args().nth(1).as_deref() {
         Some("write") => fs::write("result.txt", b"candidate\r\n"),
         Some("read") => io::stdout().write_all(&fs::read("result.txt")?),
+        Some("gitlink-input") => {
+            let bytes = fs::read("deps/package/page")?;
+            fs::write("index.html", bytes)
+        }
         Some("compose") => {
             let mut bytes = fs::read("app/input.txt")?;
             bytes.extend(fs::read("lib/input.txt")?);

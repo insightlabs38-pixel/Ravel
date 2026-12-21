@@ -1,4 +1,8 @@
-#![cfg(any(target_os = "linux", target_os = "macos"))]
+#![cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    all(windows, feature = "windows-host")
+))]
 
 use ravel::{format::Identity, repository::Repository};
 use serde_json::Value;
@@ -43,6 +47,40 @@ fn ok(output: Output) -> Value {
     serde_json::from_slice(&output.stdout).unwrap()
 }
 
+#[cfg(unix)]
+fn pinned_pipeline(_: &Path) -> String {
+    pipeline_with_argv("['/bin/cp','deps/package/page','index.html']")
+}
+
+#[cfg(windows)]
+fn pinned_pipeline(home: &Path) -> String {
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/windows-pipeline-task.rs");
+    let bin = home.join("pinned Gitlink task.exe");
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let built = Command::new(rustc)
+        .args([
+            "--edition",
+            "2024",
+            "--crate-name",
+            "ravel_windows_gitlink_task",
+        ])
+        .arg(fixture)
+        .arg("-o")
+        .arg(&bin)
+        .output()
+        .unwrap();
+    assert!(built.status.success(), "{built:?}");
+    let binary = toml::Value::String(bin.to_str().unwrap().to_owned());
+    pipeline_with_argv(&format!("[{binary},'gitlink-input']"))
+}
+
+fn pipeline_with_argv(argv: &str) -> String {
+    format!(
+        "schema=1\nname='bound-input'\n[[tasks]]\nname='build'\nargv={argv}\noutputs=['index.html']\n"
+    )
+}
+
 #[test]
 fn trusted_gitlink_run_prepares_exact_donor_bytes_and_cannot_approve_deployment() {
     if !Command::new("git")
@@ -84,7 +122,7 @@ fn exercise_bound_run(algorithm: &str) {
     )
     .unwrap();
     let repo = Repository::initialize(&native).unwrap();
-    fs::write(native.join("pipeline.toml"), "schema=1\nname='bound-input'\n[[tasks]]\nname='build'\nargv=['/bin/cp','deps/package/page','index.html']\noutputs=['index.html']\n").unwrap();
+    fs::write(native.join("pipeline.toml"), pinned_pipeline(home)).unwrap();
     repo.stage_files(vec!["pipeline.toml".parse().unwrap()])
         .unwrap();
     let main = "main".parse().unwrap();

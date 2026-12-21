@@ -27,7 +27,7 @@ S3_SEED = (
 PIPELINE = (
     (*CARGO, "test", "--locked", "--features", "windows-host", "--test",
      "windows_pipeline", "--test", "project_proposal_preview", "--test", "build_info",
-     "--test", "weighted_dag"),
+     "--test", "weighted_dag", "--test", "gitlink_run"),
 )
 LANES = {
     "all": PORTABILITY + S3_SEED + PIPELINE,
