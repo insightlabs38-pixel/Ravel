@@ -1,6 +1,6 @@
 use clap::{Args, Subcommand};
 use ravel::{
-    dev_spec::{DevSource, DevSpec, PinnedDevDefinition},
+    dev_spec::{DevComputeBudget, DevSource, DevSpec, PinnedDevDefinition},
     path::RepoPath,
     selector::Revision,
     snapshots::SnapshotSelector,
@@ -84,7 +84,13 @@ impl DefinitionArgs {
 #[derive(Subcommand)]
 pub(super) enum DevCommand {
     /// Validate a strict service definition without contacting Docker.
-    Validate(DefinitionArgs),
+    Validate {
+        #[command(flatten)]
+        definition: DefinitionArgs,
+        /// Check an aggregate compute budget without contacting Docker.
+        #[arg(long)]
+        resource_budget: Option<DevComputeBudget>,
+    },
     /// Start an explicitly trusted local Docker Compose environment.
     Up {
         name: String,
@@ -95,6 +101,9 @@ pub(super) enum DevCommand {
         /// Maximum logical source bytes for all tracked service inputs (default: 512 MiB).
         #[arg(long)]
         source_byte_budget: Option<u64>,
+        /// Approve aggregate CPU_MILLIS:MEMORY_MIB for all services.
+        #[arg(long)]
+        resource_budget: Option<DevComputeBudget>,
         #[arg(long, conflicts_with = "revision")]
         project: bool,
     },
@@ -139,7 +148,11 @@ pub(super) enum DevCommand {
     },
 }
 pub(super) fn run(cli: &crate::Cli, cmd: &DevCommand) -> io::Result<()> {
-    if let DevCommand::Validate(definition) = cmd {
+    if let DevCommand::Validate {
+        definition,
+        resource_budget,
+    } = cmd
+    {
         let loaded = definition.load(cli)?;
         let spec = loaded.definition();
         let source = loaded.source();
@@ -151,10 +164,14 @@ pub(super) fn run(cli: &crate::Cli, cmd: &DevCommand) -> io::Result<()> {
         }
         let id = spec.identity()?;
         let order = spec.order()?;
+        let resources = if resource_budget.is_some() {
+            spec.admit_compute(*resource_budget)?
+        } else {
+            spec.compute_plan()?
+        };
         let mut out = io::stdout().lock();
         if cli.json {
-            let mut report =
-                json!({"schema":1,"identity":id.to_string(),"services":order,"started":false});
+            let mut report = json!({"schema":1,"identity":id.to_string(),"services":order,"resource_plan":resources,"started":false});
             if let Some(source) = source {
                 report["source"] = json!(source);
             }
@@ -167,6 +184,17 @@ pub(super) fn run(cli: &crate::Cli, cmd: &DevCommand) -> io::Result<()> {
         )?;
         if let Some(source) = source {
             writeln!(out, "Definition: {}", json!(source))?;
+        }
+        writeln!(
+            out,
+            "Requested limits: {} CPU millis, {} MiB.",
+            resources.total.cpu_millis, resources.total.memory_mib
+        )?;
+        if resources.explicit_budget_required && resource_budget.is_none() {
+            writeln!(
+                out,
+                "Starting this definition requires an explicit --resource-budget."
+            )?;
         }
         return Ok(());
     }
@@ -194,10 +222,18 @@ pub(super) fn run(cli: &crate::Cli, cmd: &DevCommand) -> io::Result<()> {
             | DevCommand::Port { name, project, .. }
             | DevCommand::Restart { name, project, .. }
             | DevCommand::Shell { name, project, .. } => (name, *project, false),
-            DevCommand::Validate(_) => unreachable!(),
+            DevCommand::Validate { .. } => unreachable!(),
         };
-        let parsed = if let DevCommand::Up { definition, .. } = cmd {
-            Some(definition.load(cli)?)
+        let parsed = if let DevCommand::Up {
+            definition,
+            resource_budget,
+            ..
+        } = cmd
+        {
+            let parsed = definition.load(cli)?;
+            // Reject resource oversubscription before creating Runtime metadata.
+            parsed.definition().admit_compute(*resource_budget)?;
+            Some(parsed)
         } else {
             None
         };
@@ -206,7 +242,9 @@ pub(super) fn run(cli: &crate::Cli, cmd: &DevCommand) -> io::Result<()> {
         let mut out = io::stdout().lock();
         let value = match cmd {
             DevCommand::Up {
-                source_byte_budget, ..
+                source_byte_budget,
+                resource_budget,
+                ..
             } => {
                 let started = match parsed
                     .ok_or_else(|| io::Error::other("missing development definition"))?
@@ -218,10 +256,10 @@ pub(super) fn run(cli: &crate::Cli, cmd: &DevCommand) -> io::Result<()> {
                                 "a source budget requires pinned development inputs",
                             ));
                         }
-                        env.up(&spec)?
+                        env.up_with_resource_budget(&spec, *resource_budget)?
                     }
                     LoadedDefinition::Pinned(plan) => {
-                        env.up_pinned_with_source_budget(&plan, *source_byte_budget)?
+                        env.up_pinned_with_budgets(&plan, *source_byte_budget, *resource_budget)?
                     }
                 };
                 json!({"schema":1,"environment":started})
@@ -254,7 +292,7 @@ pub(super) fn run(cli: &crate::Cli, cmd: &DevCommand) -> io::Result<()> {
                 drop(out);
                 return env.shell(service, argv);
             }
-            DevCommand::Validate(_) => unreachable!(),
+            DevCommand::Validate { .. } => unreachable!(),
         };
         if cli.json {
             writeln!(out, "{value}")

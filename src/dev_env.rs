@@ -1,7 +1,7 @@
 //! Local Compose development lifecycle. This is separate from deployment
 //! generations and never executes a user-supplied Compose document.
 use crate::{
-    dev_spec::{DevSource, DevSpec, PinnedDevDefinition},
+    dev_spec::{DevComputeBudget, DevComputePlan, DevSource, DevSpec, PinnedDevDefinition},
     oci::Docker,
     project_manifest::valid_name,
 };
@@ -81,6 +81,7 @@ pub struct DevStatus {
     pub source: Option<DevSource>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tracked_source_bytes: Option<u64>,
+    pub resource_plan: DevComputePlan,
 }
 impl DevEnv {
     pub fn open(metadata: &Path, name: &str, create: bool) -> io::Result<Self> {
@@ -129,7 +130,15 @@ impl DevEnv {
     }
 
     pub fn up(&self, spec: &DevSpec) -> io::Result<DevStatus> {
-        self.up_from(spec, None, None)
+        self.up_with_resource_budget(spec, None)
+    }
+
+    pub fn up_with_resource_budget(
+        &self,
+        spec: &DevSpec,
+        resources: Option<DevComputeBudget>,
+    ) -> io::Result<DevStatus> {
+        self.up_from(spec, None, None, resources)
     }
 
     pub fn up_pinned(&self, plan: &PinnedDevDefinition) -> io::Result<DevStatus> {
@@ -141,7 +150,16 @@ impl DevEnv {
         plan: &PinnedDevDefinition,
         budget: Option<u64>,
     ) -> io::Result<DevStatus> {
-        self.up_from(plan.definition(), Some(plan), budget)
+        self.up_pinned_with_budgets(plan, budget, None)
+    }
+
+    pub fn up_pinned_with_budgets(
+        &self,
+        plan: &PinnedDevDefinition,
+        source_bytes: Option<u64>,
+        resources: Option<DevComputeBudget>,
+    ) -> io::Result<DevStatus> {
+        self.up_from(plan.definition(), Some(plan), source_bytes, resources)
     }
 
     fn up_from(
@@ -149,7 +167,9 @@ impl DevEnv {
         spec: &DevSpec,
         plan: Option<&PinnedDevDefinition>,
         budget: Option<u64>,
+        resources: Option<DevComputeBudget>,
     ) -> io::Result<DevStatus> {
+        spec.admit_compute(resources)?;
         let pinned_inputs = match (spec.requires_tracked_inputs(), plan) {
             (true, Some(plan)) => Some(plan),
             (true, None) => {
@@ -271,7 +291,7 @@ impl DevEnv {
     pub fn status(&self) -> io::Result<DevStatus> {
         let state = self.state()?;
         if state.phase == Phase::Stopped {
-            return Ok(summary(&state, Vec::new()));
+            return summary(&state, Vec::new());
         }
         self.check_document(&state)?;
         self.status_with(&Docker::local(&self.root)?, &state)
@@ -538,7 +558,7 @@ impl DevEnv {
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(io::Error::other)?
         };
-        Ok(summary(state, services))
+        summary(state, services)
     }
 
     fn command(&self, docker: &Docker, state: &State) -> Command {
@@ -720,20 +740,21 @@ fn checked_log_frame(attempt: Uuid, bytes: &[u8]) -> io::Result<&[u8]> {
     Ok(&bytes[LOG_HEADER..])
 }
 
-fn summary(state: &State, services: Vec<Value>) -> DevStatus {
+fn summary(state: &State, services: Vec<Value>) -> io::Result<DevStatus> {
     let desired = match state.phase {
         Phase::Starting => "starting",
         Phase::Active => "active",
         Phase::Stopped => "stopped",
     };
-    DevStatus {
+    Ok(DevStatus {
         project: state.project,
         identity: state.identity.clone(),
         desired: desired.into(),
         services,
         source: state.source.clone(),
         tracked_source_bytes: state.inputs.as_ref().map(InputStage::logical_bytes),
-    }
+        resource_plan: state.spec.compute_plan()?,
+    })
 }
 fn require_service(state: &State, name: &str) -> io::Result<()> {
     if !state.spec.services.contains_key(name) {

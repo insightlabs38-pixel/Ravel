@@ -85,6 +85,34 @@ creation. No arbitrary host path is admitted. This is an explicitly
 trusted local provider workflow, not an isolation claim against the
 container daemon or other processes running as the same host user.
 
+### Size services for a larger workload
+
+Services default to ceilings of one CPU core and 512 MiB RAM. Override
+both fields together where the source actually needs more:
+
+```toml
+[services.web.resources]
+cpu_millis = 1250
+memory_mib = 640
+```
+
+The runner still applies the PID limit, non-root identity, read-only root,
+bounded temporary space, and no additional swap. Managed CPU limits are
+expressed in thousandths of one core. Any increase above a per-service
+default requires an explicit aggregate budget on `dev up`; adoption of
+that resource policy never comes from the checked-in file alone. The
+budget covers all services, not just the one with custom limits. For a
+second default service, use `--resource-budget 2250:1152` or greater.
+Both dimensions are checked before any environment state is created.
+Existing limits do not change under a running configuration. A restart of
+an already admitted service uses its recorded resource settings.
+
+`ravel --json dev validate FILE` reports exact per-service and total
+requested limits without Docker or Runtime creation. Include
+`--resource-budget CPU_MILLIS:MEMORY_MIB` to test admission. This is a
+portable configuration check, not a guarantee that Docker or the host
+can provide those resources.
+
 ### Logs after a failed start
 Before cleaning a failed inactive start, Ravel attempts to save the
 bounded combined Compose output from that startup attempt. Stopped

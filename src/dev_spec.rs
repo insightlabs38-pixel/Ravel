@@ -173,6 +173,8 @@ pub struct Service {
     pub health: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tracked_inputs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources: Option<DevCompute>,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -181,7 +183,108 @@ pub struct DevPort {
     pub host: Option<u16>,
 }
 
+/// Exact provider ceilings. CPU is expressed as thousandths of one core.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DevCompute {
+    pub cpu_millis: u32,
+    pub memory_mib: u32,
+}
+
+impl Default for DevCompute {
+    fn default() -> Self {
+        Self {
+            cpu_millis: 1_000,
+            memory_mib: 512,
+        }
+    }
+}
+
+/// Explicit upper bound for all requested concurrent development services.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub struct DevComputeBudget {
+    pub cpu_millis: u64,
+    pub memory_mib: u64,
+}
+
+impl std::str::FromStr for DevComputeBudget {
+    type Err = io::Error;
+
+    fn from_str(input: &str) -> io::Result<Self> {
+        let (cpu, memory) = input
+            .split_once(':')
+            .ok_or_else(|| invalid("development resource budget requires CPU_MILLIS:MEMORY_MIB"))?;
+        let cpu_millis = cpu.parse().map_err(io::Error::other)?;
+        let memory_mib = memory.parse().map_err(io::Error::other)?;
+        if cpu_millis == 0 || memory_mib == 0 {
+            return Err(invalid(
+                "development resource budget values must be positive",
+            ));
+        }
+        Ok(Self {
+            cpu_millis,
+            memory_mib,
+        })
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct DevComputePlan {
+    pub services: BTreeMap<String, DevCompute>,
+    pub total: DevComputeBudget,
+    pub explicit_budget_required: bool,
+}
+
 impl DevSpec {
+    pub fn compute_plan(&self) -> io::Result<DevComputePlan> {
+        let default = DevCompute::default();
+        let mut total = DevComputeBudget {
+            cpu_millis: 0,
+            memory_mib: 0,
+        };
+        let mut explicit_budget_required = false;
+        let mut services = BTreeMap::new();
+        for (name, service) in &self.services {
+            let resources = service.resources.unwrap_or_default();
+            if resources.cpu_millis == 0 || resources.memory_mib == 0 {
+                return Err(invalid(
+                    "development service resource limits must be positive",
+                ));
+            }
+            explicit_budget_required |= resources.cpu_millis > default.cpu_millis
+                || resources.memory_mib > default.memory_mib;
+            total.cpu_millis += u64::from(resources.cpu_millis);
+            total.memory_mib += u64::from(resources.memory_mib);
+            services.insert(name.clone(), resources);
+        }
+        Ok(DevComputePlan {
+            services,
+            total,
+            explicit_budget_required,
+        })
+    }
+
+    pub fn admit_compute(&self, budget: Option<DevComputeBudget>) -> io::Result<DevComputePlan> {
+        let plan = self.compute_plan()?;
+        match budget {
+            Some(limit)
+                if plan.total.cpu_millis > limit.cpu_millis
+                    || plan.total.memory_mib > limit.memory_mib =>
+            {
+                return Err(invalid(
+                    "development services exceed the aggregate resource budget",
+                ));
+            }
+            None if plan.explicit_budget_required => {
+                return Err(invalid(
+                    "above-default service requests require --resource-budget CPU_MILLIS:MEMORY_MIB",
+                ));
+            }
+            _ => {}
+        }
+        Ok(plan)
+    }
+
     pub fn parse(data: &str) -> io::Result<Self> {
         if data.len() > LIMIT {
             return Err(invalid(
@@ -300,6 +403,7 @@ impl DevSpec {
             }
         }
         self.order()?;
+        self.compute_plan()?;
         Ok(())
     }
 
@@ -333,6 +437,7 @@ impl DevSpec {
         }
         let mut services = BTreeMap::new();
         for (name, service) in &model.services {
+            let resources = service.resources.unwrap_or_default();
             let mut s = json!({
                 "image": service.image,
                 "entrypoint": [literal(&service.argv[0])],
@@ -346,9 +451,9 @@ impl DevSpec {
                 "read_only": true,
                 "cap_drop": ["ALL"],
                 "security_opt": ["no-new-privileges:true"],
-                "cpus": 1.0,
-                "mem_limit": "512m",
-                "memswap_limit": "512m",
+                "cpus": f64::from(resources.cpu_millis) / 1_000.0,
+                "mem_limit": format!("{}m", resources.memory_mib),
+                "memswap_limit": format!("{}m", resources.memory_mib),
                 "pids_limit": 128,
                 "tmpfs": ["/tmp:rw,nosuid,nodev,size=32m,mode=1777"],
                 "logging": {"driver":"local","options":{"max-size":"1m","max-file":"2"}},

@@ -67,6 +67,66 @@ fn strict_dev_definition_pins_images_and_renders_only_bounded_loopback_services(
 }
 
 #[test]
+fn compute_ceilings_are_inspectable_and_require_explicit_wider_approval() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    Repository::initialize(root).unwrap();
+    let valid = example(&format!("busybox@sha256:{}", "a".repeat(64)));
+    let default = DevSpec::parse(&valid).unwrap();
+    assert_eq!(default.admit_compute(None).unwrap().total.memory_mib, 1024);
+    let config = format!("{valid}\n[services.app.resources]\ncpu_millis=1250\nmemory_mib=640\n");
+    let spec = DevSpec::parse(&config).unwrap();
+    assert_ne!(spec.identity().unwrap(), default.identity().unwrap());
+    assert!(spec.admit_compute(None).is_err());
+    for limit in ["2249:1152", "2250:1151"] {
+        assert!(spec.admit_compute(Some(limit.parse().unwrap())).is_err());
+    }
+    let plan = spec
+        .admit_compute(Some("2250:1152".parse().unwrap()))
+        .unwrap();
+    assert_eq!(plan.total.cpu_millis, 2250);
+    assert_eq!(plan.total.memory_mib, 1152);
+    let json: serde_json::Value =
+        serde_json::from_slice(&spec.compose_document(1000, 1000).unwrap()).unwrap();
+    let app = &json["services"]["app"];
+    assert_eq!(app["mem_limit"], "640m");
+    assert_eq!(app["memswap_limit"], "640m");
+    assert_eq!(app["cpus"], 1.25);
+    assert_eq!(app["pids_limit"], 128);
+    assert_eq!(app["read_only"], true);
+    assert!(app["privileged"].is_null());
+    assert_eq!(json["services"]["dep"]["mem_limit"], "512m");
+    assert!(DevSpec::parse(&config.replace("1250", "0")).is_err());
+    let path = root.join("cfg.toml");
+    fs::write(&path, config).unwrap();
+    let path = path.to_str().unwrap();
+    let unchecked = json_success(invoke(root, &["dev", "validate", path]));
+    assert_eq!(unchecked["started"], false);
+    assert_eq!(unchecked["resource_plan"]["explicit_budget_required"], true);
+    assert!(
+        !invoke(
+            root,
+            &["dev", "validate", path, "--resource-budget", "2250:1151"]
+        )
+        .status
+        .success()
+    );
+    let accepted = json_success(invoke(
+        root,
+        &["dev", "validate", path, "--resource-budget", "2250:1152"],
+    ));
+    assert_eq!(accepted["resource_plan"]["total"]["memory_mib"], 1152);
+    assert!(!root.join(".ravel/dev").exists());
+    #[cfg(unix)]
+    {
+        let failure = invoke(root, &["dev", "up", "demo", path, "--trusted-docker"]);
+        assert!(!failure.status.success());
+        assert!(String::from_utf8_lossy(&failure.stderr).contains("--resource-budget"));
+        assert!(!root.join(".ravel/dev").exists());
+    }
+}
+
+#[test]
 fn tracked_input_configuration_requires_an_immutable_source_and_rejects_aliases() {
     let t = tempfile::tempdir().unwrap();
     let cfg = t.path().join("dev.toml");
@@ -662,6 +722,9 @@ argv=['/bin/sh','-eu','-c','test ! -e /ravel/source/app/omitted; cat /ravel/sour
 image='{image}'
 tracked_inputs=['lib/theme']
 argv=['/bin/sh','-eu','-c','test ! -e /ravel/source/app; test -f /ravel/source/lib/theme; exec sleep 60']
+[services.web.resources]
+cpu_millis=1250
+memory_mib=640
 "#
         );
         for (repo, files) in [
@@ -704,7 +767,7 @@ argv=['/bin/sh','-eu','-c','test ! -e /ravel/source/app; test -f /ravel/source/l
             }
         }
         let _stop = StopProject(&root);
-        let launch = |budget: &str| {
+        let launch = |budget: &str, compute: &str| {
             cmd(
                 &root,
                 &[
@@ -718,13 +781,32 @@ argv=['/bin/sh','-eu','-c','test ! -e /ravel/source/app; test -f /ravel/source/l
                     "--trusted-docker",
                     "--source-byte-budget",
                     budget,
+                    "--resource-budget",
+                    compute,
                 ],
             )
         };
-        let too_small = launch("22");
+        let too_little_memory = launch("23", "2250:1151");
+        assert!(!too_little_memory.status.success());
+        assert!(
+            String::from_utf8_lossy(&too_little_memory.stderr)
+                .contains("aggregate resource budget")
+        );
+        assert!(!root.join(".ravel-project/dev").exists());
+        let too_small = launch("22", "2250:1152");
         assert!(!too_small.status.success());
         assert!(String::from_utf8_lossy(&too_small.stderr).contains("logical byte budget"));
-        let state = json_success(launch("23"));
+        let state = json_success(launch("23", "2250:1152"));
+        let id = service_id(&state, "web");
+        let inspected = local_docker().args(["inspect", &id]).output().unwrap();
+        assert!(inspected.status.success());
+        let inspect: serde_json::Value = serde_json::from_slice(&inspected.stdout).unwrap();
+        let limits = &inspect[0]["HostConfig"];
+        assert_eq!(limits["NanoCpus"], 1_250_000_000);
+        assert_eq!(limits["Memory"], 640u64 << 20);
+        assert_eq!(limits["MemorySwap"], 640u64 << 20);
+        assert_eq!(limits["PidsLimit"], 128);
+        assert_eq!(limits["ReadonlyRootfs"], true);
         assert_eq!(state["environment"]["source"]["snapshot"], frozen);
         assert_eq!(state["environment"]["tracked_source_bytes"], 23);
         let read = || {
