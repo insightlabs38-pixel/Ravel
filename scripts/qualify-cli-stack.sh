@@ -43,6 +43,7 @@ if "$binary" remote --help | grep -qE '^  s3([[:space:]]|$)'; then
     "$binary" remote s3 project-fetch --help >/dev/null
     "$binary" remote s3 release-fetch --help >/dev/null
     "$binary" remote s3 pin-backup-project --help >/dev/null
+    "$binary" remote s3 pin-backup-import --help >/dev/null
 fi
 root="$(mktemp -d)"
 trap 'rm -rf "$root"' EXIT

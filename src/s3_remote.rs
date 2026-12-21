@@ -36,7 +36,7 @@ pub use provider_probe::ConditionalWriteProbe;
 mod pin_backup;
 mod pin_backup_project;
 pub use pin_backup::{PinBackupAdmission, PinBackupTransfer};
-pub use pin_backup_project::RemotePinBackupProjection;
+pub use pin_backup_project::{PinImportTarget, RemotePinBackupImport, RemotePinBackupProjection};
 mod ref_page;
 pub use ref_page::S3RefPage;
 mod repository_ranges;

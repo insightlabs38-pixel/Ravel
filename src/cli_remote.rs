@@ -813,6 +813,28 @@ struct S3PinBackupProjectArgs {
     transfer_byte_budget: Option<u64>,
 }
 
+#[cfg(feature = "s3")]
+#[derive(clap::Args)]
+struct S3PinBackupImportArgs {
+    /// Exact independently recorded backup identity.
+    id: ObjectId,
+    #[arg(long)]
+    pin: BranchName,
+    #[arg(long)]
+    expect_artifact: ObjectId,
+    /// Use this local pin name instead of the archive name.
+    #[arg(long = "as")]
+    local_name: Option<BranchName>,
+    #[arg(long)]
+    project: bool,
+    /// Maximum logical bytes of the one pinned artifact.
+    #[arg(long)]
+    artifact_budget: Option<u64>,
+    /// Maximum manifest plus verified part bytes read, not the whole backup size.
+    #[arg(long)]
+    transfer_byte_budget: Option<u64>,
+}
+
 // Keep large release and range builders off the nested S3 command frame.
 #[cfg(feature = "s3")]
 #[derive(clap::Args)]
@@ -980,6 +1002,8 @@ enum S3Command {
     PinBackupFetch(S3PinBackupFetchArgs),
     /// Recover exact selected files without downloading a complete artifact backup.
     PinBackupProject(S3PinBackupProjectArgs),
+    /// Restore one offsite artifact into a local Runtime pin without importing a Run.
+    PinBackupImport(S3PinBackupImportArgs),
     /// Inspect one exact backup manifest and budget requirements without requesting any parts.
     PinBackupInspect(S3PinBackupInspectArgs),
     /// Publish an immutable verified static release archive.
@@ -1407,6 +1431,17 @@ fn s3(cli: &crate::Cli, args: &S3Args) -> io::Result<serde_json::Value> {
         S3Command::PinBackupProject(args) => {
             json!({"schema":1,"pin_backup_projection":remote.project_pin_backup(
                 args.id, &args.pin, args.expect_artifact, &args.files, &args.into,
+                (args.artifact_budget, args.transfer_byte_budget),
+            )?})
+        }
+        S3Command::PinBackupImport(args) => {
+            let context = crate::cli_pipeline::Source::context(cli, args.project)?;
+            json!({"schema":1,"pin_backup_import":remote.import_pin_backup(
+                args.id, &args.pin, args.expect_artifact,
+                ravel::s3_remote::PinImportTarget {
+                    metadata: &context.metadata(),
+                    name: args.local_name.as_ref().unwrap_or(&args.pin),
+                },
                 (args.artifact_budget, args.transfer_byte_budget),
             )?})
         }

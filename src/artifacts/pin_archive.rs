@@ -547,8 +547,9 @@ pub fn recover_pin_artifact_paths_expected(
         budget,
         Some(&paths),
     )?;
-    let selected_unique_blob_bytes = picked.entries.values().sum();
+    let selected_unique_blob_bytes = picked.content.entries.values().sum();
     let selected_logical_bytes = picked
+        .content
         .artifact
         .entries
         .iter()
@@ -564,7 +565,7 @@ pub fn recover_pin_artifact_paths_expected(
 }
 
 fn materialize_selected(mut selected: SelectedPinBackup, into: &Path) -> io::Result<Artifact> {
-    materialize_from_exact_bodies(selected.artifact, into, |id, expected, out| {
+    materialize_from_exact_bodies(selected.content.artifact, into, |id, expected, out| {
         feed_selected(&mut selected.pack, id, expected, |input| {
             io::copy(input, out)?;
             Ok(())
@@ -575,12 +576,38 @@ fn materialize_selected(mut selected: SelectedPinBackup, into: &Path) -> io::Res
 /// The exact, bounded selected archive closure. Unrelated bodies are not
 /// read, and opening this input never creates a Runtime.
 pub struct SelectedPinBackup {
-    backup: ObjectId,
-    name: BranchName,
-    id: ObjectId,
-    artifact: Artifact,
-    entries: BTreeMap<ObjectId, u64>,
+    content: PinSelection,
     pack: BlobPack,
+}
+
+pub(crate) struct PinSelection {
+    pub(crate) backup: ObjectId,
+    pub(crate) name: BranchName,
+    pub(crate) id: ObjectId,
+    pub(crate) artifact: Artifact,
+    pub(crate) entries: BTreeMap<ObjectId, u64>,
+}
+
+impl PinSelection {
+    fn new(
+        backup: ObjectId,
+        name: &BranchName,
+        id: ObjectId,
+        artifact: Artifact,
+    ) -> io::Result<Self> {
+        let entries = artifact
+            .entries
+            .iter()
+            .map(|entry| Ok((entry.blob.parse().map_err(io::Error::other)?, entry.bytes)))
+            .collect::<io::Result<_>>()?;
+        Ok(Self {
+            backup,
+            name: name.clone(),
+            id,
+            artifact,
+            entries,
+        })
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -624,27 +651,16 @@ impl SelectedPinBackup {
         require_backup_id(&wire, expect_backup)?;
         let _ = manifest.inventory(u64::MAX)?;
         let artifact = take_pinned_artifact(manifest, name, expect_artifact, paths, budget)?;
-        let entries = artifact
-            .entries
-            .iter()
-            .map(|entry| Ok((entry.blob.parse().map_err(io::Error::other)?, entry.bytes)))
-            .collect::<io::Result<BTreeMap<_, _>>>()?;
+        let content = PinSelection::new(backup_id(&wire), name, expect_artifact, artifact)?;
         let mut pack = BlobPack::open_inventory(open_record(&directory, PAYLOAD)?)?;
-        for (&id, &size) in &entries {
+        for (&id, &size) in &content.entries {
             if pack.record_length(id)? != size {
                 return Err(invalid(
                     "selected backup body differs from its declared length",
                 ));
             }
         }
-        Ok(Self {
-            backup: backup_id(&wire),
-            name: name.clone(),
-            id: expect_artifact,
-            artifact,
-            entries,
-            pack,
-        })
+        Ok(Self { content, pack })
     }
 }
 
@@ -679,26 +695,29 @@ fn take_pinned_artifact(
 }
 
 #[cfg(feature = "s3")]
-pub(crate) fn project_pin_backup_manifest(
+pub(crate) fn select_pin_backup_manifest(
     manifest: &str,
     expected: ObjectId,
     pin: &BranchName,
     expect_artifact: ObjectId,
-    files: &[RepoPath],
+    files: Option<&[RepoPath]>,
     budget: Option<u64>,
-) -> io::Result<(Artifact, BTreeMap<ObjectId, u64>)> {
+) -> io::Result<(PinSelection, BTreeMap<ObjectId, u64>)> {
     if manifest.len() as u64 > MAX_METADATA_BYTES {
         return Err(invalid(
             "artifact pin backup metadata exceeds its wire budget",
         ));
     }
-    let paths = exact_path_set(files)?;
+    let paths = files.map(exact_path_set).transpose()?;
     let wire = manifest.as_bytes();
     require_backup_id(wire, Some(expected))?;
     let manifest = decode_manifest(wire)?;
     let ids = manifest.inventory(u64::MAX)?;
-    let projection = take_pinned_artifact(manifest, pin, expect_artifact, Some(&paths), budget)?;
-    Ok((projection, ids))
+    let artifact = take_pinned_artifact(manifest, pin, expect_artifact, paths.as_ref(), budget)?;
+    Ok((
+        PinSelection::new(expected, pin, expect_artifact, artifact)?,
+        ids,
+    ))
 }
 
 fn feed_selected<T>(
@@ -717,13 +736,27 @@ fn feed_selected<T>(
     })
 }
 
+type VerifyPinBody<'a> = dyn FnMut(&mut dyn io::Read) -> io::Result<()> + 'a;
+
 impl RunStore {
     /// Import content and an explicit independent retention root atomically.
     /// No Run, approval, cache claim or deployment is imported.
     pub fn import_pinned_artifact(
         &self,
-        mut selected: SelectedPinBackup,
+        selected: SelectedPinBackup,
         name: &BranchName,
+    ) -> io::Result<ImportedArtifactPin> {
+        let SelectedPinBackup { content, mut pack } = selected;
+        self.install_pin_content(content, name, |id, size, verify| {
+            feed_selected(&mut pack, id, size, verify)
+        })
+    }
+
+    pub(crate) fn install_pin_content(
+        &self,
+        selected: PinSelection,
+        name: &BranchName,
+        mut supply: impl FnMut(ObjectId, u64, &mut VerifyPinBody<'_>) -> io::Result<()>,
     ) -> io::Result<ImportedArtifactPin> {
         if selected.artifact.id != selected.id.to_string() {
             return Err(invalid(
@@ -743,9 +776,18 @@ impl RunStore {
         }
         let pool = self.writable_artifact_pool()?;
         for (&id, &size) in &selected.entries {
-            feed_selected(&mut selected.pack, id, size, |input| {
-                pool.put_blob_expected(input, size, id).map(|_| ())
+            let mut verified = false;
+            supply(id, size, &mut |input| {
+                if verified {
+                    return Err(invalid("artifact body was supplied more than once"));
+                }
+                pool.put_blob_expected(input, size, id)?;
+                verified = true;
+                Ok(())
             })?;
+            if !verified {
+                return Err(invalid("artifact source did not supply the checked body"));
+            }
         }
         // A new Runtime or pool directory must also survive before its
         // SQLite metadata may point at the verified payload names.
@@ -1148,6 +1190,47 @@ mod provider_tests {
         assert_eq!(projected.projection.original_id, id.to_string());
         assert_eq!(projected.projection.artifact.id, id.to_string());
         assert_eq!(fs::read(subset.join("output.bin")).unwrap(), data);
+
+        let independent = tmp.join("independent-metadata");
+        fs::create_dir(&independent).unwrap();
+        let retained = "reviewed".parse().unwrap();
+        let target_scope = || crate::s3_remote::PinImportTarget {
+            metadata: &independent,
+            name: &retained,
+        };
+        assert!(
+            remote
+                .import_pin_backup(
+                    expected,
+                    &alias,
+                    id,
+                    target_scope(),
+                    (Some(size as u64 - 1), Some(wire)),
+                )
+                .is_err()
+        );
+        assert!(!independent.join("runtime").exists());
+        let imported = remote
+            .import_pin_backup(
+                expected,
+                &alias,
+                id,
+                target_scope(),
+                (Some(size as u64), Some(wire)),
+            )
+            .unwrap();
+        assert!(imported.pin.created);
+        assert!(!imported.whole_pack_verified);
+        assert_eq!(imported.part_requests, 2);
+        let independent_runtime = RunStore::open_read_only(&independent).unwrap();
+        assert_eq!(
+            independent_runtime
+                .verify_artifact(id)
+                .unwrap()
+                .entries
+                .len(),
+            1
+        );
 
         let restored = remote
             .fetch_pin_backup(expected, &target, Some(size as u64), Some(wire))

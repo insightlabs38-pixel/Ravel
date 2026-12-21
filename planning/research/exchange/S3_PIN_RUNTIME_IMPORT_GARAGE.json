@@ -1,0 +1,46 @@
+{
+  "full_backup_incomplete_and_not_published": true,
+  "projection": {
+    "backup": "c9513db35211f0c8c7a13516afb5eeaa6d83dc10e9dd1fc85e7d4ee9d312b6bb",
+    "descriptor_bytes": 1650,
+    "part_bytes": 15576794,
+    "part_requests": 2,
+    "projection": {
+      "artifact": {
+        "entries": [
+          {
+            "blob": "18560e32b0329ff9c2c65617849ae3878a3d961e2c870e5b1ceb0ba3d52c5b00",
+            "bytes": 12,
+            "mode": 1,
+            "path": "index.html"
+          }
+        ],
+        "id": "55cc0b51edb16eb7db8795c622b5a2e8f3cc28d3e99d7fdee3f7930bb68e0511"
+      },
+      "original_id": "e14eea368a7d477bb04aefa85c6e40f7642c2694aa1c242c7667bbd50690bc17",
+      "selected_logical_bytes": 12,
+      "selected_unique_blob_bytes": 12
+    },
+    "whole_pack_verified": false
+  },
+  "provider": "Garage read-only mirror",
+  "required_missing_parts_not_imported": true,
+  "runtime_import": {
+    "descriptor_bytes": 1650,
+    "part_bytes": 15576794,
+    "part_requests": 2,
+    "pin": {
+      "artifact": "7e8bfc778c44e85b0da21fedf99b8d1ae7a2ca22c5f203134b149901d603122a",
+      "backup": "c9513db35211f0c8c7a13516afb5eeaa6d83dc10e9dd1fc85e7d4ee9d312b6bb",
+      "created": true,
+      "distinct_payload_bytes": 12,
+      "distinct_payloads": 1,
+      "pin": "local-landing",
+      "source_pin": "metadata"
+    },
+    "whole_pack_verified": false
+  },
+  "runtimes_without_original_run": true,
+  "seeded_objects": 4,
+  "sender_and_local_archive_offline": true
+}

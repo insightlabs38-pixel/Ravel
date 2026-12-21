@@ -720,6 +720,33 @@ impl<R: Read + Seek> ProjectedBlobPack<R> {
         expected: u64,
         mut output: &mut dyn Write,
     ) -> io::Result<()> {
+        let frame = self.open_exact_frame(id, expected)?;
+        copy_frame(
+            &mut self.input,
+            frame,
+            &mut output,
+            &mut self.scratch,
+            &mut self.decoder,
+        )
+    }
+
+    /// Supply one exactly framed record to the owner of the destination
+    /// writer; its content ID is checked before the body can be installed.
+    pub(crate) fn feed_exact(
+        &mut self,
+        id: ObjectId,
+        expected: u64,
+        consume: impl FnOnce(&mut dyn Read) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let frame = self.open_exact_frame(id, expected)?;
+        if frame.compressed {
+            consume(&mut self.decoder.bytes(&mut self.input, frame)?)
+        } else {
+            consume(&mut (&mut self.input).take(frame.decoded))
+        }
+    }
+
+    fn open_exact_frame(&mut self, id: ObjectId, expected: u64) -> io::Result<Frame> {
         let entries = &self.index.entries;
         let n = entries
             .binary_search_by_key(&id, |entry| entry.id)
@@ -733,13 +760,7 @@ impl<R: Read + Seek> ProjectedBlobPack<R> {
         if frame.decoded != expected {
             return invalid("selected Blob does not match its declared length");
         }
-        copy_frame(
-            &mut self.input,
-            frame,
-            &mut output,
-            &mut self.scratch,
-            &mut self.decoder,
-        )
+        Ok(frame)
     }
 
     pub(crate) fn into_inner(self) -> R {

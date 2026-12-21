@@ -17,6 +17,9 @@ pathlib.Path(sys.argv[2]).write_text(
     "argv=['/bin/sh','-eu','-c','cp \"$EXACT_SAMPLE\" binary; printf \"Ravel 0.1.0\\\\n\" > index.html']\n"
     "outputs=['binary','index.html']\n[tasks.environment]\n"
     f"EXACT_SAMPLE={json.dumps(sys.argv[1])}\n"
+    "[[tasks]]\nname='landing'\n"
+    "argv=['/bin/sh','-eu','-c','printf \"Ravel 0.1.0\\\\n\" > landing.html']\n"
+    "outputs=['landing.html']\n"
 )
 PY
 cmd() { "$ravel" --json --at "$work/source" "$@"; }
@@ -28,9 +31,17 @@ cmd init >/dev/null
 cmd add pipeline.toml >/dev/null
 cmd commit -m 'Pin the exact built output' --author-name Fixture --author-email fixture@example.test >/dev/null
 run=$(cmd pipeline run pipeline.toml --trusted-host | field run.id)
-artifact=$(cmd pipeline artifacts "$run" | field artifacts.0.artifact.id)
+cmd pipeline artifacts "$run" >"$work/artifacts.json"
+task_artifact() {
+    python3 -c 'import json,sys
+rows=json.load(sys.stdin)["artifacts"]
+print(next(r["artifact"]["id"] for r in rows if r["task"] == sys.argv[1]))' "$1" <"$work/artifacts.json"
+}
+artifact=$(task_artifact bundle)
+landing=$(task_artifact landing)
 cmd pipeline artifact-pin published "$artifact" >/dev/null
-backup=$(cmd pipeline backup-artifact-pins --pin published --into "$work/archive" | field artifact_pin_backup.backup)
+cmd pipeline artifact-pin metadata "$landing" >/dev/null
+backup=$(cmd pipeline backup-artifact-pins --pin published --pin metadata --into "$work/archive" | field artifact_pin_backup.backup)
 args=(remote s3 --endpoint "$RAVEL_S3_TEST_ENDPOINT" --bucket "$RAVEL_S3_TEST_BUCKET" --prefix "$prefix")
 cmd "${args[@]}" init >/dev/null
 cmd "${args[@]}" pin-backup-push "$work/archive" --expect "$backup" >/dev/null
@@ -65,7 +76,7 @@ mv "$work/source" "$work/source-offline"
 mv "$work/archive" "$work/archive-offline"
 "$secondary_fixture" "$garage" bash -c '
 set -euo pipefail
-work=$1; ravel=$2; prefix=$3; backup=$4; artifact=$5
+work=$1; ravel=$2; prefix=$3; backup=$4; artifact=$5; landing=$6
 case "$RAVEL_S3_TEST_ENDPOINT" in http://127.0.0.1:*) ;; *) exit 2;; esac
 n=0
 while IFS= read -r key; do
@@ -82,12 +93,39 @@ if "$ravel" "${args[@]}" pin-backup-fetch "$backup" --into "$work/refused" > "$w
 fi
 grep -q "part is missing" "$work/refused.stderr"
 test ! -e "$work/refused"
-python3 - "$work/projected.json" "$n" <<"PY"
+mkdir "$work/new-owner"
+"$ravel" --at "$work/new-owner" project init cold-retention >/dev/null
+if "$ravel" --at "$work/new-owner" "${args[@]}" pin-backup-import "$backup" --pin metadata \
+    --expect-artifact "$landing" --as local-landing --project --artifact-budget 11 --transfer-byte-budget 20971520; then
+    echo "Too-small logical admission unexpectedly succeeded." >&2
+    exit 1
+fi
+test ! -e "$work/new-owner/.ravel-project/runtime"
+"$ravel" --json --at "$work/new-owner" "${args[@]}" pin-backup-import "$backup" --pin metadata \
+    --expect-artifact "$landing" --as local-landing --project --artifact-budget 12 --transfer-byte-budget 20971520 >"$work/retained.json"
+"$ravel" --json --at "$work/new-owner" pipeline list --project >"$work/empty-runs.json"
+"$ravel" --at "$work/new-owner" pipeline export-artifact "$landing" --project --into "$work/contents" >/dev/null
+printf "Ravel 0.1.0\n" | cmp "$work/contents/landing.html" -
+if "$ravel" --at "$work/new-owner" "${args[@]}" pin-backup-import "$backup" --pin published \
+    --expect-artifact "$artifact" --project >"$work/import-refused.stdout" 2>"$work/import-refused.stderr"; then
+    echo "Required but absent pack parts unexpectedly imported." >&2
+    exit 1
+fi
+grep -q "part is missing" "$work/import-refused.stderr"
+"$ravel" --json --at "$work/new-owner" pipeline artifact-pins --project >"$work/local-pins.json"
+python3 - "$work/projected.json" "$work/retained.json" "$work/empty-runs.json" "$work/local-pins.json" "$n" <<"PY"
 import json,sys
 p=json.load(open(sys.argv[1]))["pin_backup_projection"]
 assert p["part_requests"]==2 and not p["whole_pack_verified"]
 assert p["projection"]["selected_logical_bytes"]==12
-print(json.dumps(dict(provider="Garage read-only mirror", projection=p, seeded_objects=int(sys.argv[2]),
-                      full_backup_incomplete_and_not_published=True, sender_and_local_archive_offline=True),sort_keys=True))
+r=json.load(open(sys.argv[2]))["pin_backup_import"]
+assert r["part_requests"]==2 and not r["whole_pack_verified"]
+assert r["pin"]["created"] and r["pin"]["distinct_payload_bytes"]==12
+assert not json.load(open(sys.argv[3]))["runs"]
+pins=json.load(open(sys.argv[4]))["artifact_pins"]["pins"]
+assert [entry["name"] for entry in pins]==["local-landing"]
+print(json.dumps(dict(provider="Garage read-only mirror", projection=p, runtime_import=r, seeded_objects=int(sys.argv[5]),
+                      full_backup_incomplete_and_not_published=True, sender_and_local_archive_offline=True,
+                      required_missing_parts_not_imported=True, runtimes_without_original_run=True),sort_keys=True))
 PY
-' garage-mirror "$work" "$ravel" "$prefix" "$backup" "$artifact"
+' garage-mirror "$work" "$ravel" "$prefix" "$backup" "$artifact" "$landing"

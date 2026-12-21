@@ -1,9 +1,13 @@
 //! Verify selected bodies from a pinned pack without downloading the pack.
 use super::{pin_backup::CheckedLayout, repository_segments::SegmentOwner, *};
 use crate::{
-    artifacts::{ArtifactProjection, materialize_from_exact_bodies, project_pin_backup_manifest},
+    artifacts::{
+        ArtifactProjection, ImportedArtifactPin, PinSelection, materialize_from_exact_bodies,
+        select_pin_backup_manifest,
+    },
     blob_pack::ProjectedBlobPack,
     path::RepoPath,
+    run_store::RunStore,
 };
 use std::{
     collections::VecDeque,
@@ -18,6 +22,26 @@ pub struct RemotePinBackupProjection {
     pub part_bytes: u64,
     pub part_requests: usize,
     pub whole_pack_verified: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RemotePinBackupImport {
+    pub pin: ImportedArtifactPin,
+    pub descriptor_bytes: usize,
+    pub part_bytes: u64,
+    pub part_requests: usize,
+    pub whole_pack_verified: bool,
+}
+
+pub struct PinImportTarget<'a> {
+    pub metadata: &'a Path,
+    pub name: &'a BranchName,
+}
+
+struct CheckedPin<'a> {
+    content: PinSelection,
+    pack: ProjectedBlobPack<Parts<'a>>,
+    descriptor_bytes: usize,
 }
 
 impl S3Remote {
@@ -42,13 +66,82 @@ impl S3Remote {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
+        let CheckedPin {
+            content,
+            mut pack,
+            descriptor_bytes,
+        } = self.open_pinned_output(expected, pin, expect_artifact, Some(files), budgets)?;
+        let selected_logical_bytes = content
+            .artifact
+            .entries
+            .iter()
+            .map(|entry| entry.bytes)
+            .sum();
+        let selected_unique_blob_bytes = content.entries.values().sum();
+        let artifact =
+            materialize_from_exact_bodies(content.artifact, into, |id, size, output| {
+                pack.copy_exact(id, size, output)
+            })?;
+        let reader = pack.into_inner();
+        Ok(RemotePinBackupProjection {
+            backup: expected.to_string(),
+            projection: ArtifactProjection {
+                original_id: expect_artifact.to_string(),
+                artifact,
+                selected_logical_bytes,
+                selected_unique_blob_bytes,
+            },
+            descriptor_bytes,
+            part_bytes: reader.budget - reader.remaining,
+            part_requests: reader.requests,
+            whole_pack_verified: false,
+        })
+    }
+
+    /// Restore one complete pinned artifact as content, without importing
+    /// other backed-up artifacts, CI authority, or a temporary full pack.
+    pub fn import_pin_backup(
+        &self,
+        expected: ObjectId,
+        pin: &BranchName,
+        expect_artifact: ObjectId,
+        into: PinImportTarget<'_>,
+        budgets: (Option<u64>, Option<u64>),
+    ) -> io::Result<RemotePinBackupImport> {
+        let CheckedPin {
+            content,
+            mut pack,
+            descriptor_bytes,
+        } = self.open_pinned_output(expected, pin, expect_artifact, None, budgets)?;
+        let store = RunStore::open(into.metadata, true)?;
+        let pin = store.install_pin_content(content, into.name, |id, size, check| {
+            pack.feed_exact(id, size, check)
+        })?;
+        let reader = pack.into_inner();
+        Ok(RemotePinBackupImport {
+            pin,
+            descriptor_bytes,
+            part_bytes: reader.budget - reader.remaining,
+            part_requests: reader.requests,
+            whole_pack_verified: false,
+        })
+    }
+
+    fn open_pinned_output(
+        &self,
+        expected: ObjectId,
+        pin: &BranchName,
+        expect_artifact: ObjectId,
+        files: Option<&[RepoPath]>,
+        budgets: (Option<u64>, Option<u64>),
+    ) -> io::Result<CheckedPin<'_>> {
         let (artifact_budget, transfer_budget) = budgets;
         let CheckedLayout {
             descriptor,
             parts,
             admission,
         } = self.read_pin_backup_layout(expected, artifact_budget, transfer_budget)?;
-        let (artifact, declared) = project_pin_backup_manifest(
+        let (content, declared) = select_pin_backup_manifest(
             &descriptor.manifest,
             expected,
             pin,
@@ -60,7 +153,7 @@ impl S3Remote {
             .transfer_byte_budget
             .checked_sub(descriptor.manifest.len() as u64)
             .ok_or_else(|| invalid("artifact backup descriptor exceeds the transfer budget"))?;
-        let mut pack = ProjectedBlobPack::open(
+        let pack = ProjectedBlobPack::open(
             Parts::new(self, parts, descriptor.bytes, part_budget),
             descriptor.bytes,
         )?;
@@ -69,29 +162,10 @@ impl S3Remote {
                 "artifact backup index differs from its pinned logical inventory",
             ));
         }
-        let selected_logical_bytes = artifact.entries.iter().map(|entry| entry.bytes).sum();
-        let unique = artifact
-            .entries
-            .iter()
-            .map(|entry| (entry.blob.as_str(), entry.bytes))
-            .collect::<BTreeMap<_, _>>();
-        let selected_unique_blob_bytes = unique.values().sum();
-        let artifact = materialize_from_exact_bodies(artifact, into, |id, size, output| {
-            pack.copy_exact(id, size, output)
-        })?;
-        let reader = pack.into_inner();
-        Ok(RemotePinBackupProjection {
-            backup: expected.to_string(),
-            projection: ArtifactProjection {
-                original_id: expect_artifact.to_string(),
-                artifact,
-                selected_logical_bytes,
-                selected_unique_blob_bytes,
-            },
+        Ok(CheckedPin {
+            content,
+            pack,
             descriptor_bytes: admission.descriptor_bytes,
-            part_bytes: reader.budget - reader.remaining,
-            part_requests: reader.requests,
-            whole_pack_verified: false,
         })
     }
 }

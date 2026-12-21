@@ -98,6 +98,13 @@ fn verified_content_import_adds_only_a_named_pin_and_reuses_exact_bytes() {
             .is_err()
     );
     assert!(!store.root().join("artifact-pool").exists());
+    let empty = f.select(0, None).unwrap().content;
+    assert!(
+        store
+            .install_pin_content(empty, &name, |_, _, _| Ok(()))
+            .is_err()
+    );
+    assert!(store.verify_artifact(f.ids[0]).is_err());
     let result = store
         .import_pinned_artifact(f.select(0, Some(logical)).unwrap(), &name)
         .unwrap();

@@ -1040,3 +1040,27 @@ the missing parts and published nothing. This does not qualify Garage
 for conditional publication. Reproduce with
 `bash scripts/s3-pin-projection-mirror-holdout.sh RAVEL BUILT_RAVEL GARAGE GARAGE_FIXTURE_COMMAND`
 inside a disposable loopback RustFS fixture.
+
+#### Direct content-only import into an independent Runtime
+
+`ravel remote s3 … pin-backup-import BACKUP --pin NAME
+--expect-artifact ARTIFACT [--as LOCAL_NAME] [--project]` restores one
+entire pinned artifact, not the other artifacts in the same backup.
+It admits the selected logical bytes and reads only verified indexed
+parts required for those bodies. It verifies each native Blob while
+installing it, then publishes the manifest and pin together. Use
+`pin-backup-project` for a plain directory containing only selected
+files, without creating a Runtime.
+
+Direct import neither stages a complete archive nor restores a CI Run,
+action-cache claim, deployment generation, or approval. Existing local
+pins are not replaced. A part required by the selected artifact cannot
+be omitted even when an unrelated selected-file projection would work.
+
+In the [actual Garage partial mirror](../../research/exchange/S3_PIN_RUNTIME_IMPORT_GARAGE.json),
+a 12-byte artifact imported with the original backup and Runtime
+offline. The larger sibling could not be imported because its required
+parts were absent. The new Project stored only its new retention pin
+and no Run. The native RustFS test separately restores a pinned 9 MiB
+artifact into fresh Runtime metadata as well as qualifying the existing
+whole-archive and read-only resume paths.
