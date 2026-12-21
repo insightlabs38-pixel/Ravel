@@ -230,12 +230,18 @@ fn validate_pins(pins: RefSet, algorithm: GitAlgorithm, budget: usize) -> io::Re
 // A snapshot must be publishable on case-insensitive filesystems and cannot
 // encode both a loose ref and a directory at the same path.
 fn check_portable_names(names: &BTreeMap<String, GitId>) -> io::Result<()> {
+    validate_portable_ref_paths(names.keys().map(String::as_str))
+}
+
+pub(super) fn validate_portable_ref_paths<'a>(
+    names: impl IntoIterator<Item = &'a str>,
+) -> io::Result<()> {
     // Compare sorted component paths so sibling names such as "a-1" do not
     // separate a file "a" from a descendant "a/z". Adjacent pairs suffice
     // because every shared case-folded directory is contiguous in this order.
     let mut sorted: Vec<_> = names
-        .keys()
-        .map(|name| (name.to_ascii_lowercase(), name.as_str()))
+        .into_iter()
+        .map(|name| (name.to_ascii_lowercase(), name))
         .collect();
     sorted.sort_unstable_by(|a, b| a.0.split('/').cmp(b.0.split('/')));
     for pair in sorted.windows(2) {

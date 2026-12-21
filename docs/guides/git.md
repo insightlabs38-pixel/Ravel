@@ -168,8 +168,10 @@ On Linux, macOS, and Windows, add `--checkout-safe-links` to `--checkout`
 for a freshly imported tree with checked symbolic links. Windows must
 permit native link creation for the process. The same pair of options
 works for a reviewed Git bundle or an explicitly approved borrowed
-object store. The [ripgrep holdout](../internal/development/planning/research/exchange/GIT_OFFLINE_CHECKED_CHECKOUT_RIPGREP.json) verified the physical directory link and a reviewed tag of an ordinary file, then exported both unchanged. A link must name an ordinary in-tree resolution under the
-exact exported selection. A target
+object store. The [ripgrep holdout](../internal/development/planning/research/exchange/GIT_OFFLINE_CHECKED_CHECKOUT_RIPGREP.json)
+verified a physical directory link and a reviewed tag of an ordinary
+file, then exported both unchanged. A link must name an ordinary in-tree
+resolution under the exact exported selection. A target
 missing from the exported selection, an unsupported chain, or a path
 outside its allowed tree is refused instead of being rewritten. For
 portable inspection on a host that cannot represent the link, use
@@ -254,6 +256,22 @@ pack using the verified graph size. Small exports stay loose. Use
 indexed pack even for a small graph. Packs written directly by Ravel do
 not contain Git deltas. Add `--durable` if the freshly exported payload
 files need explicit flushing before publication.
+
+Ordinary wide exports keep Git's files ref backend but combine portable
+branch and tag names into one standard
+[`packed-refs` file](https://git-scm.com/docs/gitrepository-layout).
+The active branch remains a symbolic `HEAD`. The object pack is a
+separate decision; moving a ref into this file does not change its target.
+A requested `--loose` output retains one file per ref, and `--reftable`
+still selects the independent ref backend. Ravel checks all exported
+names and their translated IDs before publishing the bare repository.
+In the [wide-ref comparison](../internal/development/planning/research/exchange/GIT_PACKED_REFS_HOLDOUT.json),
+32,768 refs over a real QOI history occupied one 2.42 MB ref file
+instead of 134.22 MB of loose files. The final implementation's median
+whole-export time was 2.05 s versus 9.19 s across four matched pairs.
+The 64-ref control retained the original layout and comparable time.
+Git independently read every ref, resolved the annotated tag, and
+verified the exported object graph.
 
 ## Build from explicitly hydrated Git LFS inputs
 

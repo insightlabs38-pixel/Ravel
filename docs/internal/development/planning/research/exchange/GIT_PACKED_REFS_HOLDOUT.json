@@ -1,0 +1,621 @@
+{
+  "baseline_engine_revision": "87039884f80badfc888a470f8df1c52afbd2b19429a6f270c2bc0d6e8f863337",
+  "default_object_and_ref_layout_control": {
+    "all_refs_exact": true,
+    "automatic_ref_layout": "packed-refs",
+    "fd_limit": 512,
+    "independent_object_layout": "loose",
+    "selected_refs": 1030,
+    "strict_git_fsck": true
+  },
+  "final_geometry_rerun": {
+    "qoi": {
+      "binaries_sha256": {
+        "after": "27caf039dce2e7b1db6e124f434731a6ce44fd2fc37ce9a82b09033e4ad53efe",
+        "before": "b2ff830445f486bfe1e32dd130f751e7095c382165629a7ffc64e3b12f67d97b"
+      },
+      "format": "sha1",
+      "git_pin": "ffb2d2cb74a1de60819b21b939f7209aa53e91c1",
+      "git_version": "git version 2.56.1",
+      "measurements": [
+        {
+          "all_exact_git_refs_and_peeled_tag": true,
+          "candidate_control_descriptor_limit": 512,
+          "cold_donor_offline": true,
+          "explicit_loose_low_fd_control": false,
+          "git_fsck_strict_every_export": true,
+          "median_after_seconds": 1.2030342010039021,
+          "median_before_seconds": 1.2011669329949655,
+          "refs": 64,
+          "samples": [
+            {
+              "after": {
+                "allocated_ref_bytes": 262144,
+                "logical_objects": 935,
+                "ref_files": 64,
+                "wall_seconds": 1.366764767008135
+              },
+              "before": {
+                "allocated_ref_bytes": 262144,
+                "logical_objects": 935,
+                "ref_files": 64,
+                "wall_seconds": 1.0042403650004417
+              }
+            },
+            {
+              "after": {
+                "allocated_ref_bytes": 262144,
+                "logical_objects": 935,
+                "ref_files": 64,
+                "wall_seconds": 1.0393036349996692
+              },
+              "before": {
+                "allocated_ref_bytes": 262144,
+                "logical_objects": 935,
+                "ref_files": 64,
+                "wall_seconds": 1.3980935009894893
+              }
+            },
+            {
+              "after": {
+                "allocated_ref_bytes": 262144,
+                "logical_objects": 935,
+                "ref_files": 64,
+                "wall_seconds": 1.3742631140048616
+              },
+              "before": {
+                "allocated_ref_bytes": 262144,
+                "logical_objects": 935,
+                "ref_files": 64,
+                "wall_seconds": 0.9573539429984521
+              }
+            },
+            {
+              "after": {
+                "allocated_ref_bytes": 262144,
+                "logical_objects": 935,
+                "ref_files": 64,
+                "wall_seconds": 0.9311985839885892
+              },
+              "before": {
+                "allocated_ref_bytes": 262144,
+                "logical_objects": 935,
+                "ref_files": 64,
+                "wall_seconds": 1.409104174003005
+              }
+            }
+          ]
+        },
+        {
+          "all_exact_git_refs_and_peeled_tag": true,
+          "candidate_control_descriptor_limit": 512,
+          "cold_donor_offline": true,
+          "explicit_loose_low_fd_control": true,
+          "git_fsck_strict_every_export": true,
+          "median_after_seconds": 1.1798310095036868,
+          "median_before_seconds": 1.7424641764955595,
+          "refs": 1024,
+          "samples": [
+            {
+              "after": {
+                "allocated_ref_bytes": 77824,
+                "logical_objects": 935,
+                "ref_files": 1,
+                "wall_seconds": 1.3858570660086116
+              },
+              "before": {
+                "allocated_ref_bytes": 4194304,
+                "logical_objects": 935,
+                "ref_files": 1024,
+                "wall_seconds": 1.176845204012352
+              }
+            },
+            {
+              "after": {
+                "allocated_ref_bytes": 77824,
+                "logical_objects": 935,
+                "ref_files": 1,
+                "wall_seconds": 0.9582430699956603
+              },
+              "before": {
+                "allocated_ref_bytes": 4194304,
+                "logical_objects": 935,
+                "ref_files": 1024,
+                "wall_seconds": 1.7163951330003329
+              }
+            },
+            {
+              "after": {
+                "allocated_ref_bytes": 77824,
+                "logical_objects": 935,
+                "ref_files": 1,
+                "wall_seconds": 0.9764985630026786
+              },
+              "before": {
+                "allocated_ref_bytes": 4194304,
+                "logical_objects": 935,
+                "ref_files": 1024,
+                "wall_seconds": 1.7685332199907862
+              }
+            },
+            {
+              "after": {
+                "allocated_ref_bytes": 77824,
+                "logical_objects": 935,
+                "ref_files": 1,
+                "wall_seconds": 1.383163456004695
+              },
+              "before": {
+                "allocated_ref_bytes": 4194304,
+                "logical_objects": 935,
+                "ref_files": 1024,
+                "wall_seconds": 1.9686838109919336
+              }
+            }
+          ]
+        },
+        {
+          "all_exact_git_refs_and_peeled_tag": true,
+          "candidate_control_descriptor_limit": 512,
+          "cold_donor_offline": true,
+          "explicit_loose_low_fd_control": false,
+          "git_fsck_strict_every_export": true,
+          "median_after_seconds": 2.050946522009326,
+          "median_before_seconds": 9.18526742499671,
+          "refs": 32768,
+          "samples": [
+            {
+              "after": {
+                "allocated_ref_bytes": 2424832,
+                "logical_objects": 935,
+                "ref_files": 1,
+                "wall_seconds": 1.6861127440060955
+              },
+              "before": {
+                "allocated_ref_bytes": 134217728,
+                "logical_objects": 935,
+                "ref_files": 32768,
+                "wall_seconds": 5.552236802992411
+              }
+            },
+            {
+              "after": {
+                "allocated_ref_bytes": 2424832,
+                "logical_objects": 935,
+                "ref_files": 1,
+                "wall_seconds": 2.103909165991354
+              },
+              "before": {
+                "allocated_ref_bytes": 134217728,
+                "logical_objects": 935,
+                "ref_files": 32768,
+                "wall_seconds": 9.376616606998141
+              }
+            },
+            {
+              "after": {
+                "allocated_ref_bytes": 2424832,
+                "logical_objects": 935,
+                "ref_files": 1,
+                "wall_seconds": 2.0626733110111672
+              },
+              "before": {
+                "allocated_ref_bytes": 134217728,
+                "logical_objects": 935,
+                "ref_files": 32768,
+                "wall_seconds": 9.929345929005649
+              }
+            },
+            {
+              "after": {
+                "allocated_ref_bytes": 2424832,
+                "logical_objects": 935,
+                "ref_files": 1,
+                "wall_seconds": 2.039219733007485
+              },
+              "before": {
+                "allocated_ref_bytes": 134217728,
+                "logical_objects": 935,
+                "ref_files": 32768,
+                "wall_seconds": 8.993918242995278
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "ravel": {
+      "binaries_sha256": {
+        "after": "27caf039dce2e7b1db6e124f434731a6ce44fd2fc37ce9a82b09033e4ad53efe",
+        "before": "b2ff830445f486bfe1e32dd130f751e7095c382165629a7ffc64e3b12f67d97b"
+      },
+      "format": "sha256",
+      "git_pin": "4f3229a684bb37d8e3199dda6edb552123de33da720477d13dad545b56852e1c",
+      "git_version": "git version 2.56.1",
+      "measurements": [
+        {
+          "all_exact_git_refs_and_peeled_tag": true,
+          "candidate_control_descriptor_limit": 512,
+          "cold_donor_offline": true,
+          "explicit_loose_low_fd_control": false,
+          "git_fsck_strict_every_export": true,
+          "median_after_seconds": 40.602156469001784,
+          "median_before_seconds": 40.493572605992085,
+          "refs": 2048,
+          "samples": [
+            {
+              "after": {
+                "allocated_ref_bytes": 200704,
+                "logical_objects": 13663,
+                "ref_files": 1,
+                "wall_seconds": 40.602156469001784
+              },
+              "before": {
+                "allocated_ref_bytes": 8388608,
+                "logical_objects": 13663,
+                "ref_files": 2048,
+                "wall_seconds": 40.493572605992085
+              }
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "initial_two_repository_comparison": {
+    "qoi": {
+      "format": "sha1",
+      "git_pin": "ffb2d2cb74a1de60819b21b939f7209aa53e91c1",
+      "git_version": "git version 2.56.1",
+      "measurements": [
+        {
+          "all_exact_git_refs_and_peeled_tag": true,
+          "candidate_control_descriptor_limit": 512,
+          "cold_donor_offline": true,
+          "git_fsck_strict_every_export": true,
+          "median_after_seconds": 0.9327846144951764,
+          "median_before_seconds": 0.9384862274964689,
+          "refs": 64,
+          "samples": [
+            {
+              "after": {
+                "allocated_ref_bytes": 262144,
+                "logical_objects": 935,
+                "ref_files": 64,
+                "wall_seconds": 0.9803916420059977
+              },
+              "before": {
+                "allocated_ref_bytes": 262144,
+                "logical_objects": 935,
+                "ref_files": 64,
+                "wall_seconds": 0.9474578719964484
+              }
+            },
+            {
+              "after": {
+                "allocated_ref_bytes": 262144,
+                "logical_objects": 935,
+                "ref_files": 64,
+                "wall_seconds": 0.8872577589936554
+              },
+              "before": {
+                "allocated_ref_bytes": 262144,
+                "logical_objects": 935,
+                "ref_files": 64,
+                "wall_seconds": 0.8661656409967691
+              }
+            },
+            {
+              "after": {
+                "allocated_ref_bytes": 262144,
+                "logical_objects": 935,
+                "ref_files": 64,
+                "wall_seconds": 0.9225638409989187
+              },
+              "before": {
+                "allocated_ref_bytes": 262144,
+                "logical_objects": 935,
+                "ref_files": 64,
+                "wall_seconds": 0.9783913409919478
+              }
+            },
+            {
+              "after": {
+                "allocated_ref_bytes": 262144,
+                "logical_objects": 935,
+                "ref_files": 64,
+                "wall_seconds": 0.943005387991434
+              },
+              "before": {
+                "allocated_ref_bytes": 262144,
+                "logical_objects": 935,
+                "ref_files": 64,
+                "wall_seconds": 0.9295145829964895
+              }
+            }
+          ]
+        },
+        {
+          "all_exact_git_refs_and_peeled_tag": true,
+          "candidate_control_descriptor_limit": 512,
+          "cold_donor_offline": true,
+          "git_fsck_strict_every_export": true,
+          "median_after_seconds": 0.9485699369979557,
+          "median_before_seconds": 1.2014364289934747,
+          "refs": 1024,
+          "samples": [
+            {
+              "after": {
+                "allocated_ref_bytes": 77824,
+                "logical_objects": 935,
+                "ref_files": 1,
+                "wall_seconds": 0.9029345239978284
+              },
+              "before": {
+                "allocated_ref_bytes": 4194304,
+                "logical_objects": 935,
+                "ref_files": 1024,
+                "wall_seconds": 1.0246864860091591
+              }
+            },
+            {
+              "after": {
+                "allocated_ref_bytes": 77824,
+                "logical_objects": 935,
+                "ref_files": 1,
+                "wall_seconds": 0.8741733939968981
+              },
+              "before": {
+                "allocated_ref_bytes": 4194304,
+                "logical_objects": 935,
+                "ref_files": 1024,
+                "wall_seconds": 1.1113743619935121
+              }
+            },
+            {
+              "after": {
+                "allocated_ref_bytes": 77824,
+                "logical_objects": 935,
+                "ref_files": 1,
+                "wall_seconds": 0.9986401780042797
+              },
+              "before": {
+                "allocated_ref_bytes": 4194304,
+                "logical_objects": 935,
+                "ref_files": 1024,
+                "wall_seconds": 1.2914984959934372
+              }
+            },
+            {
+              "after": {
+                "allocated_ref_bytes": 77824,
+                "logical_objects": 935,
+                "ref_files": 1,
+                "wall_seconds": 0.994205349998083
+              },
+              "before": {
+                "allocated_ref_bytes": 4194304,
+                "logical_objects": 935,
+                "ref_files": 1024,
+                "wall_seconds": 1.3610102669917978
+              }
+            }
+          ]
+        },
+        {
+          "all_exact_git_refs_and_peeled_tag": true,
+          "candidate_control_descriptor_limit": 512,
+          "cold_donor_offline": true,
+          "git_fsck_strict_every_export": true,
+          "median_after_seconds": 1.7919286469987128,
+          "median_before_seconds": 8.238791053503519,
+          "refs": 32768,
+          "samples": [
+            {
+              "after": {
+                "allocated_ref_bytes": 2424832,
+                "logical_objects": 935,
+                "ref_files": 1,
+                "wall_seconds": 1.9141564320016187
+              },
+              "before": {
+                "allocated_ref_bytes": 134217728,
+                "logical_objects": 935,
+                "ref_files": 32768,
+                "wall_seconds": 5.433909138009767
+              }
+            },
+            {
+              "after": {
+                "allocated_ref_bytes": 2424832,
+                "logical_objects": 935,
+                "ref_files": 1,
+                "wall_seconds": 1.8152730369911296
+              },
+              "before": {
+                "allocated_ref_bytes": 134217728,
+                "logical_objects": 935,
+                "ref_files": 32768,
+                "wall_seconds": 8.32593784799974
+              }
+            },
+            {
+              "after": {
+                "allocated_ref_bytes": 2424832,
+                "logical_objects": 935,
+                "ref_files": 1,
+                "wall_seconds": 1.768584257006296
+              },
+              "before": {
+                "allocated_ref_bytes": 134217728,
+                "logical_objects": 935,
+                "ref_files": 32768,
+                "wall_seconds": 8.151644259007298
+              }
+            },
+            {
+              "after": {
+                "allocated_ref_bytes": 2424832,
+                "logical_objects": 935,
+                "ref_files": 1,
+                "wall_seconds": 1.6037673350074328
+              },
+              "before": {
+                "allocated_ref_bytes": 134217728,
+                "logical_objects": 935,
+                "ref_files": 32768,
+                "wall_seconds": 9.510333626007196
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "ravel": {
+      "format": "sha256",
+      "git_pin": "4f3229a684bb37d8e3199dda6edb552123de33da720477d13dad545b56852e1c",
+      "git_version": "git version 2.56.1",
+      "measurements": [
+        {
+          "all_exact_git_refs_and_peeled_tag": true,
+          "candidate_control_descriptor_limit": 512,
+          "cold_donor_offline": true,
+          "git_fsck_strict_every_export": true,
+          "median_after_seconds": 38.11308885049948,
+          "median_before_seconds": 38.86660274700262,
+          "refs": 64,
+          "samples": [
+            {
+              "after": {
+                "allocated_ref_bytes": 262144,
+                "logical_objects": 13663,
+                "ref_files": 64,
+                "wall_seconds": 40.374986188995535
+              },
+              "before": {
+                "allocated_ref_bytes": 262144,
+                "logical_objects": 13663,
+                "ref_files": 64,
+                "wall_seconds": 38.73279466900567
+              }
+            },
+            {
+              "after": {
+                "allocated_ref_bytes": 262144,
+                "logical_objects": 13663,
+                "ref_files": 64,
+                "wall_seconds": 38.40709881699877
+              },
+              "before": {
+                "allocated_ref_bytes": 262144,
+                "logical_objects": 13663,
+                "ref_files": 64,
+                "wall_seconds": 39.00041082499956
+              }
+            },
+            {
+              "after": {
+                "allocated_ref_bytes": 262144,
+                "logical_objects": 13663,
+                "ref_files": 64,
+                "wall_seconds": 37.81907888400019
+              },
+              "before": {
+                "allocated_ref_bytes": 262144,
+                "logical_objects": 13663,
+                "ref_files": 64,
+                "wall_seconds": 39.45423490299436
+              }
+            },
+            {
+              "after": {
+                "allocated_ref_bytes": 262144,
+                "logical_objects": 13663,
+                "ref_files": 64,
+                "wall_seconds": 37.366933351993794
+              },
+              "before": {
+                "allocated_ref_bytes": 262144,
+                "logical_objects": 13663,
+                "ref_files": 64,
+                "wall_seconds": 37.782148024998605
+              }
+            }
+          ]
+        },
+        {
+          "all_exact_git_refs_and_peeled_tag": true,
+          "candidate_control_descriptor_limit": 512,
+          "cold_donor_offline": true,
+          "git_fsck_strict_every_export": true,
+          "median_after_seconds": 37.63981995300128,
+          "median_before_seconds": 40.02340639299655,
+          "refs": 2048,
+          "samples": [
+            {
+              "after": {
+                "allocated_ref_bytes": 200704,
+                "logical_objects": 13663,
+                "ref_files": 1,
+                "wall_seconds": 37.45872009599407
+              },
+              "before": {
+                "allocated_ref_bytes": 8388608,
+                "logical_objects": 13663,
+                "ref_files": 2048,
+                "wall_seconds": 42.30205316400679
+              }
+            },
+            {
+              "after": {
+                "allocated_ref_bytes": 200704,
+                "logical_objects": 13663,
+                "ref_files": 1,
+                "wall_seconds": 37.82091981000849
+              },
+              "before": {
+                "allocated_ref_bytes": 8388608,
+                "logical_objects": 13663,
+                "ref_files": 2048,
+                "wall_seconds": 38.89015826699324
+              }
+            },
+            {
+              "after": {
+                "allocated_ref_bytes": 200704,
+                "logical_objects": 13663,
+                "ref_files": 1,
+                "wall_seconds": 40.434103077001055
+              },
+              "before": {
+                "allocated_ref_bytes": 8388608,
+                "logical_objects": 13663,
+                "ref_files": 2048,
+                "wall_seconds": 41.15665451899986
+              }
+            },
+            {
+              "after": {
+                "allocated_ref_bytes": 200704,
+                "logical_objects": 13663,
+                "ref_files": 1,
+                "wall_seconds": 37.2113371680025
+              },
+              "before": {
+                "allocated_ref_bytes": 8388608,
+                "logical_objects": 13663,
+                "ref_files": 2048,
+                "wall_seconds": 37.31390283801011
+              }
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "tested_native_sources_sha256": {
+    "src/git_exchange.rs": "3240870f5d9d692cbea6224246717a46f335b3554a237d598b88e780442d8527",
+    "src/git_exchange/ref_output.rs": "e7155948dff2cebbf36e55e6358f2b6661a680f104120df16ee602e670476dfd",
+    "src/git_exchange/ref_set.rs": "b713fed3222eb76395c07c9a5a7c98212c51de88ae79ab4a68e091a051f45d69"
+  }
+}

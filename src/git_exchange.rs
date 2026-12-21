@@ -48,6 +48,7 @@ pub use local_bundle::{
 mod large_stream;
 mod pack_delta;
 mod packed_export;
+mod ref_output;
 pub use bridge::{
     GitBridgeBoundary, GitBridgeFetch, GitBridgeFetchOptions, GitBridgeRequest, fetch_bridge,
     fetch_bridge_with_boundary, fetch_bridge_with_options,
@@ -2525,12 +2526,14 @@ fn export_refs_budgeted(
     };
     // All edits stay inside an unpublished bare Git repository. Bound
     // simultaneous lock handles for large exports; attest every ref at EOF.
-    let batch = if refs.len() > MAX_REFS {
-        256
-    } else {
-        refs.len() + 1
-    };
-    let mut edits = Vec::with_capacity(batch);
+    let batch = (refs.len() + 1).min(256);
+    let pack_refs = !reftable
+        && (options.adaptive_storage || options.packed)
+        && ref_output::admits_packed_refs(&refs);
+    let mut packed_refs = pack_refs
+        .then(|| ref_output::PackedRefOutput::create(&bare))
+        .transpose()?;
+    let mut edits = Vec::with_capacity(if pack_refs { 1 } else { batch });
     let (mut branches, mut tags) = (0, 0);
     for reference in &refs {
         let id = writer.translate(reference.id, reference.kind)?;
@@ -2539,15 +2542,22 @@ fn export_refs_budgeted(
         } else {
             tags += 1;
         }
-        edits.push(git_edit(
-            &reference.name,
-            gix::refs::Target::Object(id),
-            gix::refs::transaction::PreviousValue::MustNotExist,
-        )?);
-        if edits.len() == batch {
-            git.edit_references_as(edits.drain(..), None)
-                .map_err(git_err)?;
+        if let Some(output) = &mut packed_refs {
+            output.write(&reference.name, id)?;
+        } else {
+            edits.push(git_edit(
+                &reference.name,
+                gix::refs::Target::Object(id),
+                gix::refs::transaction::PreviousValue::MustNotExist,
+            )?);
+            if edits.len() == batch {
+                git.edit_references_as(edits.drain(..), None)
+                    .map_err(git_err)?;
+            }
         }
+    }
+    if let Some(output) = packed_refs {
+        output.finish()?;
     }
     let wanted_head = format!("refs/heads/{}", head.as_str());
     let wanted_head: gix::refs::FullName = wanted_head.as_str().try_into().map_err(git_err)?;
@@ -2557,7 +2567,15 @@ fn export_refs_budgeted(
         gix::refs::transaction::PreviousValue::MustExist,
     )?);
     git.edit_references_as(edits, None).map_err(git_err)?;
-    let exported = read_source_refs_for(&git, None, admitted_refs)?;
+    let exported = if pack_refs {
+        // Do not attest new names through a reference handle which opened
+        // the empty repository. Read the exact staged file independently.
+        let checked = gix::open_opts(&bare, gix::open::Options::isolated().open_path_as_is(true))
+            .map_err(git_err)?;
+        read_source_refs_for(&checked, None, admitted_refs)?
+    } else {
+        read_source_refs_for(&git, None, admitted_refs)?
+    };
     if &exported.head != head || exported.branch.len() != branches || exported.tag.len() != tags {
         return Err(invalid("Git export did not publish the expected refs"));
     }
@@ -2629,7 +2647,11 @@ fn export_refs_budgeted(
         tags,
         objects: count,
         source_revision: source_revision.map(|id| id.to_string()),
-        ref_storage: reftable.then_some("reftable"),
+        ref_storage: if reftable {
+            Some("reftable")
+        } else {
+            pack_refs.then_some("packed-refs")
+        },
         object_storage: use_pack.then_some("pack"),
     })
 }
