@@ -364,7 +364,9 @@ fn linked_reftable_bridge_checks_the_logical_worktree_head_not_the_stub() {
             "ref: refs/heads/.invalid"
         );
         assert_eq!(
-            String::from_utf8(git(&linked, &["symbolic-ref", "HEAD"])).unwrap().trim(),
+            String::from_utf8(git(&linked, &["symbolic-ref", "HEAD"]))
+                .unwrap()
+                .trim(),
             "refs/heads/linked-review"
         );
         fs::write(linked.join("pinned.txt"), b"exact linked reftable body").unwrap();
