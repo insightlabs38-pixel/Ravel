@@ -259,12 +259,27 @@ fn windows_reads_and_records_checked_worktree_links_without_following_them() {
     }
     symlink_dir("assets", native.join("folder-alias")).unwrap();
     ravel(&native, &["add", "--safe-links", "alias"]);
+    let explicit = repo.staged_entries().unwrap();
+    assert_eq!(explicit.len(), 1);
+    assert_eq!(explicit[0].path.as_str(), "alias");
+    assert_eq!(explicit[0].mode, Mode::Symlink);
     ravel(&native, &["add", "--safe-links", "--recursive", "."]);
     let staged = repo.staged_entries().unwrap();
-    assert_eq!(staged.len(), 2);
-    assert_eq!(staged[0].path.as_str(), "alias");
-    assert_eq!(staged[0].mode, Mode::Symlink);
-    assert_eq!(staged[1].mode, Mode::Symlink);
+    // Recursive staging records selected ordinary files too. It must
+    // stage the link leaves and never descend through the directory link.
+    let paths_and_modes: Vec<_> = staged
+        .iter()
+        .map(|entry| (entry.path.as_str(), entry.mode))
+        .collect();
+    assert_eq!(
+        paths_and_modes,
+        [
+            ("alias", Mode::Symlink),
+            ("assets/item.txt", Mode::File),
+            ("folder-alias", Mode::Symlink),
+            ("target.txt", Mode::File),
+        ]
+    );
     let mut target = Vec::new();
     repo.pool().copy_blob(staged[0].id, &mut target).unwrap();
     assert_eq!(target, b"target.txt");
