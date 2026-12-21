@@ -175,6 +175,36 @@ pub(super) struct RunGitlinksArgs {
     output_byte_budget: Option<u64>,
 }
 
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    all(windows, feature = "windows-host")
+))]
+#[derive(Args)]
+pub(super) struct RunLfsArgs {
+    path: RepoPath,
+    /// Full native Commit whose selected files contain exact Git LFS pointers.
+    #[arg(long)]
+    from: ravel::object::ObjectId,
+    /// An explicitly approved local LFS object directory. Never fetches.
+    #[arg(long)]
+    lfs_objects: PathBuf,
+    /// Replace only these named root-relative paths in the private checkout.
+    #[arg(long = "hydrate", required = true)]
+    hydrate: Vec<RepoPath>,
+    /// Required authorization for code running on the host, not a sandbox.
+    #[arg(long)]
+    trusted_host: bool,
+    /// Independent scratch parent on the Runtime filesystem; defaults to the repo parent.
+    #[arg(long)]
+    scratch: Option<PathBuf>,
+    /// Maximum logical bytes of selected LFS data (default: 512 MiB).
+    #[arg(long)]
+    lfs_byte_budget: Option<u64>,
+    #[arg(long)]
+    output_byte_budget: Option<u64>,
+}
+
 // Separate argument builders keep native debug CLI stack use bounded.
 #[derive(Args)]
 pub(super) struct RunArgs {
@@ -316,6 +346,13 @@ pub(super) enum PipelineCommand {
         all(windows, feature = "windows-host")
     ))]
     RunGitlinks(RunGitlinksArgs),
+    /// Run a standalone pipeline with explicitly hydrated local Git LFS paths.
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        all(windows, feature = "windows-host")
+    ))]
+    RunLfs(RunLfsArgs),
     /// Parse and validate a pinned pipeline without executing it.
     Validate(SourceArgs),
     /// Explain task impact from an exact immutable baseline, without running commands.
@@ -1028,6 +1065,39 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
                     "Run {} finished {}",
                     receipt.id, receipt.state
                 )));
+            }
+            Ok(())
+        }
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            all(windows, feature = "windows-host")
+        ))]
+        PipelineCommand::RunLfs(request) => {
+            if !request.trusted_host {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "LFS development Runs require explicit --trusted-host",
+                ));
+            }
+            let Source::Native(repo) = Source::context(cli, false)? else {
+                return Err(bad("LFS development Runs require a standalone repository"));
+            };
+            let receipt = ravel::run_native_lfs_inputs(
+                &repo,
+                ravel::LfsRunOptions {
+                    pipeline: &request.path,
+                    commit: request.from,
+                    paths: &request.hydrate,
+                    object_store: &request.lfs_objects,
+                    input_bytes: request.lfs_byte_budget.unwrap_or(512 << 20),
+                    output_bytes: request.output_byte_budget,
+                    scratch: request.scratch.as_deref(),
+                },
+            )?;
+            print(cli, &receipt)?;
+            if receipt.state != "succeeded" {
+                return Err(bad("LFS development Run did not succeed"));
             }
             Ok(())
         }
@@ -2080,6 +2150,12 @@ fn print(cli: &crate::Cli, receipt: &RunReceipt) -> io::Result<()> {
             .is_some_and(|scope| scope.get("gitlink_inputs").is_some())
         {
             "Gitlink development only"
+        } else if receipt
+            .impact
+            .as_ref()
+            .is_some_and(|scope| scope.get("lfs_inputs").is_some())
+        {
+            "Git LFS development only"
         } else if receipt.full_coverage {
             "full pipeline"
         } else if receipt

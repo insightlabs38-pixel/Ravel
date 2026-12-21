@@ -38,6 +38,12 @@ pub use bound_gitlinks::{
 mod lfs;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub use lfs::MaterializedLfs;
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    all(windows, feature = "windows-host")
+))]
+pub(crate) use lfs::RunPath as LfsRunPath;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) use lfs::{LfsPlan, open_lfs_store};
 

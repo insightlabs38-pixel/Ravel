@@ -47,6 +47,20 @@ impl LfsPlan {
     }
 }
 
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    all(windows, feature = "windows-host")
+))]
+#[derive(Debug, Serialize)]
+pub(crate) struct RunPath {
+    pub path: String,
+    pub pointer_blob: String,
+    pub sha256: Option<String>,
+    pub bytes: u64,
+    pub mode: u8,
+}
+
 impl Repository {
     /// Export only the explicitly selected ordinary v1 pointers. No Git
     /// attributes, drivers, hooks, URL resolution or network are involved.
@@ -62,6 +76,63 @@ impl Repository {
         let plan = self.plan_lfs(selected.id, selected.commit.root, paths, byte_budget)?;
         let root = open_lfs_store(object_store)?;
         crate::bundle::restore_new(into, |stage| plan.write(&root, stage), || {})
+    }
+
+    /// Populate a private full native source tree, replacing only named
+    /// path entries with their independently verified local LFS bodies.
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        all(windows, feature = "windows-host")
+    ))]
+    pub(crate) fn capture_lfs_run_source(
+        &self,
+        commit: ObjectId,
+        paths: &[RepoPath],
+        object_store: &Path,
+        into: &Path,
+        byte_budget: u64,
+    ) -> io::Result<(u64, Vec<RunPath>)> {
+        let revision = self.inspect_revision(&Revision::Commit(commit))?;
+        let tree = revision.commit.root;
+        // Validate every requested pointer and the whole LFS budget before
+        // opening the donor or writing any captured source.
+        let plan = self.plan_lfs(commit, tree, paths, byte_budget)?;
+        let mut selected = BTreeMap::new();
+        let mut bindings = Vec::with_capacity(paths.len());
+        for (path, &(mode, id)) in &plan.manifest.entries {
+            if mode == Mode::Directory {
+                continue;
+            }
+            let pointer = *plan
+                .pointers
+                .get(&id)
+                .ok_or_else(|| invalid("unexpected LFS Run path"))?;
+            selected.insert(path.clone(), (id, pointer));
+            bindings.push(RunPath {
+                path: path.as_str().to_owned(),
+                pointer_blob: id.to_string(),
+                sha256: pointer.hash.map(|hash| hash.to_string()),
+                bytes: pointer.size,
+                mode: mode as u8,
+            });
+        }
+        let source = Manifest::collect(self, tree, None)?;
+        let root = open_lfs_store(object_store)?;
+        write_path_manifest(
+            source,
+            into,
+            true,
+            MaterializeRoot::Create,
+            |path, id, file| match selected.get(path) {
+                Some((expected, pointer)) if *expected == id => pointer.copy(&root, file),
+                Some(_) => Err(invalid(
+                    "LFS Run capture no longer matches the pinned pointer",
+                )),
+                None => self.pool().copy_blob(id, file),
+            },
+        )?;
+        Ok((plan.payload_bytes, bindings))
     }
 
     pub(crate) fn plan_lfs(

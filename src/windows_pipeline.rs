@@ -83,6 +83,7 @@ fn admit_windows_definition(plan: &PipelinePlan, scope: RunScope<'_>) -> io::Res
                 | RunScope::WindowsProjectSnapshot(_)
                 | RunScope::ProposalPreview(..)
                 | RunScope::GitlinkInputs(_)
+                | RunScope::LfsInputs(_)
         ) || plan
             .definition
             .tasks
@@ -104,6 +105,15 @@ impl RunStore {
         materialize: impl FnOnce(&Path) -> io::Result<()>,
     ) -> io::Result<RunReceipt> {
         self.run_windows_scoped(plan, RunScope::GitlinkInputs(inputs), None, materialize)
+    }
+
+    pub(crate) fn run_lfs_scope(
+        &self,
+        plan: &PipelinePlan,
+        inputs: &crate::run_store::LfsInputs,
+        materialize: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> io::Result<RunReceipt> {
+        self.run_windows_scoped(plan, RunScope::LfsInputs(inputs), None, materialize)
     }
 
     /// Run a frozen native Windows pipeline. The caller must select

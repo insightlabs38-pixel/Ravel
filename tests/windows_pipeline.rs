@@ -1198,3 +1198,74 @@ b
     };
     assert_eq!(output_ids(&baseline), output_ids(&learned));
 }
+
+#[test]
+fn windows_native_lfs_development_run_does_not_rewrite_other_pointer_paths() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("owner");
+    fs::create_dir(&root).unwrap();
+    let repo = Repository::initialize(&root).unwrap();
+    let exe = fixture(temp.path());
+    let oid = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    let pointer = format!("version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize 3\n");
+    for name in ["hydrate.bin", "pointer.bin"] {
+        fs::write(root.join(name), &pointer).unwrap();
+    }
+    repo.stage_files(vec![
+        "hydrate.bin".parse().unwrap(),
+        "pointer.bin".parse().unwrap(),
+    ])
+    .unwrap();
+    write_plan(
+        &repo,
+        &root,
+        &format!(
+            "schema=1\nname='lfs'\nisolated_jobs=2\n[[tasks]]\nname='produce'\nargv=[{exe},'lfs-input']\noutputs=['result.txt']\n"
+        ),
+    );
+    let commit = repo
+        .inspect_revision(&ravel::selector::Revision::Current)
+        .unwrap()
+        .id;
+    let donor = temp.path().join("donor");
+    let shard = donor.join("ba/78");
+    fs::create_dir_all(&shard).unwrap();
+    fs::write(shard.join(oid), b"abc").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_ravel"))
+        .arg("--at")
+        .arg(&root)
+        .args([
+            "--json",
+            "pipeline",
+            "run-lfs",
+            "pipeline.toml",
+            "--from",
+            &commit.to_string(),
+            "--hydrate",
+            "hydrate.bin",
+            "--trusted-host",
+        ])
+        .arg("--lfs-objects")
+        .arg(donor)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let row: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let run = &row["run"];
+    assert_eq!(run["state"], "succeeded");
+    assert_eq!(run["full_coverage"], false);
+    assert_eq!(run["impact"]["lfs_inputs"]["paths"][0]["sha256"], oid);
+    let store = ravel::run_store::RunStore::open_read_only(&root.join(".ravel")).unwrap();
+    let artifacts = store
+        .run_artifacts(run["id"].as_str().unwrap().parse().unwrap())
+        .unwrap();
+    let checked = temp.path().join("checked");
+    store
+        .materialize_artifact(artifacts[0].1.id.parse().unwrap(), &checked)
+        .unwrap();
+    assert_eq!(fs::read(checked.join("result.txt")).unwrap(), b"abc");
+    assert_eq!(
+        fs::read_to_string(root.join("hydrate.bin")).unwrap(),
+        pointer
+    );
+}

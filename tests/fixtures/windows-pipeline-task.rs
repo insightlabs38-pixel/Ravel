@@ -10,6 +10,14 @@ fn main() -> io::Result<()> {
     match env::args().nth(1).as_deref() {
         Some("write") => fs::write("result.txt", b"candidate\r\n"),
         Some("read") => io::stdout().write_all(&fs::read("result.txt")?),
+        Some("lfs-input") => {
+            let hydrated = fs::read("hydrate.bin")?;
+            let pointer = fs::read("pointer.bin")?;
+            if hydrated != b"abc" || !pointer.starts_with(b"version ") {
+                return Err(io::Error::other("unexpected LFS source scope"));
+            }
+            fs::write("result.txt", hydrated)
+        }
         Some("gitlink-input") => {
             let bytes = fs::read("deps/package/page")?;
             fs::write("index.html", bytes)

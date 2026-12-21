@@ -43,6 +43,18 @@ pub mod patch_identity;
     all(windows, feature = "windows-host")
 ))]
 pub use gitlink_run::{GitlinkRunOptions, run_native_gitlink_inputs};
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    all(windows, feature = "windows-host")
+))]
+mod lfs_run;
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    all(windows, feature = "windows-host")
+))]
+pub use lfs_run::{LfsRunOptions, run_native_lfs_inputs};
 #[cfg(all(
     target_os = "linux",
     target_arch = "x86_64",

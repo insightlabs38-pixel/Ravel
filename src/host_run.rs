@@ -43,6 +43,23 @@ impl RunStore {
         )
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn run_lfs_scope(
+        &self,
+        plan: &PipelinePlan,
+        inputs: &crate::run_store::LfsInputs,
+        materialize: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> io::Result<RunReceipt> {
+        self.run_tasks(
+            plan,
+            RunScope::LfsInputs(inputs),
+            None,
+            None,
+            None,
+            materialize,
+        )
+    }
+
     pub fn run_trusted_host(
         &self,
         plan: &PipelinePlan,

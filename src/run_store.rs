@@ -46,6 +46,12 @@ pub(crate) enum RunScope<'a> {
         all(windows, feature = "windows-host")
     ))]
     GitlinkInputs(&'a GitlinkInputs),
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        all(windows, feature = "windows-host")
+    ))]
+    LfsInputs(&'a LfsInputs),
     Composition(ObjectId),
     ProposalPreview(Uuid, Option<&'a Impact>),
     #[cfg(any(unix, all(windows, feature = "windows-host")))]
@@ -79,6 +85,19 @@ pub struct GitlinkInputs {
     pub identity: String,
     pub history: String,
     pub bindings: Vec<crate::materialize::MaterializedGitlink>,
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    all(windows, feature = "windows-host")
+))]
+#[derive(Debug, Serialize)]
+pub(crate) struct LfsInputs {
+    pub identity: String,
+    pub history: String,
+    pub bytes: u64,
+    pub paths: Vec<crate::materialize::LfsRunPath>,
 }
 
 pub struct RunStore {
@@ -450,6 +469,14 @@ impl RunStore {
             ))]
             RunScope::GitlinkInputs(inputs) => {
                 Some(serde_json::json!({"gitlink_inputs": inputs}).to_string())
+            }
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "macos",
+                all(windows, feature = "windows-host")
+            ))]
+            RunScope::LfsInputs(inputs) => {
+                Some(serde_json::json!({"lfs_inputs": inputs}).to_string())
             }
             RunScope::Composition(id) => {
                 Some(serde_json::json!({"composition_experiment":id.to_string()}).to_string())

@@ -11,6 +11,7 @@ Usage: ravel pipeline [OPTIONS] <COMMAND>
 
 Commands:
   run-gitlinks                Run explicitly trusted host tasks using a pinned native source with offline Gitlink donors
+  run-lfs                     Run a standalone pipeline with explicitly hydrated local Git LFS paths
   validate                    Parse and validate a pinned pipeline without executing it
   impact                      Explain task impact from an exact immutable baseline, without running commands
   merge-plan                  Preview schema-aware three-way integration of a committed Ravel pipeline
@@ -76,6 +77,40 @@ Options:
           Maximum decoded approved donor bytes (default: 512 MiB)
       --large-blob-budget <LARGE_BLOB_BUDGET>
           Admit oversized Git donor Blobs under this separate byte budget
+      --output-byte-budget <OUTPUT_BYTE_BUDGET>
+          
+  -h, --help
+          Print help
+```
+
+
+## `ravel pipeline run-lfs`
+
+```text
+Run a standalone pipeline with explicitly hydrated local Git LFS paths
+
+Usage: ravel pipeline run-lfs [OPTIONS] --from <FROM> --lfs-objects <LFS_OBJECTS> --hydrate <HYDRATE> <PATH>
+
+Arguments:
+  <PATH>  
+
+Options:
+      --at <AT>
+          Directory from which to resolve repository and project context
+      --from <FROM>
+          Full native Commit whose selected files contain exact Git LFS pointers
+      --json
+          Emit versioned JSON instead of human-readable output
+      --lfs-objects <LFS_OBJECTS>
+          An explicitly approved local LFS object directory. Never fetches
+      --hydrate <HYDRATE>
+          Replace only these named root-relative paths in the private checkout
+      --trusted-host
+          Required authorization for code running on the host, not a sandbox
+      --scratch <SCRATCH>
+          Independent scratch parent on the Runtime filesystem; defaults to the repo parent
+      --lfs-byte-budget <LFS_BYTE_BUDGET>
+          Maximum logical bytes of selected LFS data (default: 512 MiB)
       --output-byte-budget <OUTPUT_BYTE_BUDGET>
           
   -h, --help
