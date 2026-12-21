@@ -634,6 +634,31 @@ struct GitBridgePushArgs {
     reftable: bool,
 }
 
+#[derive(clap::Args)]
+struct ImportGitBundleArgs {
+    source: PathBuf,
+    #[arg(long)]
+    into: PathBuf,
+    /// Branch advertised by the independently received complete Git bundle.
+    #[arg(long)]
+    branch: ravel::refs::BranchName,
+    /// Full independently expected Git Commit for this branch.
+    #[arg(long)]
+    expect_git: String,
+    /// Limit stored bytes copied into private temporary storage (default: 512 MiB).
+    #[arg(long)]
+    bundle_byte_budget: Option<u64>,
+    /// Independently bound pack records and native graph verification.
+    #[arg(long)]
+    object_budget: Option<usize>,
+    /// Explicitly admit oversized ordinary Git Blobs in the native import.
+    #[arg(long)]
+    large_blob_budget: Option<u64>,
+    /// Materialize the imported active branch in the new native repository.
+    #[arg(long)]
+    checkout: bool,
+}
+
 #[derive(Subcommand)]
 enum GitCommand {
     /// Import an exact Commit from a shared Git clone using only approved local donors.
@@ -641,6 +666,8 @@ enum GitCommand {
 
     /// Import complete local SHA-1 or SHA-256 history into a new native repository.
     Import(GitImportArgs),
+    /// Adopt an exact branch from a complete local Git bundle, without fetching.
+    ImportBundle(ImportGitBundleArgs),
     /// Write a JSON manifest of explicitly selected local Git branch and tag object IDs.
     CaptureRefSet {
         source: PathBuf,
@@ -2247,6 +2274,37 @@ fn git_exchange(cli: &Cli, command: &GitCommand) -> io::Result<()> {
                     out,
                     "Imported {} with approved local donors; {} primary bytes copied.",
                     result.exact_git_commit, result.primary_bytes
+                )
+            }
+        }
+        GitCommand::ImportBundle(args) => {
+            let proof = git_exchange::import_local_bundle(
+                &args.source,
+                &args.branch,
+                &args.expect_git,
+                &args.into,
+                args.bundle_byte_budget,
+                git_exchange::GitImportOptions {
+                    checkout: args.checkout,
+                    preserve_signed: true,
+                    preserve_encoding: true,
+                    preserve_gitlinks: true,
+                    object_budget: args.object_budget,
+                    large_blob_budget: args.large_blob_budget,
+                    compact_blobs: true,
+                    ..Default::default()
+                },
+            )?;
+            if cli.json {
+                writeln!(out, "{}", json!({"schema":1,"git_bundle_import":proof}))
+            } else {
+                writeln!(
+                    out,
+                    "Imported Git bundle branch {} at {} ({} stored bytes, {} pack records).",
+                    proof.selected_branch,
+                    proof.exact_git_commit,
+                    proof.bundle_bytes,
+                    proof.packed_objects
                 )
             }
         }

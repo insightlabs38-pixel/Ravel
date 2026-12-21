@@ -223,7 +223,7 @@ pub(super) fn import_borrowed_with_limits(
     ))
 }
 
-fn setup_view(at: &Path, algorithm: GitAlgorithm) -> io::Result<()> {
+pub(super) fn setup_view(at: &Path, algorithm: GitAlgorithm) -> io::Result<()> {
     fs::create_dir_all(at.join("objects/pack"))?;
     fs::create_dir_all(at.join("refs/heads"))?;
     fs::write(at.join("HEAD"), b"ref: refs/heads/main\n")?;

@@ -50,6 +50,39 @@ inspection paths use a trusted local Git executable. Those are distinct
 capabilities; do not assume ordinary files-ref support also proves
 reftable or linked-worktree support on that host.
 
+## Adopt one branch from a complete Git bundle
+
+When someone sends a standalone Git bundle rather than a repository,
+choose the advertised branch and obtain its expected full Git Commit
+ID independently. Ravel imports that exact branch ancestry into a fresh
+repository on native `main`:
+
+```sh
+ravel git import-bundle handed-off.bundle --branch main --expect-git GIT_COMMIT \
+  --into native-from-bundle
+ravel --at native-from-bundle verify --deep
+```
+
+This command uses trusted local Git only to admit the
+[standard Git bundle container](https://git-scm.com/docs/gitformat-bundle)
+and install its pack into a disposable repository. The usual native
+adapter verifies and imports the pinned ancestry. It does not clone
+from a URL, install the bundle's Git refs into another repository, or
+read donor configuration. It accepts complete SHA-1 or SHA-256 bundles
+in the supported wire formats. An incremental bundle with missing
+prerequisite history, or a filtered bundle, is refused. It does not
+select other advertised branches or tags on your behalf.
+
+`--bundle-byte-budget` admits separately measured stored container
+bytes (512 MiB by default); `--object-budget` bounds admitted pack
+records and native graph work. These are not a prediction of every
+memory use of Git's independent pack indexing. For a deliberately
+oversized ordinary Blob also review the separate
+`--large-blob-budget`. Make a fresh checkout only if desired.
+The [QOI and Ravel round-trip receipt](../internal/development/planning/research/exchange/EXACT_OFFLINE_GIT_BUNDLE.json)
+checked the exact ordered histories and strict Git verification after
+the bundle and provisioner were taken offline.
+
 ## Preserve history and decide whether to check it out
 
 By default, importing history does not promise that every representable
