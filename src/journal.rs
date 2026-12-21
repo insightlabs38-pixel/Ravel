@@ -198,7 +198,7 @@ impl Repository {
             .into_iter()
             .collect();
         if !(1..=256).contains(&paths.len()) {
-            return invalid("worktree removal needs 1–256 explicit tracked regular files");
+            return invalid("worktree removal needs 1–256 explicit tracked paths");
         }
         let _worktree = self.lock_worktree(true)?;
         let mut db = database(&self.info().root.join(".ravel"), false)?;
@@ -223,11 +223,14 @@ impl Repository {
         let mut changes = Vec::with_capacity(paths.len());
         for path in &paths {
             let old = crate::restore::tree_entry(self, root, path)?
-                .filter(|(mode, _)| matches!(mode, Mode::File | Mode::Executable))
+                .filter(|(mode, _)| removable_mode(*mode))
                 .ok_or_else(|| {
                     io::Error::new(
                         io::ErrorKind::InvalidInput,
-                        format!("{} is not an ordinary tracked file", path.as_str()),
+                        format!(
+                            "{} is not a supported tracked file or symbolic link",
+                            path.as_str()
+                        ),
                     )
                 })?;
             changes.push((path.clone(), Transition::Remove { old }));
@@ -286,7 +289,8 @@ impl Repository {
             let Transition::Remove { old } = action else {
                 return invalid("worktree removal journal contains a non-removal");
             };
-            if crate::restore::tree_entry(self, root, path)? != Some(*old) {
+            if !removable_mode(old.0) || crate::restore::tree_entry(self, root, path)? != Some(*old)
+            {
                 return invalid("worktree removal journal differs from the exact committed file");
             }
             if check_payloads {
@@ -316,9 +320,10 @@ impl Repository {
         ensure_idle(&tx)?;
         validate_tips(&tx, &plan)?;
         ensure_journal_schema(&tx)?;
+        let has_links = plan.changes.iter().any(|(_, step)| touches_link(step));
         if plan.stage_remove {
             migrate_executor(&tx)?;
-            ensure_stage_remove_schema(&tx)?;
+            ensure_stage_remove_schema(&tx, has_links)?;
         }
         if plan.replay.is_some() {
             if plan.replay_choices.is_empty() {
@@ -381,11 +386,16 @@ impl Repository {
         )
         .map_err(sql_error)?;
         if plan.stage_remove {
-            tx.execute(
-                "INSERT INTO stage_remove_intent(operation) VALUES(?1)",
-                [operation.to_string()],
-            )
-            .map_err(sql_error)?;
+            // A binary that only knows regular removals must see an ordinary
+            // unchanged switch and refuse the nonempty plan before touching
+            // the worktree. Do not put a legacy marker on a link removal.
+            let marker = if has_links {
+                "INSERT INTO stage_remove_link_intent(operation) VALUES(?1)"
+            } else {
+                "INSERT INTO stage_remove_intent(operation) VALUES(?1)"
+            };
+            tx.execute(marker, [operation.to_string()])
+                .map_err(sql_error)?;
         }
         if let Some(replay) = plan.replay {
             crate::replay::record_intent(&tx, operation, replay)?;
@@ -394,7 +404,6 @@ impl Repository {
         if let Some(recipe) = &plan.rebase {
             crate::rebase::write_recipe(&tx, operation, recipe, false)?;
         }
-        let has_links = plan.changes.iter().any(|(_, step)| touches_link(step));
         if has_links {
             ensure_link_path_schema(&tx)?;
         }
@@ -574,7 +583,8 @@ pub(crate) fn read_pending_switch(tx: &Connection) -> io::Result<Option<PendingS
     if path_count == 0 || changes.len() != path_count {
         return invalid("switch journal path count does not match");
     }
-    let stage_remove = stage_remove_pending(tx, &operation)?;
+    let has_links = changes.iter().any(|(_, step)| touches_link(step));
+    let stage_remove = stage_remove_pending(tx, &operation, has_links)?;
     let replay = crate::replay::read_intent(tx, &operation)?;
     let replay_choices = crate::replay::read_choices(tx, &operation, false)?;
     let rebase = crate::rebase::read_intent(tx, &operation)?;
@@ -722,7 +732,7 @@ pub(crate) fn ensure_merge_schema(tx: &rusqlite::Transaction<'_>) -> io::Result<
     Ok(())
 }
 
-fn ensure_stage_remove_schema(tx: &rusqlite::Transaction<'_>) -> io::Result<()> {
+fn ensure_stage_remove_schema(tx: &rusqlite::Transaction<'_>, links: bool) -> io::Result<()> {
     tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS stage_remove_intent(
            operation TEXT PRIMARY KEY REFERENCES switch_intent(operation) ON DELETE CASCADE
@@ -739,23 +749,59 @@ fn ensure_stage_remove_schema(tx: &rusqlite::Transaction<'_>) -> io::Result<()> 
            PRIMARY KEY(operation,position), UNIQUE(operation,path)
          ) WITHOUT ROWID, STRICT;",
     )
-    .map_err(sql_error)
+    .map_err(sql_error)?;
+    if links {
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS stage_remove_link_intent(
+               operation TEXT PRIMARY KEY REFERENCES switch_intent(operation) ON DELETE CASCADE
+             ) WITHOUT ROWID, STRICT;
+             CREATE TABLE IF NOT EXISTS stage_remove_link_backups(
+               operation TEXT NOT NULL REFERENCES stage_remove_done(operation) ON DELETE CASCADE,
+               position INTEGER NOT NULL CHECK(position BETWEEN 0 AND 255),
+               path TEXT NOT NULL, mode INTEGER NOT NULL CHECK(mode=4),
+               object_id BLOB NOT NULL CHECK(length(object_id)=32),
+               PRIMARY KEY(operation,position), UNIQUE(operation,path)
+             ) WITHOUT ROWID, STRICT;",
+        )
+        .map_err(sql_error)?;
+    }
+    Ok(())
 }
 
-fn stage_remove_pending(db: &Connection, op: &str) -> io::Result<bool> {
-    let table: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='stage_remove_intent')",
-        [], |row| row.get(0),
-    ).map_err(sql_error)?;
-    if !table {
-        return Ok(false);
-    }
+fn table_present(db: &Connection, table: &str) -> io::Result<bool> {
     db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM stage_remove_intent WHERE operation=?1)",
-        [op],
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
+        [table],
         |row| row.get(0),
     )
     .map_err(sql_error)
+}
+
+fn stage_remove_pending(db: &Connection, op: &str, has_links: bool) -> io::Result<bool> {
+    let marker = |name, query| -> io::Result<bool> {
+        if !table_present(db, name)? {
+            return Ok(false);
+        }
+        db.query_row(query, [op], |row| row.get(0))
+            .map_err(sql_error)
+    };
+    let normal = marker(
+        "stage_remove_intent",
+        "SELECT EXISTS(SELECT 1 FROM stage_remove_intent WHERE operation=?1)",
+    )?;
+    let linked = marker(
+        "stage_remove_link_intent",
+        "SELECT EXISTS(SELECT 1 FROM stage_remove_link_intent WHERE operation=?1)",
+    )?;
+    if (normal && has_links) || (linked && !has_links) {
+        return invalid("staged removal marker differs from the worktree entry types");
+    }
+    Ok(normal || linked)
+}
+
+fn removable_mode(mode: Mode) -> bool {
+    matches!(mode, Mode::File | Mode::Executable)
+        || (cfg!(any(target_os = "linux", target_os = "macos")) && mode == Mode::Symlink)
 }
 
 #[cfg(any(unix, windows))]
@@ -787,7 +833,15 @@ pub(crate) fn stage_remove_cleanup(
     if !(1..=256).contains(&count) {
         return invalid("invalid completed removal backup count");
     }
-    let mut q = tx.prepare("SELECT position,path,mode,object_id FROM stage_remove_backups WHERE operation=?1 ORDER BY position").map_err(sql_error)?;
+    let sql = if table_present(&tx, "stage_remove_link_backups")? {
+        "SELECT position,path,mode,object_id FROM stage_remove_backups WHERE operation=?1
+         UNION ALL
+         SELECT position,path,mode,object_id FROM stage_remove_link_backups WHERE operation=?1
+         ORDER BY position"
+    } else {
+        "SELECT position,path,mode,object_id FROM stage_remove_backups WHERE operation=?1 ORDER BY position"
+    };
+    let mut q = tx.prepare(sql).map_err(sql_error)?;
     let rows = q
         .query_map([&op], |row| {
             Ok((
@@ -840,15 +894,16 @@ fn record_completion(
             let Transition::Remove { old } = step else {
                 return invalid("completed removal has an invalid file action");
             };
-            insert
-                .execute(params![
-                    operation,
-                    i,
-                    path.as_str(),
-                    old.0 as u8,
-                    &old.1.0[..]
-                ])
+            let data = params![operation, i, path.as_str(), old.0 as u8, &old.1.0[..]];
+            if old.0 == Mode::Symlink {
+                tx.execute(
+                    "INSERT INTO stage_remove_link_backups VALUES(?1,?2,?3,?4,?5)",
+                    data,
+                )
                 .map_err(sql_error)?;
+            } else {
+                insert.execute(data).map_err(sql_error)?;
+            }
         }
         return Ok(());
     }
@@ -887,7 +942,16 @@ pub(crate) fn begin_apply(repo: &Repository, pending: &PendingSwitch) -> io::Res
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(sql_error)?;
     validate_tips(&tx, &pending.plan)?;
-    if stage_remove_pending(&tx, &pending.operation.to_string())? != pending.plan.stage_remove {
+    if stage_remove_pending(
+        &tx,
+        &pending.operation.to_string(),
+        pending
+            .plan
+            .changes
+            .iter()
+            .any(|(_, step)| touches_link(step)),
+    )? != pending.plan.stage_remove
+    {
         return invalid("staged worktree removal marker changed during application");
     }
     if crate::replay::read_intent(&tx, &pending.operation.to_string())?
@@ -921,7 +985,16 @@ pub(crate) fn finish_apply(repo: &Repository, pending: &PendingSwitch) -> io::Re
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(sql_error)?;
     validate_tips(&tx, &pending.plan)?;
-    if stage_remove_pending(&tx, &pending.operation.to_string())? != pending.plan.stage_remove {
+    if stage_remove_pending(
+        &tx,
+        &pending.operation.to_string(),
+        pending
+            .plan
+            .changes
+            .iter()
+            .any(|(_, step)| touches_link(step)),
+    )? != pending.plan.stage_remove
+    {
         return invalid("staged worktree removal marker changed during application");
     }
     if crate::replay::read_intent(&tx, &pending.operation.to_string())?
@@ -1024,6 +1097,13 @@ pub(crate) fn finish_cleanup(repo: &Repository, operation: Uuid) -> io::Result<(
     if table {
         tx.execute("DELETE FROM stage_remove_backups WHERE operation=?1", [&op])
             .map_err(sql_error)?;
+    }
+    if table_present(&tx, "stage_remove_link_backups")? {
+        tx.execute(
+            "DELETE FROM stage_remove_link_backups WHERE operation=?1",
+            [&op],
+        )
+        .map_err(sql_error)?;
     }
     tx.commit().map_err(sql_error)
 }

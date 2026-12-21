@@ -2796,6 +2796,138 @@ mod stage_remove_cut_tests {
             repo.verify(true).unwrap();
         }
     }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn clean_mixed_link_removal_recovers_and_older_reader_leaves_files_alone() {
+        use std::os::unix::fs::symlink;
+        let previous = std::env::var_os("RAVEL_TEST_PRE_LINK_REMOVAL");
+        for phase in ["backup", "after-commit", "cleanup"] {
+            let t = tempfile::tempdir().unwrap();
+            let repo = Repository::initialize(t.path()).unwrap();
+            let main = "main".parse().unwrap();
+            let writable = "writable".parse().unwrap();
+            let original_target = b"original target";
+            let dirty_target = b"unrelated unstaged target edit";
+            fs::write(t.path().join("target"), original_target).unwrap();
+            fs::write(t.path().join("z-file"), b"ordinary file").unwrap();
+            let who = Identity {
+                name: b"Fixture".to_vec(),
+                email: b"fixture@example.test".to_vec(),
+                seconds: 12,
+                offset_minutes: 0,
+            };
+            repo.stage_files(vec!["target".parse().unwrap(), "z-file".parse().unwrap()])
+                .unwrap();
+            let baseline = repo
+                .commit_staged(&main, who.clone(), b"base".to_vec())
+                .unwrap();
+            repo.compare_and_set_branch(&writable, None, baseline)
+                .unwrap();
+            let alias = "alias".parse().unwrap();
+            repo.record_inactive_link(crate::native_link::LinkRecordRequest {
+                branch: &writable,
+                expect_native: baseline,
+                expect_link: None,
+                path: &alias,
+                target: "target",
+                author: who,
+                message: b"add checked link".to_vec(),
+                object_budget: None,
+            })
+            .unwrap();
+            let bound = repo.record_switch_intent(&writable).unwrap();
+            repo.apply_pending_switch(bound).unwrap();
+            let pinned = repo.read_branch(&writable).unwrap();
+            let link = t.path().join("alias");
+            assert_eq!(fs::read_link(&link).unwrap(), Path::new("target"));
+            fs::write(t.path().join("target"), dirty_target).unwrap();
+            fs::remove_file(&link).unwrap();
+            symlink("different", &link).unwrap();
+            assert!(repo.record_worktree_removal(vec![alias.clone()]).is_err());
+            assert!(repo.pending_switch().unwrap().is_none());
+            fs::remove_file(&link).unwrap();
+            symlink("target", &link).unwrap();
+            let (operation, _) = repo
+                .record_worktree_removal(vec![alias, "z-file".parse().unwrap()])
+                .unwrap();
+            if let Some(ref previous) = previous {
+                let refused = Command::new(previous)
+                    .arg("--at")
+                    .arg(t.path())
+                    .args(["switch", "--resume"])
+                    .output()
+                    .unwrap();
+                assert!(!refused.status.success(), "{refused:?}");
+                assert!(
+                    String::from_utf8_lossy(&refused.stderr).contains("switch journal differs"),
+                    "{refused:?}"
+                );
+                assert!(!repo.pending_switch().unwrap().unwrap().applying);
+                assert_eq!(fs::read_link(&link).unwrap(), Path::new("target"));
+                assert!(t.path().join("z-file").is_file());
+            }
+            let code = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "checkout::stage_remove_cut_tests::remove_child"])
+                .env("RAVEL_RM_CUT_REPO", t.path())
+                .env("RAVEL_RM_CUT_OPERATION", operation.to_string())
+                .env("RAVEL_RM_CUT_PHASE", phase)
+                .status()
+                .unwrap()
+                .code();
+            assert_eq!(code, Some(95));
+            assert!(link.symlink_metadata().is_err());
+            let scratch = t.path().join(".ravel").join(format!("switch-{operation}"));
+            assert!(scratch.is_dir());
+            if phase == "backup" {
+                assert!(repo.pending_switch().unwrap().unwrap().applying);
+                symlink("independent-new-target", &link).unwrap();
+                assert!(repo.apply_pending_switch(operation).is_err());
+                assert_eq!(
+                    fs::read_link(&link).unwrap(),
+                    Path::new("independent-new-target")
+                );
+                assert!(t.path().join("z-file").is_file());
+                repo.verify(true).unwrap();
+                fs::remove_file(&link).unwrap();
+            } else {
+                assert!(repo.pending_switch().unwrap().is_none());
+                if let Some(ref previous) = previous {
+                    let blocked = Command::new(previous)
+                        .arg("--at")
+                        .arg(t.path())
+                        .args(["switch", "--cleanup", &operation.to_string()])
+                        .output()
+                        .unwrap();
+                    assert!(!blocked.status.success(), "{blocked:?}");
+                    assert!(
+                        {
+                            let error = String::from_utf8_lossy(&blocked.stderr);
+                            error.contains("backup inventory is incomplete")
+                                || error.contains("invalid completed removal path sequence")
+                        },
+                        "{blocked:?}"
+                    );
+                    assert!(scratch.is_dir());
+                }
+            }
+            repo.apply_pending_switch(operation).unwrap();
+            assert!(!scratch.exists());
+            assert!(repo.pending_switch().unwrap().is_none());
+            assert_eq!(repo.read_branch(&writable).unwrap(), pinned);
+            assert_eq!(repo.current_branch().unwrap(), writable);
+            assert_eq!(fs::read(t.path().join("target")).unwrap(), dirty_target);
+            assert!(link.symlink_metadata().is_err() && !t.path().join("z-file").exists());
+            let staged = repo.workspace_status(false).unwrap();
+            assert_eq!(
+                staged
+                    .iter()
+                    .filter(|row| row.staged == Some(crate::status::Change::Deleted))
+                    .count(),
+                2
+            );
+            repo.verify(true).unwrap();
+        }
+    }
 }
 
 #[cfg(all(test, any(unix, windows)))]

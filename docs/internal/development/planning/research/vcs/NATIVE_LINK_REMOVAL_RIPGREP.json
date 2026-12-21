@@ -1,0 +1,21 @@
+{
+  "branch_unchanged_while_staged": true,
+  "exact_tree_entries_after": 230,
+  "exact_tree_entries_before": 231,
+  "link": "HomebrewFormula",
+  "literal_target": "pkg/brew",
+  "only_link_removed": true,
+  "pinned_source": "3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f",
+  "strict_git_fsck": true,
+  "target_files_unchanged": {
+    "pkg/brew/ripgrep-bin.rb": "799fa34cd353e212d48e2c9a86e5a9254990c4266d4402455cefbc75d9f93a52"
+  },
+  "reproduce": "scripts/native-link-removal-holdout.py BINARY RIPGREP_GIT 3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f HomebrewFormula",
+  "platform_scope": "native Linux proof; same checked-link machinery on macOS, Windows continues refusing in-place link changes",
+  "journal_checks": [
+    "mixed ordinary and link removal",
+    "real process exit after backup, commit and cleanup",
+    "new competing link retained",
+    "older exact 6883fb7 reader refused resume and cleanup without touching the worktree"
+  ]
+}
