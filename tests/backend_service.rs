@@ -1242,6 +1242,30 @@ requires=['api']
         });
         assert_eq!(store.backend("web").unwrap().serving, Some(first.id));
         assert_eq!(body(fixed), "alpha");
+        let recorded = RunStore::open_read_only(&root.join(".ravel")).unwrap();
+        let alpha = recorded
+            .standalone_artifact_lineage(first.artifact.parse().unwrap(), 20, false)
+            .unwrap();
+        assert!(alpha.generations.iter().any(|row| {
+            row.kind == "backend"
+                && row.generation == first.id
+                && row.run == a
+                && !row.desired
+                && row.recorded_serving
+                && row.recorded_last_healthy
+        }));
+        let beta = recorded
+            .standalone_artifact_lineage(rejected.artifact.parse().unwrap(), 20, false)
+            .unwrap();
+        assert!(beta.generations.iter().any(|row| {
+            row.kind == "backend"
+                && row.generation == rejected.id
+                && row.run == b
+                && row.desired
+                && !row.recorded_serving
+                && !row.recorded_last_healthy
+        }));
+
         assert!(store.retry_backend("web", first.id).is_err());
         let retry = store.retry_backend("web", rejected.id).unwrap();
         assert_eq!(retry.desired, Some(rejected.id));

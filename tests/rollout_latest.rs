@@ -279,6 +279,15 @@ fn latest_rollout_selects_exact_full_run_not_newer_cache_and_reuses_unchanged_pl
             .all(|row| row["services"][0]["payload"] == "verified")
     );
     let artifact = rows[0]["services"][0]["artifact"].as_str().unwrap();
+    for name in ["older-site", "live-site"] {
+        reply(call(&[
+            "pipeline",
+            "artifact-pin",
+            name,
+            artifact,
+            "--project",
+        ]));
+    }
     let query = |extra: &[&str]| {
         let mut args = vec!["project", "artifact-lineage", artifact];
         args.extend_from_slice(extra);
@@ -286,6 +295,11 @@ fn latest_rollout_selects_exact_full_run_not_newer_cache_and_reuses_unchanged_pl
     };
     let lineage = query(&[]);
     assert_eq!(lineage["artifact"], artifact);
+    assert_eq!(
+        lineage["retention_pins"],
+        serde_json::json!(["live-site", "older-site"])
+    );
+    assert_eq!(lineage["more_retention_pins"], false);
     let generation_links = lineage["generations"].as_array().unwrap();
     assert_eq!(generation_links.len(), 2);
     assert!(
@@ -330,6 +344,7 @@ fn latest_rollout_selects_exact_full_run_not_newer_cache_and_reuses_unchanged_pl
     assert_eq!(capped["runs"].as_array().unwrap().len(), 1);
     assert_eq!(capped["generations"].as_array().unwrap().len(), 1);
     assert_eq!(capped["more_run_links"], true);
+    assert_eq!(capped["more_retention_pins"], true);
     assert_eq!(capped["more_generation_rows"], true);
 
     let historical = || {

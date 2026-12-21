@@ -47,3 +47,20 @@ suffix reads one 8 KiB window plus the returned bytes.
 Run `python3 scripts/runtime-log-tail-holdout.py OLD NEW EXT4_SCRATCH`.
 Linux binary SHA-256: `e38e9cfd53eda424cdb8f000eff36cb1545cffe51fc3812fe28b35cbad61b753`
 and `56fa8fc904c19d1f118113602b0ac8c764a6124b7c76d187ea98d24f03568087`.
+
+## Find how an artifact was produced and used
+
+```sh
+ravel --json pipeline artifact-lineage EXACT_ARTIFACT_ID --history
+ravel --json project artifact-lineage EXACT_ARTIFACT_ID --history
+```
+
+The standalone query checks the manifest identity and recorded successful
+task attempts, including eligible reuse links. It also returns explicit
+retention pin names and recorded static or backend generations. The
+Project variant joins its exact Snapshot, Change, and rollout evidence;
+both variants include retention pins. Without `--history` the queries
+consider only active recorded generations (desired, serving, or applicable
+last healthy). `--limit` bounds output by role and reports when more
+records exist. Neither command reads artifact payloads, probes a route, or
+authorizes retention, removal or deployment.

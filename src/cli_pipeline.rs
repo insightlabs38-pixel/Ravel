@@ -205,6 +205,16 @@ pub(super) struct ArtifactPinArgs {
     artifact_budget: Option<u64>,
 }
 
+#[derive(Args)]
+pub(super) struct StandaloneArtifactLineageArgs {
+    id: ravel::object::ObjectId,
+    #[arg(long, default_value_t = 20)]
+    limit: usize,
+    /// Also consider inactive retained deployment generations.
+    #[arg(long)]
+    history: bool,
+}
+
 #[derive(Subcommand)]
 pub(super) enum PipelineCommand {
     /// Run explicitly trusted host tasks using a pinned native source with offline Gitlink donors.
@@ -323,6 +333,8 @@ pub(super) enum PipelineCommand {
         #[arg(long)]
         usage: bool,
     },
+    /// Follow an exact artifact back to native Runs, pins and standalone deployments.
+    ArtifactLineage(StandaloneArtifactLineageArgs),
     /// Observe the local runtime artifact store without reclaiming anything.
     ArtifactCensus(ArtifactCensusArgs),
     /// Pin an exact verified artifact independently of its Run or deployment.
@@ -1528,6 +1540,50 @@ pub(super) fn run(cli: &crate::Cli, c: &PipelineCommand) -> io::Result<()> {
                     pin.as_str()
                 )
             }
+        }
+        PipelineCommand::ArtifactLineage(StandaloneArtifactLineageArgs { id, limit, history }) => {
+            let context = Source::context(cli, false)?;
+            let report = RunStore::open_read_only(&context.metadata())?
+                .standalone_artifact_lineage(*id, *limit, *history)?;
+            let mut out = io::stdout().lock();
+            if cli.json {
+                return writeln!(out, "{}", json!({"schema":1,"artifact_lineage":report}));
+            }
+            writeln!(out, "Artifact {}: {} files", report.artifact, report.files)?;
+            for row in report.runs {
+                writeln!(
+                    out,
+                    "  Run {} / {} attempt {} ({}): {}",
+                    row.run, row.task, row.attempt, row.run_state, row.history
+                )?;
+                if let Some(reuse) = row.reuse {
+                    writeln!(out, "    Reused output from Run {}", reuse.producer)?;
+                }
+            }
+            for pin in report.retention_pins {
+                writeln!(out, "  Retention pin {pin}")?;
+            }
+            for generation in report.generations {
+                writeln!(
+                    out,
+                    "  {} {} {} / Run {}: {} (desired: {}, recorded serving: {}, recorded last healthy: {})",
+                    generation.kind,
+                    generation.lane,
+                    generation.generation,
+                    generation.run,
+                    generation.task,
+                    generation.desired,
+                    generation.recorded_serving,
+                    generation.recorded_last_healthy
+                )?;
+            }
+            if report.more_run_links || report.more_generation_rows || report.more_retention_pins {
+                writeln!(out, "Some recorded matches exceeded the requested limit.")?;
+            }
+            writeln!(
+                out,
+                "Metadata only; no artifact bytes or live endpoints were read."
+            )
         }
         PipelineCommand::ArtifactCensus(ArtifactCensusArgs {
             project,

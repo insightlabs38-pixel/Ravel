@@ -24,6 +24,8 @@ pub struct ArtifactLineage {
     pub generations: Vec<ArtifactGenerationLink>,
     pub more_run_links: bool,
     pub more_generation_rows: bool,
+    pub retention_pins: Vec<String>,
+    pub more_retention_pins: bool,
     pub scanned_retained_history: bool,
 }
 #[derive(Debug, Serialize)]
@@ -112,99 +114,13 @@ impl Project {
         let store = RunStore::open_read_only(&metadata)?;
         let mut c = store.connection()?;
         let runtime = c.transaction().map_err(sql_error)?;
-        let schema = version(&runtime)?;
-        // A missing manifest is not equivalent to a never-used artifact.
-        if !table(&runtime, "artifacts")? {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "artifact store has no retained manifest",
-            ));
-        }
-        let text: String = runtime
-            .query_row(
-                "SELECT manifest FROM artifacts WHERE id=?1",
-                [&id.0[..]],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(sql_error)?
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::NotFound, "artifact manifest is unavailable")
-            })?;
-        let manifest = decode_record(id, &text)?;
-        let has_order = table(&runtime, "ordered_runs")?;
-        let ordered = if has_order {
-            "SELECT p.run,p.task,p.attempt FROM artifact_provenance p
-             LEFT JOIN ordered_runs o ON o.run=p.run WHERE p.artifact=?1
-             ORDER BY o.sequence DESC,p.run,p.task,p.attempt LIMIT ?2"
-        } else {
-            "SELECT p.run,p.task,p.attempt FROM artifact_provenance p
-             WHERE p.artifact=?1 ORDER BY p.run,p.task,p.attempt LIMIT ?2"
-        };
-        let mut q = runtime.prepare(ordered).map_err(sql_error)?;
-        let links = q
-            .query_map(params![&id.0[..], limit + 1], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, u32>(2)?,
-                ))
-            })
-            .map_err(sql_error)?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(sql_error)?;
-        let more_run_links = links.len() > limit;
-        let mut receipts = BTreeMap::new();
-        let mut source_ids = BTreeMap::new();
-        let mut runs = Vec::with_capacity(links.len().min(limit));
-        for (run, task, attempt) in links.into_iter().take(limit) {
-            let id: Uuid = run.parse().map_err(io::Error::other)?;
-            let receipt = match receipts.entry(id) {
-                std::collections::btree_map::Entry::Occupied(item) => item.into_mut(),
-                std::collections::btree_map::Entry::Vacant(item) => {
-                    item.insert(RunStore::receipt_in(&runtime, schema, id)?)
-                }
-            };
-            if !receipt
-                .attempts
-                .iter()
-                .any(|r| r.task == task && r.attempt == attempt && r.state == "succeeded")
-            {
-                return Err(invalid("artifact link lacks a successful exact attempt"));
-            }
-            let reuse = receipt
-                .task_replays
-                .iter()
-                .find(|r| r.task == task)
-                .map(|r| ArtifactReuse {
-                    producer: r.producer,
-                    producer_project: r.producer_project,
-                    action: Some(r.action.clone()),
-                })
-                .or_else(|| {
-                    receipt.cache_of.map(|id| ArtifactReuse {
-                        producer: id,
-                        producer_project: None,
-                        action: None,
-                    })
-                });
-            if source_ids
-                .insert(receipt.history.clone(), receipt.content.clone())
-                .is_some_and(|content| content != receipt.content)
-            {
-                return Err(invalid("artifact Runs disagree on one source identity"));
-            }
-            runs.push(ArtifactRunLink {
-                run: id,
-                task,
-                attempt,
-                run_state: receipt.state.clone(),
-                full_coverage: receipt.full_coverage,
-                history: receipt.history.clone(),
-                pipeline: receipt.pipeline.clone(),
-                reuse,
-            });
-        }
+        let RuntimeLinks {
+            files,
+            runs,
+            source_ids,
+            more_run_links,
+        } = runtime_links(&runtime, id, limit)?;
+        let (retention_pins, more_retention_pins) = retention_pins(&runtime, id, limit)?;
         let (generations, more_generation_rows) =
             generation_links(&runtime, self.info().id, id, history, limit)?;
         let mut project = database_read_only(&metadata)?;
@@ -251,15 +167,266 @@ impl Project {
             .collect::<io::Result<_>>()?;
         Ok(ArtifactLineage {
             artifact: id.to_string(),
-            files: manifest.entries.len(),
+            files,
             runs,
             sources,
             generations,
             more_run_links,
             more_generation_rows,
+            retention_pins,
+            more_retention_pins,
             scanned_retained_history: history,
         })
     }
+}
+
+struct RuntimeLinks {
+    files: usize,
+    runs: Vec<ArtifactRunLink>,
+    source_ids: BTreeMap<String, String>,
+    more_run_links: bool,
+}
+
+fn runtime_links(runtime: &Connection, id: ObjectId, limit: usize) -> io::Result<RuntimeLinks> {
+    let schema = version(runtime)?;
+    // A missing manifest is not equivalent to a never-used artifact.
+    if !table(runtime, "artifacts")? {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "artifact store has no retained manifest",
+        ));
+    }
+    let text: Option<String> = runtime
+        .query_row(
+            "SELECT CASE WHEN length(CAST(manifest AS BLOB)) <= 2097152 THEN manifest END FROM artifacts WHERE id=?1",
+            [&id.0[..]],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql_error)?
+        .ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, "artifact manifest is unavailable")
+        })?;
+    let files = decode_record(
+        id,
+        text.as_deref()
+            .ok_or_else(|| invalid("artifact manifest exceeds its byte limit"))?,
+    )?
+    .entries
+    .len();
+    let has_order = table(runtime, "ordered_runs")?;
+    let ordered = if has_order {
+        "SELECT p.run,p.task,p.attempt FROM artifact_provenance p
+         LEFT JOIN ordered_runs o ON o.run=p.run WHERE p.artifact=?1
+         ORDER BY o.sequence DESC,p.run,p.task,p.attempt LIMIT ?2"
+    } else {
+        "SELECT p.run,p.task,p.attempt FROM artifact_provenance p
+         WHERE p.artifact=?1 ORDER BY p.run,p.task,p.attempt LIMIT ?2"
+    };
+    let mut q = runtime.prepare(ordered).map_err(sql_error)?;
+    let links = q
+        .query_map(params![&id.0[..], limit + 1], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, u32>(2)?,
+            ))
+        })
+        .map_err(sql_error)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(sql_error)?;
+    let more_run_links = links.len() > limit;
+    let mut receipts = BTreeMap::new();
+    let mut source_ids = BTreeMap::new();
+    let mut runs = Vec::with_capacity(links.len().min(limit));
+    for (run, task, attempt) in links.into_iter().take(limit) {
+        let id: Uuid = run.parse().map_err(io::Error::other)?;
+        let receipt = match receipts.entry(id) {
+            std::collections::btree_map::Entry::Occupied(item) => item.into_mut(),
+            std::collections::btree_map::Entry::Vacant(item) => {
+                item.insert(RunStore::receipt_in(runtime, schema, id)?)
+            }
+        };
+        if !receipt
+            .attempts
+            .iter()
+            .any(|r| r.task == task && r.attempt == attempt && r.state == "succeeded")
+        {
+            return Err(invalid("artifact link lacks a successful exact attempt"));
+        }
+        let reuse = receipt
+            .task_replays
+            .iter()
+            .find(|r| r.task == task)
+            .map(|r| ArtifactReuse {
+                producer: r.producer,
+                producer_project: r.producer_project,
+                action: Some(r.action.clone()),
+            })
+            .or_else(|| {
+                receipt.cache_of.map(|id| ArtifactReuse {
+                    producer: id,
+                    producer_project: None,
+                    action: None,
+                })
+            });
+        if source_ids
+            .insert(receipt.history.clone(), receipt.content.clone())
+            .is_some_and(|content| content != receipt.content)
+        {
+            return Err(invalid("artifact Runs disagree on one source identity"));
+        }
+        runs.push(ArtifactRunLink {
+            run: id,
+            task,
+            attempt,
+            run_state: receipt.state.clone(),
+            full_coverage: receipt.full_coverage,
+            history: receipt.history.clone(),
+            pipeline: receipt.pipeline.clone(),
+            reuse,
+        });
+    }
+    Ok(RuntimeLinks {
+        files,
+        runs,
+        source_ids,
+        more_run_links,
+    })
+}
+
+fn retention_pins(c: &Connection, id: ObjectId, limit: usize) -> io::Result<(Vec<String>, bool)> {
+    if !table(c, "artifact_retention_pins")? {
+        return Ok((Vec::new(), false));
+    }
+    let mut q = c
+        .prepare(
+            "SELECT name FROM artifact_retention_pins WHERE artifact=?1 ORDER BY name LIMIT ?2",
+        )
+        .map_err(sql_error)?;
+    let mut pins = q
+        .query_map(params![&id.0[..], limit + 1], |row| row.get(0))
+        .map_err(sql_error)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(sql_error)?;
+    let more = pins.len() > limit;
+    pins.truncate(limit);
+    Ok((pins, more))
+}
+
+#[derive(Debug, Serialize)]
+pub struct StandaloneArtifactLineage {
+    pub artifact: String,
+    pub files: usize,
+    pub runs: Vec<ArtifactRunLink>,
+    pub generations: Vec<StandaloneGenerationLink>,
+    pub retention_pins: Vec<String>,
+    pub more_run_links: bool,
+    pub more_generation_rows: bool,
+    pub more_retention_pins: bool,
+    pub scanned_retained_history: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct StandaloneGenerationLink {
+    pub kind: &'static str,
+    pub lane: String,
+    pub generation: Uuid,
+    pub run: Uuid,
+    pub task: String,
+    pub desired: bool,
+    pub recorded_serving: bool,
+    pub recorded_last_healthy: bool,
+}
+
+impl RunStore {
+    /// Inspect recorded native Runtime provenance in one read transaction.
+    /// Neither reachable bytes nor a live listener are implied by its records.
+    pub fn standalone_artifact_lineage(
+        &self,
+        id: ObjectId,
+        limit: usize,
+        history: bool,
+    ) -> io::Result<StandaloneArtifactLineage> {
+        if !(1..=256).contains(&limit) {
+            return Err(invalid("artifact lineage needs a 1–256 row limit"));
+        }
+        let mut db = self.connection()?;
+        let runtime = db.transaction().map_err(sql_error)?;
+        let RuntimeLinks {
+            files,
+            runs,
+            more_run_links,
+            ..
+        } = runtime_links(&runtime, id, limit)?;
+        let (retention_pins, more_retention_pins) = retention_pins(&runtime, id, limit)?;
+        let mut generations = Vec::new();
+        if table(&runtime, "static_generations")? {
+            standalone_generations(
+                &runtime,
+                "static",
+                params![&id.0[..], history, limit + 1],
+                "SELECT d.name,g.id,g.run,g.task,g.id IS d.desired,g.id IS d.serving,0
+                 FROM static_generations g JOIN deployments d ON d.name=g.deployment
+                 WHERE g.artifact=?1 AND (?2 OR g.id=d.desired OR g.id=d.serving)
+                 ORDER BY d.name,g.id LIMIT ?3",
+                &mut generations,
+            )?;
+        }
+        if generations.len() <= limit && table(&runtime, "backend_generations")? {
+            standalone_generations(&runtime, "backend",
+                params![id.to_string(), history, limit + 1 - generations.len()],
+                "SELECT d.name,g.id,g.run,g.task,g.id IS d.desired,g.id IS d.serving,g.id IS d.last_healthy
+                 FROM backend_generations g JOIN backend_services d ON d.id=g.backend
+                 WHERE g.artifact=?1 AND (?2 OR g.id=d.desired OR g.id=d.serving OR g.id=d.last_healthy)
+                 ORDER BY d.name,g.id LIMIT ?3", &mut generations)?;
+        }
+        let more_generation_rows = generations.len() > limit;
+        generations.truncate(limit);
+        Ok(StandaloneArtifactLineage {
+            artifact: id.to_string(),
+            files,
+            runs,
+            generations,
+            retention_pins,
+            more_run_links,
+            more_generation_rows,
+            more_retention_pins,
+            scanned_retained_history: history,
+        })
+    }
+}
+
+fn standalone_generations(
+    db: &Connection,
+    kind: &'static str,
+    params: impl rusqlite::Params,
+    sql: &str,
+    found: &mut Vec<StandaloneGenerationLink>,
+) -> io::Result<()> {
+    let mut q = db.prepare(sql).map_err(sql_error)?;
+    let mut rows = q.query(params).map_err(sql_error)?;
+    while let Some(row) = rows.next().map_err(sql_error)? {
+        found.push(StandaloneGenerationLink {
+            kind,
+            lane: row.get(0).map_err(sql_error)?,
+            generation: row
+                .get::<_, String>(1)
+                .map_err(sql_error)?
+                .parse()
+                .map_err(io::Error::other)?,
+            run: row
+                .get::<_, String>(2)
+                .map_err(sql_error)?
+                .parse()
+                .map_err(io::Error::other)?,
+            task: row.get(3).map_err(sql_error)?,
+            desired: row.get(4).map_err(sql_error)?,
+            recorded_serving: row.get(5).map_err(sql_error)?,
+            recorded_last_healthy: row.get(6).map_err(sql_error)?,
+        });
+    }
+    Ok(())
 }
 
 fn generation_links(

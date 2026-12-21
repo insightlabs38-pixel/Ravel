@@ -98,6 +98,50 @@ fn supervisor_keeps_stable_address_across_promotion_and_rollback() {
     assert!(get(address).ends_with("<h1>first</h1>"));
     job.join().unwrap();
     assert_eq!(status()["supervisor_presence"], "not_observed");
+    for keep in [true, false] {
+        let mut args = vec!["--json", "pipeline", "artifact-lineage", &g1.artifact];
+        if keep {
+            args.push("--history");
+        }
+        let reply = std::process::Command::new(env!("CARGO_BIN_EXE_ravel"))
+            .current_dir(root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(reply.status.success(), "{reply:?}");
+        let reply: serde_json::Value = serde_json::from_slice(&reply.stdout).unwrap();
+        let report = &reply["artifact_lineage"];
+        assert_eq!(report["runs"].as_array().unwrap().len(), 1);
+        assert_eq!(report["runs"][0]["run"], one.to_string());
+        let generations = report["generations"].as_array().unwrap();
+        assert_eq!(generations.len(), if keep { 2 } else { 1 });
+        assert!(generations.iter().any(|row| {
+            row["kind"] == "static"
+                && row["lane"] == "demo"
+                && row["generation"] == back.id.to_string()
+                && row["desired"] == true
+                && row["recorded_serving"] == true
+                && row["run"] == one.to_string()
+        }));
+        assert_eq!(
+            generations
+                .iter()
+                .any(|row| row["generation"] == g1.id.to_string()),
+            keep
+        );
+        assert!(
+            !generations
+                .iter()
+                .any(|row| row["generation"] == g2.id.to_string())
+        );
+    }
+    let observer = RunStore::open_read_only(&root.join(".ravel")).unwrap();
+    assert!(
+        observer
+            .standalone_artifact_lineage(g1.artifact.parse().unwrap(), 1, true)
+            .unwrap()
+            .more_generation_rows
+    );
     let fresh = RunStore::open(&root.join(".ravel"), false).unwrap();
     assert_eq!(fresh.deployment("demo").unwrap().desired, Some(back.id));
     let new_listener = fresh.bind_deployment("demo").unwrap();

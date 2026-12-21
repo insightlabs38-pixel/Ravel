@@ -1314,6 +1314,12 @@ pub(super) fn run(cli: &crate::Cli, command: &ProjectCommand) -> io::Result<()> 
             return writeln!(out, "{}", json!({"schema":1,"artifact_lineage":trace}));
         }
         writeln!(out, "Artifact {}: {} files", trace.artifact, trace.files)?;
+        for pin in &trace.retention_pins {
+            writeln!(out, "  Retention pin {pin}")?;
+        }
+        if trace.more_retention_pins {
+            writeln!(out, "  More retention pins exceed the requested limit.")?;
+        }
         for row in trace.runs {
             writeln!(
                 out,
